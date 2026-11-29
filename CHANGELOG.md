@@ -27,6 +27,113 @@ version in [`docs/changelog/`](docs/changelog/):
   applies separate local/encrypted retention windows. See `docs/backup.md` and
   `docs/examples/backup/README.md`.
 
+## [3.6.5] - 2026-11-28
+
+### Security
+
+- Merged overlapping credential-tier redaction spans before rewriting in both
+  `ai-memory-core` and `ai-memory-client`, and added one-layer JSON string
+  escape decoding (with an invisible-preserving boundary pass) to
+  `ai-memory-client` and `Sanitizer::scrub`, preventing overlapping credential
+  rules from leaving unredacted prefix or suffix fragments in stored
+  observations and pages. (GHSA-m7mm-crc8-ffcq)
+
+### Changed
+
+- Documented LLMTR as an endpoint for the existing `openai-compat` provider. ([#2552](https://github.com/akitaonrails/ai-memory/pull/2552))
+
+### Fixed
+
+- Preserved hook fallback IDs when the server discards a `finalize-session`
+  event and reported the refusal. (#2519)
+- Scrubbed the embedding and OAuth SSE provider error bodies before they
+  could reach the health snapshot or the admin `llm-test` route. Those two
+  paths built their own error body without the provider-error helper, so a
+  credential-shaped string echoed by an upstream endpoint could have appeared
+  in operator-visible output ([#2534](https://github.com/akitaonrails/ai-memory/pull/2534))
+- Applied the readable-repository filter to `page_meta_by_id` and
+  `page_meta_by_path`, so a page in a restricted project is not resolved for a
+  viewer who cannot read that project. Also ordered the path lookup by
+  workspace and project name so the result is deterministic ([#2536](https://github.com/akitaonrails/ai-memory/pull/2536))
+- Hardened the user-mode systemd unit with the filesystem, kernel and
+  privilege protections the system unit already had (`ProtectSystem=full`,
+  `UMask=0077`, kernel/control-group restrictions). The unit still runs as the
+  invoking user with a writable data directory ([#2537](https://github.com/akitaonrails/ai-memory/pull/2537))
+- Preserved query signals when a project purge received a mismatched workspace and project ID (#2541).
+- Named the workspace and project when pending writes were empty (#2542).
+- Included the source page in skipped relation warnings (#2542).
+- Preferred `workspace_roots[0]` over per-command `cwd` for Cursor hook
+  payloads (identified by `cursor_version` or `agent=cursor`, including Cursor
+  running `~/.claude/settings.json` hooks) across the server, native CLI,
+  shell, and PowerShell extractors, falling back to `cwd` only when
+  `workspace_roots` is missing or empty. (#2546)
+- Armed the OpenCode V2 post-compaction anchor synchronously inside the
+  `context` hook from the opening `<conversation-checkpoint>` user message
+  instead of waiting for the async `session.compaction.ended` event, and
+  stopped `session.compaction.started` from clearing an already-armed
+  anchor, so step 1 carries the anchor and `system` stays identical across
+  steps to preserve the prompt cache. (#2551)
+
+## [3.6.4] - 2026-11-27
+
+### Fixed
+
+- Paused queued session consolidation when its LLM route ran out of credit
+  or quota. The pause survived restarts and kept pending jobs from spending
+  retries before the route could accept work again. ([#2499](https://github.com/akitaonrails/ai-memory/pull/2499))
+- Applied host-file permissions to `backup-agents` and `restore-agents` in
+  the POSIX container wrapper. Rootless Docker and Podman can now read and
+  write agent assets and archives under the invoking user's bind mounts.
+  These commands also use the existing host-file treatment on
+  SELinux-enforcing hosts.
+- Rejected pre-migration backups with missing or corrupt gzip trailers before
+  saving their receipts or starting the wiki migration.
+- File-based imports reject a `--manifest-out` path that resolves to one of
+  their input files. A dry run could otherwise replace the source document,
+  conversation, export, mapping file, or SQLite database with its manifest.
+- Fixed `reclaim-ledger-versions --drop-latest` answering "nothing to reclaim"
+  when only recognized live ledger heads were selected: the preview and the
+  `--confirm` report now count the selected heads' paths and rows, and report
+  heads apart from superseded versions. (#2513)
+- Stopped the `/web` Features page from reporting automatic learning as
+  "Scheduled" when only `[auto_improve] on_session_end` was set. The key has
+  no effect, since session-end triggering stays off and
+  `[auto_improve.scheduler]` runs reviews; the config template, the key's
+  documentation and the page's next step said otherwise. (#2515)
+- Scoped the project dashboard's summary query to the project being viewed,
+  avoiding aggregates for unrelated projects during recurring refreshes.
+- Preserved the current fallback session ID when `finalize-session` closes
+  a different session. The fallback clears only when its own session-end
+  is acknowledged, including when a later request in `--all` fails.
+- Fixed `ai-memory-wikisync sync --apply` against servers started with
+  `--http-stateful`. The companion initializes one MCP session before
+  checking tool capabilities and reuses it for conditional writes and deletes.
+- Native `antigravity-cli` `stop` hooks now emit `{"decision":""}` on stdout to
+  match Antigravity's documented `Stop` response contract and the shell and
+  PowerShell hook bundles. (#2521)
+- `ai-memory run antigravity` now recognizes `--resume` and `-r` (added in
+  Antigravity CLI 1.5.16 as aliases for `--conversation`) as explicit native
+  session selectors, preventing linked-session overrides and preserving exact
+  `finalize-session` targeting on exit. (#2522)
+- Updated `install-hooks --agent antigravity-cli` finalization guidance and the
+  Antigravity / Command Code documentation in `docs/support-matrix.md` and
+  `docs/managed-workstreams.md` to cover `ai-memory run` automatic
+  finalization (interactive and headless), `[sessions] idle_end_after_hours`,
+  and headless `agy -p --output-format json` `conversation_id` finalization.
+- Fixed `backup-agents` to archive Claude Desktop's `claude_desktop_config.json`
+  on Linux, from `$XDG_CONFIG_HOME/Claude` where `install-mcp` writes it.
+  `restore-agents` already restored the entry there. (#2528)
+- Fixed `backup-agents` and `restore-agents` on Windows to use Devin's
+  `%APPDATA%\devin` for its global `config.json`, `mcp_config.json` and skills,
+  where `install-mcp`, `install-hooks` and `install-skills` write them. A backup
+  no longer reads `%USERPROFILE%\.config\devin` in their place, and a restore
+  writes the entries back under the destination's `%APPDATA%\devin`. (#2530)
+- Forwarded `CODEX_HOME` and sibling agent config-home environment overrides
+  (`COPILOT_HOME`, `GEMINI_CLI_HOME`, `GROK_HOME`, `KIMI_CODE_HOME`,
+  `KIRO_HOME`, `HERMES_HOME`) through the POSIX and PowerShell container
+  wrappers so helper commands such as `backup-agents` and `restore-agents`
+  honor non-default agent homes. (#2508)
+
 ## [3.6.3] - 2026-11-26
 
 ### Fixed
@@ -6503,7 +6610,9 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.3...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.5...HEAD
+[3.6.5]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.5
+[3.6.4]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.4
 [3.6.3]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.3
 [3.6.2]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.2
 [3.6.1]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.1
