@@ -482,3 +482,303 @@ async fn non_root_proxy_user_cannot_mutate_global_or_profile_scopes() {
     .await
     .expect("control: static root bearer writes _profile");
 }
+
+#[tokio::test]
+async fn non_root_proxy_global_reads_hide_private_profiles() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(tmp.path()).expect("store");
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .expect("workspace");
+    let ordinary = store
+        .writer
+        .get_or_create_project(ws, "ordinary", None)
+        .await
+        .expect("ordinary project");
+    let restricted = store
+        .writer
+        .get_or_create_project(ws, "restricted", None)
+        .await
+        .expect("restricted project");
+    let profile_like_name = store
+        .writer
+        .get_or_create_project(ws, "_Profile.notes", None)
+        .await
+        .expect("ordinary case-sensitive project name");
+    store
+        .writer
+        .set_access_mode(restricted, ai_memory_store::AccessMode::Restricted)
+        .await
+        .expect("restrict project");
+    let alice = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .expect("alice");
+    let private = create_profile_scope(
+        &store.reader,
+        &store.writer,
+        EffectiveProfileShare::User,
+        ws,
+        Some(alice),
+    )
+    .await
+    .expect("private profile");
+    let private_name = user_profile_project(alice);
+
+    let page = |project_id, path: &str, body: &str, links| ai_memory_core::NewPage {
+        workspace_id: ws,
+        project_id,
+        path: ai_memory_core::PagePath::new(path).expect("page path"),
+        title: path.to_owned(),
+        body: body.to_owned(),
+        tier: ai_memory_core::Tier::Semantic,
+        frontmatter_json: json!({}),
+        pinned: false,
+        links,
+        author_id: None,
+        expires_at: None,
+        entities: Vec::new(),
+        evidence: Vec::new(),
+        trust_class: None,
+    };
+    let marker = "proxyprofilevisibilitymarker";
+    store
+        .writer
+        .upsert_page(page(ordinary, "notes/open.md", marker, Vec::new()))
+        .await
+        .expect("open page");
+    store
+        .writer
+        .upsert_page(page(restricted, "notes/restricted.md", marker, Vec::new()))
+        .await
+        .expect("restricted page");
+    store
+        .writer
+        .upsert_page(page(
+            profile_like_name,
+            "notes/profile-like-name.md",
+            marker,
+            Vec::new(),
+        ))
+        .await
+        .expect("ordinary profile-like project page");
+    store
+        .writer
+        .upsert_page(page(
+            private.project_id,
+            "notes/private.md",
+            marker,
+            Vec::new(),
+        ))
+        .await
+        .expect("private profile page");
+    store
+        .writer
+        .upsert_page(page(
+            ordinary,
+            "notes/source.md",
+            "related page seed",
+            vec![
+                ai_memory_core::LinkTarget {
+                    workspace: None,
+                    project: Some("restricted".into()),
+                    path: ai_memory_core::PagePath::new("notes/restricted.md").unwrap(),
+                    relation: None,
+                },
+                ai_memory_core::LinkTarget {
+                    workspace: None,
+                    project: Some("_Profile.notes".into()),
+                    path: ai_memory_core::PagePath::new("notes/profile-like-name.md").unwrap(),
+                    relation: None,
+                },
+                ai_memory_core::LinkTarget {
+                    workspace: None,
+                    project: Some(private_name.clone()),
+                    path: ai_memory_core::PagePath::new("notes/private.md").unwrap(),
+                    relation: None,
+                },
+            ],
+        ))
+        .await
+        .expect("linked seed page");
+
+    let actor_key = |sub: &str| {
+        let context = ActorContext {
+            issuer: Some(ISSUER.to_owned()),
+            sub: Some(sub.to_owned()),
+            ..ActorContext::default()
+        };
+        ai_memory_core::ActorKey {
+            user: context
+                .identity_key()
+                .map(|identity| identity.storage_key()),
+            session_id: None,
+        }
+    };
+    let active_project = ai_memory_core::ActiveProject::new();
+    active_project.set_for(&actor_key(BOB_SUB), ws, ordinary, true);
+    active_project.set_for(&actor_key(ROOT_SUB), ws, ordinary, true);
+
+    let wiki = Wiki::new(tmp.path(), store.writer.clone()).expect("wiki");
+    let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, ordinary)
+        .with_wiki(wiki)
+        .with_active_project(active_project)
+        .with_trusted_proxy_identity(true);
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
+    );
+    let auth_state = AuthState::new(Some(ROOT_TOKEN.to_string()))
+        .with_root_actor(ActorContext {
+            issuer: Some(ISSUER.to_string()),
+            sub: Some(ROOT_SUB.to_string()),
+            ..ActorContext::default()
+        })
+        .with_trusted_proxy_bearer(PROXY_TOKEN);
+    let router =
+        Router::new()
+            .nest_service("/mcp", service)
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(auth_state),
+                require_bearer,
+            ));
+    let proxy_auth = format!("Bearer {PROXY_TOKEN}");
+    let bob_proxy = [
+        ("authorization", proxy_auth.as_str()),
+        ("x-memory-actor-issuer", ISSUER),
+        ("x-memory-actor-sub", BOB_SUB),
+    ];
+    let root_proxy = [
+        ("authorization", proxy_auth.as_str()),
+        ("x-memory-actor-issuer", ISSUER),
+        ("x-memory-actor-sub", ROOT_SUB),
+    ];
+
+    let query = json!({ "query": marker, "global": true, "limit": 100 });
+    let proxy_query = try_mcp_call(&router, "memory_query", query.clone(), &bob_proxy)
+        .await
+        .expect("proxy global query");
+    let proxy_query_text = proxy_query["content"][0]["text"]
+        .as_str()
+        .expect("proxy query JSON");
+    assert!(
+        proxy_query_text.contains("notes/open.md"),
+        "{proxy_query_text}"
+    );
+    assert!(
+        proxy_query_text.contains("notes/restricted.md"),
+        "trusted-proxy access to ordinary restricted projects must remain: {proxy_query_text}"
+    );
+    assert!(
+        proxy_query_text.contains("notes/profile-like-name.md"),
+        "case-sensitive ordinary project names must remain visible: {proxy_query_text}"
+    );
+    assert!(
+        !proxy_query_text.contains("notes/private.md") && !proxy_query_text.contains(&private_name),
+        "private profile leaked through global query: {proxy_query_text}"
+    );
+    let root_query = try_mcp_call(&router, "memory_query", query, &root_proxy)
+        .await
+        .expect("root global query");
+    let root_query_text = root_query["content"][0]["text"]
+        .as_str()
+        .expect("root query JSON");
+    assert!(
+        root_query_text.contains("notes/private.md"),
+        "{root_query_text}"
+    );
+
+    let recent_args = json!({ "limit": 100 });
+    let proxy_recent = try_mcp_call(&router, "memory_recent", recent_args.clone(), &bob_proxy)
+        .await
+        .expect("proxy default-global recent");
+    let proxy_recent_text = proxy_recent["content"][0]["text"]
+        .as_str()
+        .expect("proxy recent JSON");
+    assert!(
+        proxy_recent_text.contains("notes/open.md"),
+        "{proxy_recent_text}"
+    );
+    assert!(
+        proxy_recent_text.contains("notes/restricted.md"),
+        "ordinary restricted project must remain visible to the proxy: {proxy_recent_text}"
+    );
+    assert!(
+        proxy_recent_text.contains("notes/profile-like-name.md"),
+        "case-sensitive ordinary project names must remain visible: {proxy_recent_text}"
+    );
+    assert!(
+        !proxy_recent_text.contains("notes/private.md")
+            && !proxy_recent_text.contains(&private_name),
+        "private profile leaked through global recent: {proxy_recent_text}"
+    );
+    let root_recent = try_mcp_call(&router, "memory_recent", recent_args, &root_proxy)
+        .await
+        .expect("root default-global recent");
+    let root_recent_text = root_recent["content"][0]["text"]
+        .as_str()
+        .expect("root recent JSON");
+    assert!(
+        root_recent_text.contains("notes/private.md"),
+        "{root_recent_text}"
+    );
+
+    let related_args = json!({
+        "workspace": "default",
+        "project": "ordinary",
+        "path": "notes/source.md",
+        "include_related": true,
+        "related_depth": 1,
+    });
+    let proxy_related = try_mcp_call(
+        &router,
+        "memory_read_page",
+        related_args.clone(),
+        &bob_proxy,
+    )
+    .await
+    .expect("proxy related read");
+    let proxy_related_text = proxy_related["content"][0]["text"]
+        .as_str()
+        .expect("proxy related JSON");
+    assert!(
+        proxy_related_text.contains("\"project\": \"restricted\"")
+            && proxy_related_text.contains("notes/restricted.md"),
+        "ordinary restricted link must remain visible to the proxy: {proxy_related_text}"
+    );
+    assert!(
+        proxy_related_text.contains("\"project\": \"_Profile.notes\"")
+            && proxy_related_text.contains("notes/profile-like-name.md"),
+        "case-sensitive ordinary project names must remain visible: {proxy_related_text}"
+    );
+    assert!(
+        !proxy_related_text.contains("private:notes/private.md")
+            && !proxy_related_text.contains(&private_name),
+        "private profile leaked through related walk: {proxy_related_text}"
+    );
+    let root_related = try_mcp_call(&router, "memory_read_page", related_args, &root_proxy)
+        .await
+        .expect("root related read");
+    let root_related_text = root_related["content"][0]["text"]
+        .as_str()
+        .expect("root related JSON");
+    assert!(
+        root_related_text.contains(&private_name) && root_related_text.contains("notes/private.md"),
+        "{root_related_text}"
+    );
+}

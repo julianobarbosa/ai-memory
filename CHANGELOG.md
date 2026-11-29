@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Security
+
+- Excluded private per-operator profiles from global search, recent-page listings,
+  and related-page results for non-root trusted-proxy callers while preserving
+  their documented access to ordinary projects. (#5)
+
 ### Added
 
 - The backup example can publish a GPG AES-256 encrypted online snapshot to a

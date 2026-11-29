@@ -36,6 +36,7 @@ pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Path((workspace, project, path)): Path<(String, String, String)>,
     query: Result<Query<NamespaceQuery>, QueryRejection>,
@@ -44,6 +45,10 @@ pub(crate) async fn handler(
     // too: every page URL takes this extractor, not only namespaces.
     let query = query.map(|Query(q)| q).unwrap_or_default();
     let viewer_id = viewer.as_ref().map(|axum::Extension(v)| v.user());
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        auth.map(|axum::Extension(level)| level),
+        viewer.as_ref().map(|axum::Extension(viewer)| *viewer),
+    );
     if let Err(refusal) = super::authorize_read(&state, viewer, &workspace, &project).await {
         return localized_refusal_response(&i18n, &refusal);
     }
@@ -124,7 +129,7 @@ pub(crate) async fn handler(
         &meta,
         &workspace,
         &project,
-        viewer_id,
+        caller,
         super::api::owner_filter_for(actor),
         &query.knowledge,
     )

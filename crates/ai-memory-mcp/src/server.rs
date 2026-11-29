@@ -2392,21 +2392,6 @@ impl AiMemoryServer {
         ai_memory_store::ScopeCaller::from_auth(level, viewer)
     }
 
-    /// The user whose grants apply to this request, if any do.
-    ///
-    /// Deliberately reads [`ai_memory_core::AuthorizedViewer`] rather than the
-    /// bare `UserId` alongside it. The bare id is always present for a
-    /// database user because attribution must not depend on a policy setting;
-    /// this one is stamped only when an operator has switched per-repository
-    /// authorization on, and never for root. `None` therefore means "no
-    /// per-repository check applies" — an open install, an install that has
-    /// not enabled authorization, or the operator.
-    fn viewer_from_parts(
-        parts: Option<&axum::http::request::Parts>,
-    ) -> Option<ai_memory_core::UserId> {
-        Self::caller_from_parts(parts).user_id()
-    }
-
     /// Map a scope-resolution failure to the error the caller can act on.
     ///
     /// A malformed scope argument, or a name that does not resolve to an
@@ -3636,7 +3621,7 @@ impl AiMemoryServer {
                     args.query.clone(),
                     limit,
                     include_expired.then_some(i64::MIN),
-                    Self::viewer_from_parts(Some(&parts)),
+                    Self::caller_from_parts(Some(&parts)),
                     filter,
                 )
                 .await
@@ -4354,7 +4339,7 @@ impl AiMemoryServer {
         if !explicit_scoping && self.active_project.default_global_for(&aps_actor) {
             let global_hits = self
                 .reader
-                .recent_pages_global(limit, Self::viewer_from_parts(Some(&parts)))
+                .recent_pages_global(limit, Self::caller_from_parts(Some(&parts)))
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             return ok_json(&MemoryRecentResponse {
@@ -6685,7 +6670,7 @@ impl AiMemoryServer {
                         proj,
                         page_path.to_string(),
                         depth,
-                        Self::viewer_from_parts(Some(&parts)),
+                        Self::caller_from_parts(Some(&parts)),
                     )
                     .await
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?,

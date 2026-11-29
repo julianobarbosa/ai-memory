@@ -195,6 +195,50 @@ pub(crate) fn readable_repository_predicate(
     )
 }
 
+/// Restrict cross-project reads for the full authenticated caller.
+///
+/// A non-root trusted-proxy caller has no database user id for grant lookup,
+/// but still cannot read another operator's private profile. Ordinary
+/// restricted projects remain visible to the proxy, matching the trusted-proxy
+/// authorization contract. `Unrestricted` keeps the root and single-user paths
+/// unchanged.
+pub(crate) fn readable_repository_filter_for_caller(
+    project_column: &str,
+    caller: crate::ScopeCaller,
+    first_param: usize,
+) -> (String, Vec<Value>) {
+    match caller {
+        crate::ScopeCaller::Unrestricted => (String::new(), Vec::new()),
+        crate::ScopeCaller::User(viewer) => {
+            readable_repository_filter(project_column, Some(viewer), first_param)
+        }
+        crate::ScopeCaller::ProxyUser => (private_profile_exclusion(project_column), Vec::new()),
+    }
+}
+
+/// [`readable_repository_filter_for_caller`] with its values inlined.
+pub(crate) fn readable_repository_predicate_for_caller(
+    project_column: &str,
+    caller: crate::ScopeCaller,
+) -> String {
+    match caller {
+        crate::ScopeCaller::Unrestricted => String::new(),
+        crate::ScopeCaller::User(viewer) => {
+            readable_repository_predicate(project_column, Some(viewer))
+        }
+        crate::ScopeCaller::ProxyUser => private_profile_exclusion(project_column),
+    }
+}
+
+/// Match the core's case-sensitive `starts_with("_profile.")` classification;
+/// SQLite `LIKE` would also hide ordinary names such as `_Profile.notes`.
+fn private_profile_exclusion(project_column: &str) -> String {
+    format!(
+        " AND {project_column} NOT IN (SELECT private_profile.id FROM projects private_profile \
+         WHERE private_profile.name GLOB '_profile.*')"
+    )
+}
+
 /// The one definition of "a repository this user may read", as SQL.
 ///
 /// Callers supply how the user id and the global scope's workspace and project
@@ -3506,8 +3550,10 @@ impl ReaderPool {
     /// Run a full-text search against the FTS5 index, apply the bounded page
     /// authority adjustment, and return the top `is_latest = 1` matches.
     ///
-    /// `viewer` restricts the hits to repositories that user may read — see
-    /// [`readable_repository_filter`]. `None` searches every repository.
+    /// `caller` restricts the hits to repositories that caller may read — see
+    /// [`readable_repository_filter_for_caller`]. A database user sees open
+    /// projects and their grants; a trusted proxy also stays out of private
+    /// profiles; root and single-user installs search every repository.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -3515,8 +3561,9 @@ impl ReaderPool {
         &self,
         query: String,
         limit: usize,
-        viewer: Option<UserId>,
+        caller: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHit>> {
+        let caller = caller.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
@@ -3525,7 +3572,7 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 4);
+                readable_repository_filter_for_caller("pages.project_id", caller, 4);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
@@ -3683,8 +3730,10 @@ impl ReaderPool {
     /// to one SQLite query instead of one search query plus a metadata lookup
     /// per hit.
     ///
-    /// `viewer` restricts the hits to repositories that user may read — see
-    /// [`readable_repository_filter`]. `None` searches every repository.
+    /// `caller` restricts the hits to repositories that caller may read — see
+    /// [`readable_repository_filter_for_caller`]. A database user sees open
+    /// projects and their grants; a trusted proxy also stays out of private
+    /// profiles; root and single-user installs search every repository.
     /// `filter` keeps only pages matching its metadata/path constraints,
     /// before the cut to `limit`.
     ///
@@ -3695,16 +3744,18 @@ impl ReaderPool {
         query: String,
         limit: usize,
         expiry_cutoff_us: Option<i64>,
-        viewer: Option<UserId>,
+        caller: impl Into<crate::ScopeCaller>,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
+        let caller = caller.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let cutoff = expiry_cutoff_us.unwrap_or_else(now_us);
-        let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 4);
+        let (visible, visible_params) =
+            readable_repository_filter_for_caller("pages.project_id", caller, 4);
         let (kept, kept_params) =
             filter.sql("pages", numbered_placeholders(4 + visible_params.len()));
         self.with_conn(move |conn| {
@@ -5182,19 +5233,20 @@ impl ReaderPool {
     /// REAL) — larger still means "ranks first", callers must not read it
     /// as an FTS rank.
     ///
-    /// `viewer` restricts the pages to repositories that user may read — see
-    /// [`readable_repository_filter`]. `None` lists every repository.
+    /// `caller` restricts the pages to repositories that caller may read — see
+    /// [`readable_repository_filter_for_caller`].
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn recent_pages_global(
         &self,
         limit: usize,
-        viewer: Option<UserId>,
+        caller: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
+        let caller = caller.into();
         self.with_conn(move |conn| {
             let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 3);
+                readable_repository_filter_for_caller("pages.project_id", caller, 3);
             let sql = format!(
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
                         {descriptor} AS snip, \
@@ -11790,11 +11842,11 @@ impl ReaderPool {
     ///
     /// Returns an empty vec when the seed is missing or has no neighbours.
     ///
-    /// `viewer` filters every hop the way [`Self::page_links`] filters its far
-    /// end: a page in a project the viewer cannot read is neither returned
-    /// nor walked through, so nothing reachable only through it is returned
-    /// either. `None` (root, or per-repository authorization off) walks every
-    /// latest unexpired page.
+    /// `caller` filters every hop the way [`Self::page_links`] filters its far
+    /// end: a private profile is neither returned nor walked through for a
+    /// non-root trusted-proxy caller, so nothing reachable only through it is
+    /// returned either. Ordinary project visibility follows the caller's
+    /// existing authorization contract.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -11804,8 +11856,9 @@ impl ReaderPool {
         project_id: ProjectId,
         path: String,
         depth: u8,
-        viewer: Option<UserId>,
+        caller: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<RelatedNode>> {
+        let caller = caller.into();
         let depth = depth.clamp(1, RELATED_WALK_MAX_DEPTH);
         self.with_conn(move |conn| {
             let seed: Option<Vec<u8>> = conn
@@ -11826,7 +11879,7 @@ impl ReaderPool {
             // `pg.id` so the walk can continue from each neighbour. One
             // cutoff for every hop of this walk.
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
-            let visible = readable_repository_predicate("pg.project_id", viewer);
+            let visible = readable_repository_predicate_for_caller("pg.project_id", caller);
             let ttl = not_expired("pg", "?2");
             let now = now_us();
             let outgoing = format!(

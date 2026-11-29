@@ -90,6 +90,7 @@ pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Query(params): Query<SearchParams>,
 ) -> Response {
@@ -98,6 +99,10 @@ pub(crate) async fn handler(
         .explain
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes"));
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        auth.map(|axum::Extension(level)| level),
+        viewer.as_ref().map(|axum::Extension(viewer)| *viewer),
+    );
     let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
     let mut scope = match non_empty(params.scope.as_deref()) {
         Some(value) => match value.split_once('/') {
@@ -259,7 +264,7 @@ pub(crate) async fn handler(
             let started = explain.then(std::time::Instant::now);
             let raw = match state
                 .reader
-                .search_pages_with_meta(query.clone(), limit + 1, None, viewer, filter)
+                .search_pages_with_meta(query.clone(), limit + 1, None, caller, filter)
                 .await
             {
                 Ok(raw) => raw,
@@ -292,7 +297,7 @@ pub(crate) async fn handler(
             }
         }
         None => {
-            let recent = match state.reader.recent_pages_global(RECENT_LIMIT, viewer).await {
+            let recent = match state.reader.recent_pages_global(RECENT_LIMIT, caller).await {
                 Ok(recent) => recent,
                 Err(error) => return internal(error),
             };

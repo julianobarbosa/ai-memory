@@ -3,9 +3,9 @@ name: "Encrypted ai-memory backup destinations"
 task: "Add encrypted OneDrive tarball support to the ai-memory backup example"
 slug: encrypted-ai-memory-onedrive-backup
 phase: complete
-progress: 7/7
+progress: 10/10
 started: 2026-11-24
-updated: 2026-11-24
+updated: 2026-11-26
 principal_stated_goal: "build — a tar with a secret passphase in onedrive too; local-first, then github repo"
 principal_stated_goal_locked: 2026-11-24
 principal_stated_goal_source: prompt
@@ -43,6 +43,12 @@ The existing backup example remains simple and local-first while gaining:
 
 - [x] ISC-7: README and systemd example document OneDrive setup, secret storage, restore, and the fact that passphrase is required for decryption. Evidence: example README and service include the destination, owner-only passphrase file, 1Password recovery note, decryption command, and retention settings.
 
+- [x] ISC-8: A non-root trusted-proxy global read never returns another operator's private profile. Evidence: `non_root_proxy_global_reads_hide_private_profiles` and `global_web_search_hides_private_profiles_from_proxy_callers` pass with no private-profile path or project name in proxy results.
+
+- [x] ISC-9: A root global read continues to return private per-operator profiles. Evidence: the same MCP and web integration tests assert the root controls return the private page.
+
+- [x] ISC-10: A trusted-proxy global read continues to return ordinary restricted projects. Evidence: the MCP integration test asserts an ordinary restricted page remains visible through query, recent and related results.
+
 ## Anti-criteria
 
 - Passphrases, plaintext archives, bearer tokens, provider secrets, or decrypted memory are committed to git.
@@ -60,6 +66,9 @@ The existing backup example remains simple and local-first while gaining:
 | ISC-5 | Baseline case in same suite |
 | ISC-6 | Retention fixtures in same suite |
 | ISC-7 | `bash -n` and documented command/path readback |
+| ISC-8 | `non_root_proxy_global_reads_hide_private_profiles` and `global_web_search_hides_private_profiles_from_proxy_callers` |
+| ISC-9 | Root controls in the same MCP and web integration tests |
+| ISC-10 | Ordinary restricted-project controls in `non_root_proxy_global_reads_hide_private_profiles` |
 
 ## Out of Scope
 
@@ -72,9 +81,11 @@ The existing backup example remains simple and local-first while gaining:
 
 - 2026-11-24: Use GPG symmetric encryption in the backup example because it is widely available and avoids embedding passphrases in process arguments by reading from file descriptor 3/stdin.
 - 2026-11-24: OneDrive means a configured local mount/sync directory (`ONEDRIVE_DIR`), which the script copies encrypted archives into atomically.
+- 2026-11-26: Trusted-proxy callers remain unrestricted for ordinary projects; global retrieval and related-page expansion filter private per-operator profiles because a proxy caller has no database-user identity.
 
 ## Status
 
+- acceptance: pass 2026-11-26 — focused MCP/web integration output proves proxy results omit the private profile while root results include it.
 - `bash -n docs/examples/backup/ai-memory-snapshot.sh tests/backup_snapshot.sh` passed.
 - `shellcheck docs/examples/backup/ai-memory-snapshot.sh tests/backup_snapshot.sh` passed.
 - `bash tests/backup_snapshot.sh` passed.
@@ -82,3 +93,8 @@ The existing backup example remains simple and local-first while gaining:
 - `git diff --check` passed.
 - Acceptance: real local workflow exercised through fake git remote and fake OneDrive sync directory; encrypted archive decrypted byte-for-byte to the local online snapshot; overlap, unsafe-secret, missing-secret, inherited-config, and independent-retention cases passed (2026-11-24).
 - Review mitigation: addressed Sourcery comments 1–13 and CodeRabbit's inherited-environment, private-staging, and systemd findings.
+- `cargo t -p ai-memory-mcp -p ai-memory-web -p ai-memory-store -E 'test(/non_root_proxy_global_reads_hide_private_profiles|global_web_search_hides_private_profiles_from_proxy_callers|a_trusted_proxy_user_is_not_subject_to_restricted_without_a_db_identity|related_walk/)'` passed (18/18).
+- `cargo t` passed (8,544 tests; 116 skipped).
+- `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`, `git diff --check`, and `scripts/check-changelog-sections.sh` passed.
+- `IsaCheck.ts bar` still reports pre-existing compound criteria ISC-1, ISC-3–ISC-7; the new ISC-8–ISC-10 are atomic.
+- Review triage: ordinary restricted-project proxy access is preserved per the existing trust-proxy contract; separate pre-existing web scoped/direct profile paths are deferred in `_bmad-output/implementation-artifacts/deferred-work.md`.

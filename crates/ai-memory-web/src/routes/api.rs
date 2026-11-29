@@ -434,6 +434,7 @@ async fn history_handler(
 async fn search_handler(
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     RawQuery(raw_query): RawQuery,
 ) -> Result<Response, Response> {
@@ -441,16 +442,39 @@ async fn search_handler(
     let request = query
         .try_into_request()
         .map_err(ApiFailure::into_response)?;
-    search_with_request(&state, request, viewer_of(viewer), &owner_filter_for(actor)).await
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        auth.map(|axum::Extension(level)| level),
+        viewer.as_ref().map(|axum::Extension(viewer)| *viewer),
+    );
+    search_with_request(
+        &state,
+        request,
+        viewer_of(viewer),
+        caller,
+        &owner_filter_for(actor),
+    )
+    .await
 }
 
 async fn search_post_handler(
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Json(request): Json<SearchRequest>,
 ) -> Result<Response, Response> {
-    search_with_request(&state, request, viewer_of(viewer), &owner_filter_for(actor)).await
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        auth.map(|axum::Extension(level)| level),
+        viewer.as_ref().map(|axum::Extension(viewer)| *viewer),
+    );
+    search_with_request(
+        &state,
+        request,
+        viewer_of(viewer),
+        caller,
+        &owner_filter_for(actor),
+    )
+    .await
 }
 
 // A global search is FTS5 over every readable repository, as
@@ -461,6 +485,7 @@ async fn search_with_request(
     state: &WebState,
     request: SearchRequest,
     viewer: Option<ai_memory_core::UserId>,
+    caller: ai_memory_store::ScopeCaller,
     owner: &ai_memory_core::OwnerFilter,
 ) -> Result<Response, Response> {
     let term = request.q.trim().to_owned();
@@ -485,7 +510,7 @@ async fn search_with_request(
         ));
     }
     let hits = match scoped_search_mode(state, &request, viewer).await? {
-        SearchMode::Global => state.reader.search_pages(term, limit, viewer).await,
+        SearchMode::Global => state.reader.search_pages(term, limit, caller).await,
         SearchMode::Scoped(scopes) => {
             let scopes: Vec<(WorkspaceId, ProjectId)> = scopes
                 .iter()
