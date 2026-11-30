@@ -3770,9 +3770,9 @@ pub fn insert_observation(
 /// Ingest-keys older than this are swept opportunistically on every keyed
 /// insert. Ordinary keys only need to outlive the client spool (7 days + retry
 /// backoff); recovery keys remain tied to their stored session until it is purged.
-const INGEST_KEY_TTL_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
+pub(crate) const INGEST_KEY_TTL_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
 
-fn recovery_ingest_key(key: &str) -> bool {
+pub(crate) fn recovery_ingest_key(key: &str) -> bool {
     key.strip_prefix("recovery_").is_some_and(|digest| {
         digest.len() == 55 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
@@ -4053,16 +4053,16 @@ pub fn admit_hook_session_event(
         agent_kind: session.agent_kind,
         owner,
     };
-    if session_end && ended_at.is_some() {
-        let count: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
-            params![session.id.as_bytes()],
-            |r| r.get(0),
-        )?;
-        if count <= ended_count {
-            tx.commit()?;
-            return Ok(HookSessionAdmission::AlreadyEnded { session: guard });
-        }
+    if session_end
+        && ended_at.is_some()
+        && !crate::reader::session_has_substantive_work_after_watermark(
+            &tx,
+            session.id,
+            ended_count,
+        )?
+    {
+        tx.commit()?;
+        return Ok(HookSessionAdmission::AlreadyEnded { session: guard });
     }
     let ingest = if let Some(key) = ingest_key {
         tx.execute(
@@ -7722,10 +7722,12 @@ SELECT id, workspace_id, project_id, path, length(body), substr(body, 1, ?1) \
 /// measurement of what the confirmed run would do.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReclaimLedgerVersionsSummary {
-    /// Ledger `(workspace, project, path)` coordinates holding residue.
+    /// Distinct ledger `(workspace, project, path)` coordinates selected.
     pub ledger_paths: u64,
     /// `pages` rows selected for deletion.
     pub pages_deleted: u64,
+    /// Selected live ledger rows.
+    pub latest_deleted: u64,
     /// Bytes of page body those rows carried. Logical payload, not freed
     /// bytes: the file only shrinks when `compacted` ran.
     pub bytes_deleted: u64,
@@ -7860,6 +7862,7 @@ pub fn reclaim_ledger_versions(
     let mut summary = ReclaimLedgerVersionsSummary {
         ledger_paths: ledger_paths.len() as u64,
         pages_deleted: doomed.len() as u64,
+        latest_deleted: 0,
         bytes_deleted,
         dropped_latest: false,
         bytes_before,
@@ -7889,9 +7892,18 @@ pub fn reclaim_ledger_versions(
             }
             let id: Vec<u8> = row.get(0)?;
             latest.push(PageId::from_slice(&id)?);
+            let workspace: Vec<u8> = row.get(3)?;
+            let project: Vec<u8> = row.get(4)?;
+            ledger_paths.insert((
+                WorkspaceId::from_slice(&workspace)?.to_string(),
+                ProjectId::from_slice(&project)?.to_string(),
+                row.get(5)?,
+            ));
             bytes_deleted = bytes_deleted.saturating_add(row.get::<_, i64>(1)?.max(0) as u64);
         }
-        summary.pages_deleted += latest.len() as u64;
+        summary.latest_deleted = latest.len() as u64;
+        summary.ledger_paths = ledger_paths.len() as u64;
+        summary.pages_deleted += summary.latest_deleted;
         summary.bytes_deleted = bytes_deleted;
         summary.dropped_latest = !latest.is_empty();
         doomed.extend(latest);
@@ -8736,7 +8748,16 @@ pub fn purge_project(
     // Query signals this project's sessions filed under OTHER projects carry
     // their query text; the cascade below only reaches this project's rows.
     // Must run before the cascade removes the sessions it matches against.
-    delete_query_signals_of_sessions(&tx, "project_id = ?1", &pid[..])?;
+    // A project id paired with another workspace deletes no project, so it
+    // must not take that live project's signals either.
+    let owned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND workspace_id = ?2)",
+        rusqlite::params![&pid[..], workspace_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    if owned {
+        delete_query_signals_of_sessions(&tx, "project_id = ?1", &pid[..])?;
+    }
 
     // Cascade handles pages / sessions / observations / handoffs /
     // page_embeddings. The workspace row is intentionally left intact —

@@ -3569,6 +3569,24 @@ from those you've enabled. To pin a specific model instead, use an id from
 [Standard Compute docs](https://docs.standardcompute.com) for details. This
 example configures the LLM only; configure embeddings separately.
 
+[LLMTR](https://llmtr.com) is a prepaid OpenAI-compatible LLM gateway and also
+uses the existing `openai-compat` provider. Create a key at
+https://llmtr.com/dashboard/keys and pass it through the generic compatibility
+credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
+-e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
+-e LLM_API_KEY="$LLMTR_API_KEY"
+```
+
+Model ids use the `vendor/model` format, e.g. `qwen/qwen3.8-flash` or
+`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` is public and
+lists the current ids. Some models in that listing only support the Responses
+API, so pick one whose `supported_endpoints` includes `/v1/chat/completions`.
+This example configures the LLM only; configure embeddings separately.
+
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 
 ```bash
@@ -4104,7 +4122,8 @@ home-directory labels can prevent the helper container from reaching agent
 config even when its UID and GID match the host user. The wrapper checks both
 the host enforcement mode and the engine's advertised security options. For the
 short-lived helper commands that touch host files (`install-*`, `setup-agent`,
-`uninstall`, `backup`, `restore`, `bootstrap`, and `doctor`), it adds
+`uninstall`, `backup`, `restore`, `backup-agents`, `restore-agents`,
+`bootstrap`, and `doctor`), it adds
 `--security-opt label=disable`; thin-client commands remain confined when they
 use the named data volume and implicit configuration. An explicit `--config` path or a valid
 host-backed `AI_MEMORY_DATA_DIR` also activates the host-file treatment. This
@@ -4234,13 +4253,20 @@ the binary is genuine. Point it only at origins you control. Prefer an
 on-path attacker can substitute both the archive and its matching checksum.
 Each response body is capped at 128 MiB.
 
-When no `server_url` or `AI_MEMORY_SERVER_URL` is set, the Claude Code
-refresh reuses the endpoint shared by its installed native hooks and leaves
-the hook credential files alone. If the hook commands use different URLs,
-contain inline credentials, or cannot be safely re-rendered as native hooks,
-upgrade refreshes the staged scripts and keeps the existing settings. To
-update those hooks, re-run `ai-memory install-hooks --apply --agent claude-code`
-with the original connection options.
+When no `server_url` or `AI_MEMORY_SERVER_URL` is set, the refresh reuses the
+endpoint an agent's installed native hooks share and leaves the hook
+credential files alone. This covers Claude Code, Codex, Copilot CLI, Cursor,
+Gemini CLI, Kimi Code and the other agents whose hooks file
+`install-hooks --apply` writes; the generated integrations (OpenCode, Omp, Pi,
+OpenClaw) keep the endpoint their file names. If Claude Code's hook commands
+use different URLs, contain inline credentials, or cannot be safely
+re-rendered as native hooks, upgrade refreshes the staged scripts and keeps
+the existing settings. To update those hooks, re-run
+`ai-memory install-hooks --apply --agent claude-code` with the original
+connection options. Another agent's hooks in that state are refreshed as
+before, with the configured connection, so re-run
+`ai-memory install-hooks --apply --agent <agent>` with the original
+`--server-url` and `--auth-token` if they pointed at a remote server.
 
 ### Hook files after an update
 

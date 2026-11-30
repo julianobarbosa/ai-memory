@@ -11,8 +11,8 @@
 use std::sync::{Arc, Mutex};
 
 use ai_memory_core::{
-    ActorContext, AuthorizedViewer, NewUser, PagePath, ProjectId, Tier, UserId, UserRole,
-    WorkspaceId,
+    ActorContext, AuthLevel, AuthorizedViewer, NewUser, PagePath, ProjectId, Tier, UserId,
+    UserRole, WorkspaceId,
 };
 use ai_memory_llm::{
     Embedder, RerankCandidate, RerankScore, RerankStage, Reranker, SyntheticEmbedder,
@@ -115,6 +115,10 @@ async fn fixture(restricted: bool) -> Fixture {
 }
 
 fn web(f: &Fixture, recall: Recall) -> axum::Router {
+    web_with_proxy(f, recall, false)
+}
+
+fn web_with_proxy(f: &Fixture, recall: Recall, trusted_proxy_identity: bool) -> axum::Router {
     split_web_routers(
         true,
         f.store.reader.clone(),
@@ -126,7 +130,7 @@ fn web(f: &Fixture, recall: Recall) -> axum::Router {
             web_slug: "/web",
             base_href: "/web/",
             base_path: "",
-            trusted_proxy_identity: false,
+            trusted_proxy_identity,
             recall,
             runtime: None,
             health: None,
@@ -148,6 +152,25 @@ async fn get(app: &axum::Router, uri: &str, viewer: Option<UserId>) -> (StatusCo
         .unwrap();
     let status = resp.status();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn get_as(app: &axum::Router, uri: &str, level: AuthLevel) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .extension(level)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
     (status, String::from_utf8_lossy(&body).into_owned())
@@ -452,6 +475,87 @@ async fn search_without_a_term_lists_only_readable_projects_pages() {
     let (_, body) = get(&app, "/web/search", None).await;
     assert!(body.contains("notes/rotation.md"), "{body}");
     assert!(body.contains("notes/beta-rotation.md"), "{body}");
+}
+
+/// A global web search receives the full auth tier: a trusted proxy may still
+/// search ordinary restricted projects but cannot enumerate another user's
+/// private profile. Root remains the unrestricted control.
+#[tokio::test]
+async fn global_web_search_hides_private_profiles_from_proxy_callers() {
+    let f = fixture(true).await;
+    let ws = f
+        .store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let alice = human(&f.store, "alice").await;
+    let private = ai_memory_store::create_profile_scope(
+        &f.store.reader,
+        &f.store.writer,
+        ai_memory_core::profile::EffectiveProfileShare::User,
+        ws,
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    let marker = "proxyprivateprofilewebmarker";
+    f.wiki
+        .write_page(req(
+            ws,
+            f.alpha,
+            "notes/proxy-visible.md",
+            &format!("ordinary restricted project {marker}"),
+        ))
+        .await
+        .unwrap();
+    f.wiki
+        .write_page(req(
+            ws,
+            private.project_id,
+            "notes/private-profile.md",
+            &format!("private profile {marker}"),
+        ))
+        .await
+        .unwrap();
+    let app = web_with_proxy(&f, Recall::default(), true);
+    let uri = format!("/web/search?q={marker}");
+
+    let (status, proxy_body) = get_as(&app, &uri, AuthLevel::User).await;
+    assert_eq!(status, StatusCode::OK, "{proxy_body}");
+    assert!(
+        proxy_body.contains("notes/proxy-visible.md"),
+        "{proxy_body}"
+    );
+    assert!(
+        !proxy_body.contains("notes/private-profile.md"),
+        "{proxy_body}"
+    );
+
+    let api_uri = format!("/api/v1/search?q={marker}");
+    let (status, api_proxy_body) = get_as(&app, &api_uri, AuthLevel::User).await;
+    assert_eq!(status, StatusCode::OK, "{api_proxy_body}");
+    assert!(
+        api_proxy_body.contains("notes/proxy-visible.md"),
+        "{api_proxy_body}"
+    );
+    assert!(
+        !api_proxy_body.contains("notes/private-profile.md"),
+        "{api_proxy_body}"
+    );
+
+    let (status, root_body) = get_as(&app, &uri, AuthLevel::Root).await;
+    assert_eq!(status, StatusCode::OK, "{root_body}");
+    assert!(
+        root_body.contains("notes/private-profile.md"),
+        "{root_body}"
+    );
+    let (status, api_root_body) = get_as(&app, &api_uri, AuthLevel::Root).await;
+    assert_eq!(status, StatusCode::OK, "{api_root_body}");
+    assert!(
+        api_root_body.contains("notes/private-profile.md"),
+        "{api_root_body}"
+    );
 }
 
 /// Web and `/api/v1` project search apply `memory_query`'s owner rule to
