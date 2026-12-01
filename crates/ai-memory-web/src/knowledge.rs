@@ -4,7 +4,7 @@ use crate::{
     templates::{HitTrace, encode_segment, page_href, session_href},
 };
 use ai_memory_core::{OwnerFilter, Tier};
-use ai_memory_store::{PageFilter, PageMeta, PageProvenance};
+use ai_memory_store::{PageFilter, PageMeta, PageProvenance, ScopeCaller};
 use axum::http::StatusCode;
 use std::sync::Arc;
 
@@ -70,11 +70,10 @@ pub(crate) async fn view(
     meta: &PageMeta,
     workspace: &str,
     project: &str,
-    caller: ai_memory_store::ScopeCaller,
+    viewer: ScopeCaller,
     owner: OwnerFilter,
     q: &KnowledgeQuery,
 ) -> Result<KnowledgeView, StatusCode> {
-    let viewer = caller.user_id();
     let bad = StatusCode::BAD_REQUEST;
     if [
         &q.recall_q,
@@ -163,7 +162,7 @@ pub(crate) async fn view(
         if global {
             let hits = state
                 .reader
-                .search_pages_with_meta(query.clone(), limit + 1, None, caller, filter)
+                .search_pages_with_meta(query.clone(), limit + 1, None, viewer, filter)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             recall_note=match hits.iter().take(limit).position(|h|h.id==page_id){Some(i)=>format!("Recomputed now: cross-project FTS-only retrieval, position {}. This stream has no hybrid RRF explanation.",i+1),None=>"Recomputed now: this page is outside the current result window. It may have changed or expired.".into()};
