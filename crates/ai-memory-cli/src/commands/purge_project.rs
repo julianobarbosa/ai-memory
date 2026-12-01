@@ -12,7 +12,16 @@ use crate::http_client::{ServerEndpoint, post_json};
 #[derive(Serialize)]
 struct PurgeProjectRequest {
     workspace: String,
-    project: String,
+    /// Exactly one of `project` / `project_id` is `Some`; the other is omitted
+    /// from the wire so an older server's `project: String` still sees what it
+    /// expects when the operator used the name form. (#1208)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    /// Set instead of `project` when the operator passed `--project-id`: the
+    /// server resolves the row by id, bypassing the name/legacy/canonical
+    /// lookup that a collision would otherwise send to the wrong row. (#1208)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
     confirm: bool,
     /// Purge even when a managed workstream still holds a live run lease.
     force: bool,
@@ -34,6 +43,7 @@ struct PurgeProjectRequest {
 /// confirmed run or `"Would purge"` for a preview — everything else about
 /// the line is identical, so a script matching one also matches the other.
 fn purge_summary_line(verb: &str, label: &str, report: &serde_json::Value) -> String {
+    let label = super::show::terminal_text(label);
     let pages = report["pages_deleted"].as_u64().unwrap_or(0);
     let sessions = report["sessions_deleted"].as_u64().unwrap_or(0);
     let observations = report["observations_deleted"].as_u64().unwrap_or(0);
@@ -71,6 +81,30 @@ fn purge_summary_line(verb: &str, label: &str, report: &serde_json::Value) -> St
     line
 }
 
+/// The exact command that performs the purge the refusal just previewed.
+///
+/// Rebuilt from `args` rather than hand-written, the same way
+/// `move_session::apply_command` does, so the printed command cannot drift
+/// from the request the preview was computed with. Every flag the operator
+/// passed has to reappear here: the preview above was computed WITH
+/// `force`/`compact`, so a command that silently dropped them would not
+/// reproduce the operation the operator was just shown — and a dropped
+/// `--force` means the server answers the pasted command with a 409 `managed
+/// run lease is active`, which is the exact condition `--force` exists to
+/// override.
+fn confirm_command(workspace: &str, target_flag: &str, args: &PurgeProjectArgs) -> String {
+    let workspace = super::render_shared::native_shell_quote(workspace);
+    let mut cmd = format!("ai-memory purge-project --workspace {workspace} {target_flag}");
+    if args.force {
+        cmd.push_str(" --force");
+    }
+    if args.compact {
+        cmd.push_str(" --compact");
+    }
+    cmd.push_str(" --confirm");
+    cmd
+}
+
 /// Decide what to print, if anything, before the refusal — pure, so it is
 /// unit-tested without a server. `fallback_label` is used only when the
 /// server's own report has no `label` field.
@@ -85,11 +119,37 @@ fn preview_message(outcome: &PreviewOutcome, fallback_label: &str) -> Option<Str
     }
 }
 
+/// Warning printed when `--confirm` is used without naming the target.
+///
+/// The derived name is correct only when the operator is standing in the
+/// checkout they mean. `--confirm` typed from the wrong directory deletes
+/// that directory's project, and nothing in the request distinguishes the two
+/// cases, so the command names what it resolved and how to say it explicitly
+/// (#1642). Enforcing the explicit name outright would remove an existing
+/// invocation, so this stays a deprecation until the next major.
+fn derived_target_warning(
+    workspace: &str,
+    target_flag: &str,
+    target_label: &str,
+    args: &PurgeProjectArgs,
+) -> String {
+    format!(
+        "warning: purge-project --confirm without --project or --project-id is deprecated and \
+         will be refused in ai-memory 4.0.\n\
+         This directory resolves to {workspace}/{target_label}\n\n\
+         If that is the project to purge, name it:\n\n  {}",
+        confirm_command(workspace, target_flag, args),
+    )
+}
+
 /// Run the `purge-project` subcommand.
 ///
 /// Resolves the project name (auto-derived from the git repo root when
-/// `--project` is omitted), requires `--confirm` before sending the
-/// destructive request, then prints the JSON summary.
+/// `--project` is omitted) -- or, when `--project-id` is given, skips name
+/// resolution and targets that id directly, which is the only way to reach a
+/// legacy row whose name is shadowed by another project's `legacy_name` --
+/// requires `--confirm` before sending the destructive request, then prints
+/// the JSON summary.
 ///
 /// Without `--confirm`, first asks the server for a preview (`dry_run:
 /// true`, which wins over `confirm` server-side): the server reports the
@@ -110,39 +170,95 @@ fn preview_message(outcome: &PreviewOutcome, fallback_label: &str) -> Option<Str
 /// preview surfaced), the server is unreachable, or the server returns a
 /// non-2xx response.
 pub async fn run(config: &Config, args: PurgeProjectArgs) -> Result<()> {
-    let (workspace, project) =
-        super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
+    let i18n = &config.i18n;
+    super::refuse_empty_explicit(args.workspace.as_deref(), "--workspace")?;
+    super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
+    super::refuse_empty_explicit(args.project_id.as_deref(), "--project-id")?;
+    // An id target skips name resolution entirely: `resolve_scope` would
+    // auto-derive a project name from the CWD, which is exactly the ambiguity
+    // `--project-id` exists to sidestep. The workspace still resolves the
+    // normal way (marker, else `default`), since the server needs it to scope
+    // the id lookup.
+    let (workspace, project, project_id) = match &args.project_id {
+        Some(id) => (
+            super::resolve_workspace(config, args.workspace.as_deref())?,
+            None,
+            Some(id.clone()),
+        ),
+        None => {
+            let (ws, project) =
+                super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
+            (ws, Some(project), None)
+        }
+    };
+    // The flag that names the target, for the refusal's "re-run with" line and
+    // the preview's fallback label. A `--project-id` run has no resolved name
+    // to print, so the id stands in.
+    let (target_flag, target_label) = match (&project, &project_id) {
+        (Some(project), _) => (
+            format!(
+                "--project {}",
+                super::render_shared::native_shell_quote(project)
+            ),
+            project.clone(),
+        ),
+        (None, Some(id)) => (
+            format!(
+                "--project-id {}",
+                super::render_shared::native_shell_quote(id)
+            ),
+            id.clone(),
+        ),
+        (None, None) => bail!(
+            "{}",
+            i18n.text("cli-move-project-one-of-project-or-project-id-is-required")
+        ),
+    };
 
     if !args.confirm {
         let request = PurgeProjectRequest {
             workspace: workspace.clone(),
             project: project.clone(),
+            project_id: project_id.clone(),
             confirm: false,
             force: args.force,
             compact: args.compact,
             dry_run: true,
         };
-        let outcome = run_preview(config, "/admin/purge-project", &request).await;
-        let fallback_label = format!("{}/{}", workspace, project);
+        let outcome = run_preview(config, "/admin/purge-project", &request).await?;
+        let fallback_label = format!("{}/{}", workspace, target_label);
         if let Some(line) = preview_message(&outcome, &fallback_label) {
             println!("{line}");
         }
         bail!(
-            "purge-project is destructive and irreversible.\n\
-             Re-run with --confirm to proceed:\n\n  \
-             ai-memory purge-project --workspace {} --project {} --confirm",
-            workspace,
-            project,
+            "{}",
+            crate::localization::format(
+                i18n,
+                "cli-purge-project-purge-project-is-destructive-and-irreversible-re-run-with-confirm-to-proceed",
+                &[(
+                    "value0",
+                    confirm_command(&workspace, &target_flag, &args).to_string()
+                )]
+            )
         );
     }
 
-    let endpoint = ServerEndpoint::from_config_resolving_auth(config).await;
+    let endpoint = ServerEndpoint::for_checkout(config).await?;
+    // The name was derived, not typed: say so before the irreparable step, and
+    // name the exact command that would have been unambiguous (#1642).
+    if args.project.is_none() && args.project_id.is_none() {
+        eprintln!(
+            "{}",
+            derived_target_warning(&workspace, &target_flag, &target_label, &args)
+        );
+    }
     let report: serde_json::Value = post_json(
         &endpoint,
         "/admin/purge-project",
         &PurgeProjectRequest {
             workspace: workspace.clone(),
             project: project.clone(),
+            project_id: project_id.clone(),
             confirm: true,
             force: args.force,
             compact: args.compact,
@@ -152,37 +268,32 @@ pub async fn run(config: &Config, args: PurgeProjectArgs) -> Result<()> {
     .await?;
 
     // Human-friendly one-liner followed by the raw JSON for scripting.
-    let fallback_label = format!("{}/{}", workspace, project);
+    let fallback_label = format!("{}/{}", workspace, target_label);
     let label = report["label"].as_str().unwrap_or(&fallback_label);
     println!("{}", purge_summary_line("Purged", label, &report));
     if let Some(ids) = report["workstream_ids"].as_array()
         && !ids.is_empty()
     {
         println!(
-            "The following workstream segment directories are now orphaned under \
-             <data_dir>/raw/workstreams/ and can be removed:"
-        );
+            "{}", i18n.text("cli-purge-project-the-following-workstream-segment-directories-are-now-orphaned-under-data-dir"));
         for id in ids.iter().filter_map(serde_json::Value::as_str) {
-            println!("  - {id}");
+            println!("  - {}", super::show::terminal_text(id));
         }
     }
     if let Some(failed) = report["files_failed"].as_array()
         && !failed.is_empty()
     {
         println!(
-            "Warning: {} wiki file(s) could not be removed from disk (DB rows are gone).",
-            failed.len()
-        );
+            "{}", i18n.format("cli-purge-project-warning-wiki-file-s-could-not-be-removed-from-disk-db-rows-are-gone", &[("value0", format!("{}", failed.len()))]));
     }
     if report["compacted"].as_bool().unwrap_or(false) {
-        println!("Database compacted: freed bytes reclaimed.");
+        println!(
+            "{}",
+            i18n.text("cli-purge-project-database-compacted-freed-bytes-reclaimed")
+        );
     } else {
         println!(
-            "Note: this was a logical delete. The project is unreachable through \
-             the API and search, but its bytes remain in the database file until \
-             it is rewritten. Re-run with --compact to reclaim them (slow), and \
-             see docs/lifecycle-ops.md for what that does and does not guarantee."
-        );
+            "{}", i18n.text("cli-purge-project-note-this-was-a-logical-delete-the-project-is-unreachable-through-the-api-an"));
     }
     Ok(())
 }
@@ -209,6 +320,62 @@ mod tests {
             "compacted": false,
             "dry_run": dry_run,
         })
+    }
+
+    fn args() -> PurgeProjectArgs {
+        PurgeProjectArgs {
+            force: false,
+            workspace: Some("default".into()),
+            project: Some("my-project".into()),
+            project_id: None,
+            confirm: false,
+            compact: false,
+        }
+    }
+
+    /// The command the refusal hands the operator must round-trip every flag
+    /// they passed. The preview printed just above it was computed WITH
+    /// `force`, so a command missing `--force` does not reproduce the
+    /// operation the operator was shown — it gets a 409 `managed run lease is
+    /// active` from the server, on exactly the condition `--force` suppresses.
+    #[test]
+    fn confirm_command_repeats_force_and_compact() {
+        let mut a = args();
+        a.force = true;
+        a.compact = true;
+        assert_eq!(
+            confirm_command("default", "--project my-project", &a),
+            "ai-memory purge-project --workspace default --project my-project \
+             --force --compact --confirm"
+        );
+    }
+
+    /// And the mirror: a run with neither flag must not start emitting flags
+    /// nobody asked for — pasting `--force` into a plain purge would silently
+    /// widen it to delete a live run's lease.
+    #[test]
+    fn confirm_command_omits_flags_the_operator_did_not_pass() {
+        let mut a = args();
+        a.project = None;
+        a.project_id = Some("0192b6a1-4c2e-7d3f-8a5b-1234567890ab".into());
+        assert_eq!(
+            confirm_command(
+                "default",
+                "--project-id 0192b6a1-4c2e-7d3f-8a5b-1234567890ab",
+                &a
+            ),
+            "ai-memory purge-project --workspace default \
+             --project-id 0192b6a1-4c2e-7d3f-8a5b-1234567890ab --confirm"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn confirm_command_quotes_free_form_scope_names() {
+        assert_eq!(
+            confirm_command("team space", "--project 'api; echo nope'", &args()),
+            "ai-memory purge-project --workspace 'team space' --project 'api; echo nope' --confirm"
+        );
     }
 
     /// Pins the exact wording and field order a script would grep for.
@@ -331,10 +498,18 @@ mod tests {
     // above.
     // -----------------------------------------------------------------
 
+    /// The preview follows this checkout's marker (#2016), so the config pins
+    /// the directory and home to the temp dir: a marker above the developer's
+    /// checkout must not decide where these previews go.
     fn config_for(tmp: &tempfile::TempDir, server_url: String) -> Config {
+        let dir = tmp.path().to_string_lossy().into_owned();
         Config {
             data_dir: tmp.path().to_path_buf(),
             server_url,
+            runtime_env: crate::config::RuntimeEnv::with_host_cwd_and_home_for_tests(
+                dir.clone(),
+                dir,
+            ),
             ..Config::default()
         }
     }
@@ -360,7 +535,8 @@ mod tests {
     fn preview_request() -> PurgeProjectRequest {
         PurgeProjectRequest {
             workspace: "default".into(),
-            project: "scratch".into(),
+            project: Some("scratch".into()),
+            project_id: None,
             confirm: false,
             force: false,
             compact: false,
@@ -380,7 +556,9 @@ mod tests {
         )
         .await;
         let config = config_for(&tmp, url);
-        let outcome = run_preview(&config, "/admin/purge-project", &preview_request()).await;
+        let outcome = run_preview(&config, "/admin/purge-project", &preview_request())
+            .await
+            .unwrap();
         assert!(matches!(outcome, PreviewOutcome::OlderServer));
         assert!(preview_message(&outcome, "default/scratch").is_none());
     }
@@ -396,7 +574,9 @@ mod tests {
         )
         .await;
         let config = config_for(&tmp, url);
-        let outcome = run_preview(&config, "/admin/purge-project", &preview_request()).await;
+        let outcome = run_preview(&config, "/admin/purge-project", &preview_request())
+            .await
+            .unwrap();
         match &outcome {
             PreviewOutcome::Refused { status, body } => {
                 assert_eq!(*status, 404);
@@ -426,25 +606,146 @@ mod tests {
         )
         .await;
         let config = config_for(&tmp, url);
-        let outcome = run_preview(&config, "/admin/purge-project", &preview_request()).await;
+        let outcome = run_preview(&config, "/admin/purge-project", &preview_request())
+            .await
+            .unwrap();
         let msg = preview_message(&outcome, "default/scratch").expect("must print a line");
         assert!(msg.starts_with("Would purge default/scratch: 3 pages, 1 sessions, 1063"));
     }
 
-    /// Nothing listening at all (connection refused) must classify as
-    /// `Unreachable`, the same as a timeout — both are silent fallbacks.
+    /// A dropped connection must classify as `Unreachable`, the same as a
+    /// timeout — both are silent fallbacks.
     #[tokio::test]
-    async fn run_preview_classifies_a_connection_failure_as_unreachable() {
+    async fn run_preview_classifies_a_dropped_connection_as_unreachable() {
         let tmp = tempfile::TempDir::new().unwrap();
-        // Bind then drop immediately: the port is very likely free again by
-        // the time the request lands, and nothing else can be listening on
-        // it inside this test's short lifetime.
+        // Own the endpoint until the request arrives; releasing a reserved
+        // port first lets another concurrent test answer the preview instead.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            // Close after receiving the request, without an HTTP response.
+        });
         let config = config_for(&tmp, format!("http://{addr}"));
-        let outcome = run_preview(&config, "/admin/purge-project", &preview_request()).await;
+        let outcome = run_preview(&config, "/admin/purge-project", &preview_request())
+            .await
+            .unwrap();
         assert!(matches!(outcome, PreviewOutcome::Unreachable));
         assert!(preview_message(&outcome, "default/scratch").is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(1), server)
+            .await
+            .expect("the preview must reach the fixture")
+            .unwrap();
+    }
+
+    // -----------------------------------------------------------------
+    // #1642: `--confirm` without a named target.
+    //
+    // Making the name mandatory removes an invocation a script may rely on,
+    // so this ships as a deprecation: the purge still happens, and it now says
+    // what it resolved and how to name it. An explicitly empty flag, which
+    // silently resolved to the same derived target, is refused outright.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn derived_target_warning_names_the_resolved_project_and_the_command() {
+        let mut a = args();
+        a.project = None;
+        a.confirm = true;
+        let warning = derived_target_warning("default", "--project api", "api", &a);
+        assert!(
+            warning.contains("deprecated and will be refused in ai-memory 4.0"),
+            "the warning must say when it starts refusing: {warning}"
+        );
+        assert!(
+            warning.contains("This directory resolves to default/api"),
+            "the warning must name the target the delete would reach: {warning}"
+        );
+        assert!(
+            warning.contains("ai-memory purge-project --workspace default --project api --confirm"),
+            "the warning must hand over the unambiguous command: {warning}"
+        );
+    }
+
+    /// The empty string is the whole bypass: `resolve_scope` reads it as
+    /// absent, so `--project ""` used to purge the derived target while
+    /// looking like a named run. Nothing may reach the wire.
+    #[tokio::test]
+    async fn an_empty_project_flag_is_refused_before_any_request() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (url, hits) = spawn_counting_server().await;
+        let mut a = args();
+        a.project = Some(String::new());
+        a.project_id = None;
+        a.confirm = true;
+        let error = run(&config_for(&tmp, url), a).await.unwrap_err();
+        assert!(
+            error.to_string().contains("--project was passed empty"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            *hits.lock().await,
+            0,
+            "the refusal must precede the request"
+        );
+    }
+
+    /// The behaviour this release keeps: a confirmed purge whose target came
+    /// from the checkout still runs, and lands on the derived project.
+    #[tokio::test]
+    async fn a_confirmed_purge_with_a_derived_target_still_purges() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let checkout = tmp.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::write(checkout.join(".ai-memory.toml"), "project = \"scratch\"\n").unwrap();
+        let (url, hits) = spawn_counting_server().await;
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: url,
+            runtime_env: crate::config::RuntimeEnv::with_host_cwd_for_tests(
+                checkout.to_str().unwrap(),
+            ),
+            ..Config::default()
+        };
+        let mut a = args();
+        a.project = None;
+        a.workspace = None;
+        a.confirm = true;
+        run(&config, a).await.unwrap();
+        assert_eq!(*hits.lock().await, 1, "the confirmed purge must be sent");
+    }
+
+    /// Serves the purge report and counts the requests that reached it.
+    async fn spawn_counting_server() -> (String, std::sync::Arc<tokio::sync::Mutex<u32>>) {
+        let hits = std::sync::Arc::new(tokio::sync::Mutex::new(0_u32));
+        let counter = std::sync::Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/admin/purge-project",
+            axum::routing::post(move || {
+                let counter = std::sync::Arc::clone(&counter);
+                async move {
+                    *counter.lock().await += 1;
+                    axum::Json(serde_json::json!({
+                        "label": "default/scratch",
+                        "pages_deleted": 1, "sessions_deleted": 0, "observations_deleted": 0,
+                        "handoffs_deleted": 0, "embeddings_deleted": 0,
+                        "collateral_observations_deleted": 0, "collateral_handoffs_denulled": 0,
+                        "workstreams_deleted": 0, "managed_runs_deleted": 0,
+                        "workstream_ids": [], "files_deleted": [], "files_failed": [],
+                        "compacted": false, "dry_run": false,
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), hits)
     }
 }

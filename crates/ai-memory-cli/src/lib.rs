@@ -16,7 +16,6 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use clap::Parser;
 use tracing::info;
 
 mod auth_bearer;
@@ -25,10 +24,15 @@ mod commands;
 mod config;
 mod http_client;
 mod install_layout;
+mod local_auth;
+mod localization;
 mod logging;
 mod marker;
 mod process_guard;
+mod proxy_env;
+pub mod runtime_flavor;
 mod server_profiles;
+mod terminal;
 
 use cli::{Cli, Command};
 use config::Config;
@@ -39,11 +43,39 @@ use config::Config;
 /// exit code call [`std::process::exit`] directly rather than encoding it in
 /// the return type.
 pub async fn run() -> Result<()> {
+    let runtime_env = config::RuntimeEnv::from_process();
+    let cli = cli::parse_process(&runtime_env);
+    let mut active_language = cli
+        .language
+        .or_else(|| {
+            runtime_env
+                .var_os("AI_MEMORY_LANGUAGE")
+                .as_deref()
+                .and_then(|value| value.to_str())
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or_default();
+    dispatch(cli, runtime_env, &mut active_language)
+        .await
+        .map_err(|error| localization::localize_failure(error, active_language))
+}
+
+/// The text to print for an error [`run`] returned.
+pub fn failure_report(error: &anyhow::Error) -> String {
+    localization::failure_report(error)
+}
+
+async fn dispatch(
+    cli: Cli,
+    runtime_env: config::RuntimeEnv,
+    active_language: &mut ai_memory_core::i18n::Language,
+) -> Result<()> {
     let Cli {
+        language,
         data_dir,
         config: config_path,
         command,
-    } = Cli::parse();
+    } = cli;
 
     // Hooks fire on every tool call: they must be cheap and must emit ONLY
     // their JSON object to stdout. Short-circuit before config load and
@@ -60,10 +92,29 @@ pub async fn run() -> Result<()> {
         // step), and tracing must not get the chance to interleave anything
         // into the script on stdout.
         Command::Completions(args) => return commands::completions::run(args),
+        // Pure rendering of embedded templates: no config, no data dir.
+        Command::RenderPlugins(args) => return commands::render_plugins::run(args),
         other => other,
     };
 
-    let config = Arc::new(Config::load(config_path.as_deref(), data_dir)?);
+    let startup_language = *active_language;
+    let mut config = Config::load_with_runtime_env(config_path.as_deref(), data_dir, runtime_env)
+        .map_err(|error| {
+        if startup_language == ai_memory_core::i18n::Language::English {
+            error
+        } else {
+            error.context(
+                ai_memory_core::i18n::Localizer::new(startup_language)
+                    .text("cli-config-load-failed"),
+            )
+        }
+    })?;
+    if let Some(language) = language {
+        config.language = language;
+        config.i18n = ai_memory_core::i18n::Localizer::new(language);
+    }
+    *active_language = config.language;
+    let config = Arc::new(config);
     // Only the long-running server warns when file logging degrades (an
     // operator wants to know persistent logs moved); one-shot client
     // commands degrade silently: their file logs are irrelevant and the
@@ -77,15 +128,25 @@ pub async fn run() -> Result<()> {
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
-        server_url = %config.server_url,
-        data_dir = %config.data_dir.display(),
+        server_url = %http_client::display_url(&config.server_url),
+        data_dir = %commands::path_util::display_path(&config.data_dir),
         bind = %config.bind,
         "ai-memory starting",
     );
+    // The bridge only talks to the local server with proxies disabled, and an
+    // MCP client would surface the warning on every session start.
+    if !matches!(command, Command::McpBridge(_)) {
+        proxy_env::warn_unusable(&config.runtime_env);
+    }
 
     match command {
         Command::Init(args) => commands::init::run(&config, args, config_path.as_deref()),
+        Command::Setup(args) => commands::setup::run(&config, args, config_path.as_deref()).await,
+        Command::ServiceHost(args) => {
+            commands::service_host::run(&config, args, config_path.as_deref()).await
+        }
         Command::Status(args) => commands::status::run(&config, args).await,
+        Command::ListProjects(args) => commands::list_projects::run(&config, args).await,
         Command::Doctor(args) => commands::doctor::run(&config, args).await,
         Command::Backfill(args) => commands::backfill::run(&config, args).await,
         Command::RepairBackfillTimestamps(args) => {
@@ -128,7 +189,15 @@ pub async fn run() -> Result<()> {
             commands::audit_contamination::run(&config, args).await
         }
         Command::Search(args) => commands::search::run(&config, args).await,
+        Command::Recent(args) => commands::recent::run(&config, args).await,
         Command::ReadPage(args) => commands::read_page::run(&config, args).await,
+        Command::Call(args) => {
+            let exit_code = commands::call::run(&config, args).await?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
         Command::WritePage(args) => commands::write_page::run(&config, args).await,
         Command::DeletePage(args) => commands::delete_page::run(&config, args).await,
         Command::Serve(args) => commands::serve::run(&config, args).await,
@@ -138,8 +207,10 @@ pub async fn run() -> Result<()> {
             commands::reclaim_ledger_versions::run(&config, args).await
         }
         Command::Backup(args) => commands::backup::run(&config, args).await,
+        Command::BackupAgents(args) => commands::backup_agents::run(&config, args),
         Command::ExportOkf(args) => commands::export_okf::run(&config, args).await,
-        Command::Restore(args) => commands::restore::run(&config, args),
+        Command::Restore(args) => commands::restore::run(&config, args).await,
+        Command::RestoreAgents(args) => commands::restore_agents::run(&config, args),
         Command::Reindex(args) => commands::reindex::run(&config, args).await,
         Command::InstallHooks(args) => commands::install_hooks::run(&config, args),
         // `Hook` is handled in the fast-path above (before config/tracing).
@@ -158,6 +229,13 @@ pub async fn run() -> Result<()> {
         Command::AutoImproveReport(args) => commands::auto_improve_report::run(&config, args).await,
         Command::AutoImprove(args) => commands::auto_improve::run(&config, args).await,
         Command::FinalizeSession(args) => commands::finalize_session::run(&config, args).await,
+        Command::Recover(args) => {
+            let exit_code = commands::recovery::run(&config, args).await?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
         Command::PendingWrites(args) => commands::pending_writes::run(&config, args).await,
         Command::Embed(args) => commands::embed::run(&config, args).await,
         Command::GenerateAuthToken(args) => commands::generate_auth_token::run(&config, args),
@@ -169,16 +247,24 @@ pub async fn run() -> Result<()> {
         Command::PurgeProject(args) => commands::purge_project::run(&config, args).await,
         Command::PurgeSession(args) => commands::purge_session::run(&config, args).await,
         Command::RenameProject(args) => commands::rename_project::run(&config, args).await,
+        Command::RepairSplit(args) => commands::repair_split::run(&config, args).await,
         Command::MoveProject(args) => commands::move_project::run(&config, args).await,
+        Command::MergeProject(args) => commands::merge_project::run(&config, args).await,
         Command::MoveSession(args) => commands::move_session::run(&config, args).await,
         Command::Uninstall(args) => commands::uninstall::run(&config, args),
-        Command::Upgrade(args) => commands::upgrade::run(&config, args).await,
-        Command::Auth(args) => commands::auth::run(&config, args).await,
+        Command::Upgrade(args) => {
+            commands::upgrade::run(&config, config_path.as_deref(), args).await
+        }
+        Command::UpgradeRefreshHooks => commands::upgrade::refresh_after_replace(&config),
+        Command::Auth(args) => commands::auth::run(&config, args, config_path.as_deref()).await,
         Command::User(args) => commands::user::run(&config, args).await,
         Command::ApiKey(args) => commands::api_key::run(&config, args).await,
         Command::Project(args) => commands::project::run(&config, args).await,
+        Command::Profile(args) => commands::profile::run(&config, args).await,
         Command::Server(args) => commands::server::run(&config, args),
         // `Completions` is handled in the fast-path above (before config/tracing).
         Command::Completions(args) => commands::completions::run(args),
+        // `RenderPlugins` is handled in the fast-path above.
+        Command::RenderPlugins(args) => commands::render_plugins::run(args),
     }
 }

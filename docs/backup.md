@@ -7,12 +7,23 @@
 > you already have a working tarball routine, treat this as an additional
 > layer.
 
+The on-box tarball is an online **data snapshot**, not a complete host-move
+archive. It contains `wiki/`, a consistent SQLite snapshot, and only the
+`config.toml` located inside the data dir. It deliberately omits root and hook
+credential files, external service configuration, `raw/`, logs, and models.
+For a host move, follow the companion-material checklist in
+[`docs/lifecycle-ops.md#backup`](lifecycle-ops.md#backup); keep secrets in a
+separately protected backup and reinstall hooks/MCP wiring on the destination.
+
 Ai-memory's wiki directory is a real git repository. Every consolidation pass
 writes a checkpoint through libgit2 (see cross-cutting invariant #10 in
 [`AGENTS.md`](../AGENTS.md) and the wiki design notes in
 [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)). That means half of a remote-backup
-setup is already done for you — the wiki has its own commit history and can be
-pushed to any git remote you own. The rest of this doc is about wiring that
+setup is already done for you: the wiki has its own commit history and can be
+pushed to any git remote you own. The hook event ledgers (`log.md` and
+`log-YYYY-MM.md`) are not committed, so a mirror that pushes only the wiki's
+git history leaves them out; copy those files as well, as the snapshot
+example below does. The rest of this doc is about wiring that
 up, what else to include, what to exclude, and how to schedule it.
 
 ## What the data dir contains, and what to back up
@@ -39,6 +50,8 @@ Split by durability:
 | `logs/` | No. | Tracing output; nothing durable. |
 | `models/` | No. | Local embedder weights, sha256-pinned, redownloaded on first boot per [`local-embeddings.md`](local-embeddings.md). |
 | `.serve.lock` | No. | Server pidfile. |
+| `auth-tokens/`, `auth-token`, `auth-header` | **No — never.** | Plaintext bearer tokens and the hook `Authorization` header (mode `0600`). They grant full access to the server; a mirror push would leak them. The shipped `.gitignore` and `ai-memory-snapshot.sh` exclude them. |
+| `hook-spool/` | No. | Pre-delivery hook spool: transient, drained after delivery, and may hold un-sanitized payload text. Durable memory lives in `wiki/` and `raw/`. |
 | `config.toml` and env files under `~/.config/ai-memory/` | Yes, minus secrets. | Provider config is useful for reproducing an install; API-key env files (`*.env`), OAuth tokens (`auth.json`), and private CA bundles must never land in a mirror. |
 
 If you also need the SQLite index for near-instant recovery (rather than
@@ -49,7 +62,7 @@ running `reindex` after a restore), pair the git mirror with a periodic
 
 ## Security: what ends up in your wiki
 
-Read this before configuring a remote — decide what is acceptable to have
+Read this before configuring a remote. Decide what is acceptable to have
 off your machine, then pick the shape of backup that matches.
 
 The wiki captures **everything the coding agent sees during a session**
@@ -62,8 +75,8 @@ a private client name, a customer record, or a file path they consider
 sensitive into a captured session, it is on disk in the wiki tree, and
 whatever you push will carry it.
 
-For any remote target — even a private repository on a service you
-control — assume an operator or administrator on the receiving side
+For any remote target, even a private repository on a service you
+control, assume an operator or administrator on the receiving side
 could read the contents. Employer-managed cloud repositories
 (GitHub Enterprise, GitLab self-hosted, Bitbucket Data Center) may be
 routinely audited by administrators, and a repository private to you on
@@ -94,7 +107,7 @@ ships this list already; expand it for anything install-specific
 site-specific env files).
 
 **Alternatives when the wiki content is too sensitive to store as text
-on a remote** — pick whichever fits the threat model:
+on a remote**; pick whichever fits the threat model:
 
 - **Encrypted archive to object storage.** `restic` or `borg` snapshots
   of the data dir to a private object store (S3, Backblaze B2, Wasabi,
@@ -114,8 +127,8 @@ on a remote** — pick whichever fits the threat model:
   convenience for zero third-party exposure.
 
 If none of the wiki content is more sensitive than what already lives
-in your project's source repository, a private mirror repo is fine —
-this section is for the case where it is.
+in your project's source repository, a private mirror repo is fine.
+This section is for the case where it is.
 
 ## Backing up the wiki to a remote git repository
 
@@ -139,24 +152,26 @@ Two caveats:
   synthesized. Treat the remote the same way you treat any project source:
   private repository, restrictive access controls.
 
-## Backing up the whole data dir (mirror + push)
+## Backing up a wiki/config mirror plus SQLite snapshot
 
-For a full-install backup — wiki, raw ledger, sanitized config — the
-supported pattern is a scheduled rsync into a mirror git repository, followed
-by a git push. This avoids running git operations against the live wiki
-repository (which the server writes to) while still giving you a single
-remote with the full recoverable state.
+For a scheduled off-site copy, mirror the wiki and selected config into a
+private git repository, then ask the running server for a separate consistent
+SQLite snapshot. The mirror is intentionally incomplete; the snapshot carries
+the DB-only state that `reindex` cannot reconstruct. Either copy may contain
+secrets or private memory and must be protected accordingly.
 
 A worked example lives at
 [`docs/examples/backup/`](examples/backup/README.md) and consists of:
 
-- `ai-memory-snapshot.sh` — an idempotent rsync + `git commit && git push` +
-  tarball script driven by six environment variables.
-- `ai-memory-backup.service` — a `systemd --user` oneshot unit that runs it.
-- `ai-memory-backup.timer` — a daily user timer with a randomised delay and
+- `ai-memory-snapshot.sh`: an idempotent rsync + `git commit && git push` +
+  online `ai-memory backup` script, with optional GPG-encrypted staging to a
+  locally mounted OneDrive sync directory, driven by environment variables.
+- `ai-memory-backup.service`: a `systemd --user` oneshot unit that runs it.
+- `ai-memory-backup.timer`: a daily user timer with a randomised delay and
   `Persistent=true` so a missed run after a reboot still fires.
-- `.gitignore` — an exclusion list to drop into the root of the mirror
-  repository so derived state and secrets never land in commits.
+- `.gitignore`: an exclusion list to drop into the root of the mirror
+  repository so derived state and common standalone secret files do not land
+  in commits. It cannot remove secrets stored inline in `config.toml`.
 
 The high-level flow, one invocation per day (adjust the timer for a different
 cadence):
@@ -166,16 +181,26 @@ cadence):
    listed in `SECRET_EXCLUDES` (`*.env`, `auth.json`, `.secrets`, `*.pem`, `*.key`, `*.crt` by default).
 2. `rsync -a --delete` the config dir under the same exclude rules so
    `config.toml` is captured but env files, OAuth tokens, and private CA
-   bundles are not.
+   bundles are not. A native install may keep its config under `DATA_SRC`.
+   If the default `~/.config/ai-memory/` is absent, skip the separate copy
+   and retain any previously mirrored `config/` files. A directory named
+   explicitly by `CFG_SRC` must exist.
 3. `git add -A && git commit -m "auto: snapshot $(date +%F)"` if anything
    changed; skip if there is no delta.
-4. `git push origin main` with a timeout so a hung network does not block the
-   next run.
-5. `tar czf $TARBALL_DIR/ai-memory-$(date +%F).tar.gz` a copy of the same
-   tree, so the DB and models can be recovered without a `reindex` after a
-   catastrophic disk loss.
-6. Rotate old tarballs and old script logs on a retention window (30 days by
-   default).
+4. `git push origin main` with a timeout. Each run attempts the push so a
+   previously unpushed commit can reach the mirror even if nothing changed.
+5. Run `ai-memory backup --to
+   $TARBALL_DIR/ai-memory-$(date +%F).tar.gz` so SQLite is copied through its
+   online backup API rather than racing the live WAL. Models are not included;
+   redownload them after recovery.
+6. When `ONEDRIVE_DIR` is configured, GPG-encrypt that local tarball with a
+   passphrase from an owner-only file or scheduler-provided secret, stage it in
+   OneDrive atomically, and never copy the plaintext archive there.
+7. Rotate old plaintext tarballs, encrypted OneDrive archives, and script logs
+   on independently configurable retention windows (30 days by default).
+
+A failed mirror push still allows the online backup and rotation to run.
+The script returns a nonzero status so the scheduler can report the failure.
 
 See the example directory's [README](examples/backup/README.md) for the
 install-and-enable steps and non-systemd equivalents (macOS launchd, Windows
@@ -186,33 +211,35 @@ Task Scheduler via WSL, Docker sidecar).
 The mirror repository is a copy of the data dir minus derived state.
 Recovering the full ai-memory install from it is two steps:
 
-1. Clone the mirror onto the target host, then rsync the `data/` and
-   `config/` subtrees into place under the ai-memory data dir and config dir
-   respectively.
+1. Clone the mirror onto the target host. Rsync `data/` to the ai-memory data
+   dir, and copy `config/` to the config dir if the mirror has that subtree.
 2. Rebuild the SQLite index from the recovered markdown:
    [`lifecycle-ops.md#reindex`](lifecycle-ops.md#reindex) walks through this.
    Sessions, observations, handoffs, users/tokens, audit rows, and
-   embeddings live only in the DB and are not rebuilt by `reindex` — for
+   embeddings live only in the DB and are not rebuilt by `reindex`. For
    those, restore from the paired tarball via `ai-memory restore --from
    <tarball> --data-dir <path> --force`.
 
 ## Security posture
 
-Remote sync is your own channel, not ai-memory's — this is called out
+Remote sync is your own channel, not ai-memory's. This is called out
 explicitly in [`SECURITY.md`](../SECURITY.md) ("Remote sync security" under
 out-of-scope for v1). What that means in practice:
 
 - **Private repository, always.** ai-memory captures prompts, tool calls, and
-  synthesized page bodies verbatim — the same content you would treat as
+  synthesized page bodies verbatim, the same content you would treat as
   project source.
 - **Least-privilege push credential.** Prefer an SSH deploy key or a
   fine-grained personal-access token scoped to the mirror repository only.
   Rotate on the same cadence you rotate other long-lived push credentials.
-- **Explicit secret exclusion.** The example script rejects any file matching
+- **Explicit secret exclusion.** The example script excludes files matching
   `SECRET_EXCLUDES` (`*.env`, `auth.json`, `.secrets`, `*.pem`, `*.key`, `*.crt` by default), and the
   suggested mirror-repo `.gitignore` matches the same set. Add anything else
-  install-specific — private CA bundles, host-side certificates, cloud
-  credential files — to both lists.
+  install-specific (private CA bundles, host-side certificates, cloud
+  credential files) to both lists. These path rules do not inspect TOML:
+  `[auth]` tokens, `token_pepper`, or sensitive LLM headers stored inline in
+  `config.toml` will be committed. Remove them from the mirror or encrypt and
+  access-control the repository as a secret store.
 - **Encryption at rest is out of scope for ai-memory.** If your threat model
   requires it, either put the mirror on an encrypted remote (`git-crypt`,
   GitLab's group-level encryption, a self-hosted Gitea over TLS with disk
@@ -221,13 +248,13 @@ out-of-scope for v1). What that means in practice:
 
 ## Related documents
 
-- [`docs/lifecycle-ops.md`](lifecycle-ops.md) — `ai-memory backup`, `restore`,
+- [`docs/lifecycle-ops.md`](lifecycle-ops.md): `ai-memory backup`, `restore`,
   `restore-page`, `reset`, `reindex` reference.
-- [`docs/deploy.md#backups`](deploy.md#backups) — the on-box tarball routine
+- [`docs/deploy.md#backups`](deploy.md#backups): the on-box tarball routine
   and the `scp`-to-laptop idiom for Docker deployments.
-- [`docs/airgapped-install.md`](airgapped-install.md) — offline installs,
+- [`docs/airgapped-install.md`](airgapped-install.md): offline installs,
   including the callout that remote git sync is user-owned plumbing.
-- [`SECURITY.md`](../SECURITY.md) — the "Remote sync security" out-of-scope
+- [`SECURITY.md`](../SECURITY.md): the "Remote sync security" out-of-scope
   note this doc expands into a walkthrough.
-- [`docs/local-embeddings.md`](local-embeddings.md) — how `models/` is
+- [`docs/local-embeddings.md`](local-embeddings.md): how `models/` is
   fetched and pinned (why it does not need to be in the mirror).

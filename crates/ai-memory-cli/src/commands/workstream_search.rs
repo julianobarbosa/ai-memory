@@ -1,40 +1,79 @@
 //! Explicit retrieval for history older than a managed startup packet.
 
-use ai_memory_core::WorkstreamEvent;
+use ai_memory_core::{NativeSessionIdentity, Sanitizer, WorkstreamEvent};
 use anyhow::Result;
 
+use super::show::{terminal_body, terminal_text};
 use crate::cli::WorkstreamSearchArgs;
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json};
 
 /// Search or tail one portable managed-workstream ledger.
 pub async fn run(config: &Config, args: WorkstreamSearchArgs) -> Result<()> {
-    let endpoint = ServerEndpoint::from_config_resolving_auth(config).await;
+    let i18n = &config.i18n;
+    let endpoint = ServerEndpoint::for_checkout(config).await?;
     let path = format!("/workstream/{}/events", args.workstream_id);
     let limit = args.limit.to_string();
-    let events: Vec<WorkstreamEvent> = get_json(
+    let mut events: Vec<WorkstreamEvent> = get_json(
         &endpoint,
         &path,
         &[("q", args.query.as_str()), ("limit", limit.as_str())],
     )
     .await?;
+    let sanitizer = Sanitizer::new(&config.sanitize)?;
+    for event in &mut events {
+        event.native_session_id =
+            NativeSessionIdentity::project(&event.native_session_id, &sanitizer);
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&events)?);
         return Ok(());
     }
     if events.is_empty() {
-        println!("No matching managed-workstream events.");
+        println!(
+            "{}",
+            i18n.text("cli-workstream-search-no-matching-managed-workstream-events")
+        );
         return Ok(());
     }
     for event in events {
-        let role = event.role.as_deref().unwrap_or(event.kind.as_str());
+        let role = event.display_label();
         println!(
-            "## Event {} | {} | {}\n{}\n",
-            event.sequence,
-            event.agent.as_str(),
-            role,
-            event.content
+            "{}",
+            crate::localization::format(
+                i18n,
+                "cli-workstream-search-event",
+                &[
+                    ("value0", format!("{}", event.sequence)),
+                    ("value1", event.agent.as_str().to_string()),
+                    ("value2", terminal_text(role))
+                ]
+            )
         );
+        if let Some(source) = &event.source_record_id {
+            println!(
+                "{}",
+                crate::localization::format(
+                    i18n,
+                    "cli-workstream-search-source-record",
+                    &[("value0", serde_json::to_string(source)?.to_string())]
+                )
+            );
+        }
+        if !event.metadata.is_null() {
+            println!(
+                "{}",
+                crate::localization::format(
+                    i18n,
+                    "cli-workstream-search-provenance",
+                    &[(
+                        "value0",
+                        serde_json::to_string(&event.metadata)?.to_string()
+                    )]
+                )
+            );
+        }
+        println!("{}\n", terminal_body(&event.content));
     }
     Ok(())
 }

@@ -3,7 +3,7 @@
 //! the handler serves the store's faithful copy instead of 404ing
 //! (gotchas/read-page-by-query-misses), while real parse errors still surface.
 
-use super::common::get;
+use super::common::{get, post};
 use ai_memory_core::{NewPage, PagePath, Tier};
 use ai_memory_mcp::AdminState;
 use ai_memory_store::{DecayParams, Store};
@@ -17,10 +17,14 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -32,7 +36,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
         db_path,
         bind: "127.0.0.1:49374".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -46,6 +50,11 @@ async fn body_json(resp: axum::response::Response) -> serde_json::Value {
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+}
+
+#[cfg(unix)]
+fn symlink(target: &std::path::Path, link: &std::path::Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
 }
 
 /// A page present in the store but NOT on disk (the index is ahead of the
@@ -83,6 +92,7 @@ async fn read_page_falls_back_to_db_when_file_missing() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -134,6 +144,7 @@ async fn read_page_serves_on_disk_page() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -150,6 +161,59 @@ async fn read_page_serves_on_disk_page() {
         "written to disk via the wiki",
         "{body}"
     );
+    assert!(body.get("served_from").is_none(), "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_page_does_not_db_fallback_through_a_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default".to_string())
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch".to_string(), None)
+        .await
+        .unwrap();
+    let path = PagePath::new("notes/linked.md").unwrap();
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: path.clone(),
+            frontmatter: serde_json::json!({"title": "Stored Copy"}),
+            body: "database fallback must stay hidden".to_string(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("Stored Copy".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    let outside = TempDir::new().unwrap();
+    let canary = outside.path().join("page.md");
+    std::fs::write(&canary, "outside canary").unwrap();
+    let abs = state.wiki.abs_path(ws, proj, &path);
+    std::fs::remove_file(&abs).unwrap();
+    symlink(&canary, &abs);
+
+    let resp = get(
+        state,
+        "/admin/read-page?workspace=default&project=scratch&path=notes%2Flinked.md",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp).await;
+    assert!(body["error"].as_str().unwrap_or("").contains("confinement"));
     assert!(body.get("served_from").is_none(), "{body}");
 }
 
@@ -185,6 +249,7 @@ async fn read_page_does_not_fall_back_when_disk_frontmatter_is_malformed() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -215,6 +280,82 @@ async fn read_page_does_not_fall_back_when_disk_frontmatter_is_malformed() {
 
 /// A genuinely-absent page (no DB row, no file) still 404s — the fallback
 /// must not mask a real miss.
+/// `POST /admin/delete-page` reports whether a page actually existed. It used
+/// to answer `deleted: true` for any path, so `ai-memory profile forget`
+/// printed "Forgot …" after removing nothing (the path was absent — often
+/// because the `.md`-less form the digest uses did not resolve). A delete of
+/// an absent path now reports `deleted: false`; removing a real page reports
+/// `deleted: true` (#2181).
+#[tokio::test]
+async fn delete_page_reports_whether_the_page_existed() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default".to_string())
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch".to_string(), None)
+        .await
+        .unwrap();
+
+    let absent = post(
+        state.clone(),
+        "/admin/delete-page",
+        serde_json::json!({
+            "workspace": "default",
+            "project": "scratch",
+            "path": "profile/workflow/never-push.md",
+        }),
+    )
+    .await;
+    assert_eq!(absent.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(absent).await["deleted"],
+        serde_json::json!(false),
+        "deleting an absent page must report that nothing was removed"
+    );
+
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("profile/workflow/never-push.md").unwrap(),
+            frontmatter: serde_json::json!({}),
+            body: "Never push.".to_string(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+    let removed = post(
+        state,
+        "/admin/delete-page",
+        serde_json::json!({
+            "workspace": "default",
+            "project": "scratch",
+            "path": "profile/workflow/never-push.md",
+        }),
+    )
+    .await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(removed).await["deleted"],
+        serde_json::json!(true),
+        "removing a real page must report it was deleted"
+    );
+}
+
 #[tokio::test]
 async fn read_page_404_when_truly_absent() {
     let tmp = TempDir::new().unwrap();
@@ -260,4 +401,92 @@ async fn read_page_missing_scope_does_not_create_workspace_or_project() {
         missing_ws.is_none(),
         "read-page must not create a missing workspace"
     );
+}
+
+/// An expired page is still served by its exact path, but the response says
+/// so: search and the listings leave such a page out, and `read-page` shows
+/// the flag. A live page's response has no `expired` key.
+#[tokio::test]
+async fn read_page_marks_an_expired_page() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default".to_string())
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch".to_string(), None)
+        .await
+        .unwrap();
+    for (path, expires_at) in [
+        ("notes/dated.md", "2000-01-01"),
+        ("notes/later.md", "2999-01-01"),
+    ] {
+        state
+            .wiki
+            .write_page(WritePageRequest {
+                workspace_id: ws,
+                project_id: proj,
+                path: PagePath::new(path).unwrap(),
+                frontmatter: serde_json::json!({"title": "Dated", "expires_at": expires_at}),
+                body: "dated body".to_string(),
+                tier: Tier::Semantic,
+                pinned: false,
+                title: Some("Dated".into()),
+                admission_ctx: None,
+                author_id: None,
+                actor: ai_memory_core::ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+    }
+    // The DB fallback annotates too: an expired row with no file behind it.
+    let a_minute_ago = jiff::Timestamp::now().as_second() - 60;
+    store
+        .writer
+        .upsert_page(NewPage {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/db-only-dated.md").unwrap(),
+            title: "DB Only Dated".to_string(),
+            body: "fallback body".to_string(),
+            tier: Tier::Semantic,
+            frontmatter_json: serde_json::json!({"title": "DB Only Dated"}),
+            pinned: false,
+            links: Vec::new(),
+            author_id: None,
+            expires_at: Some(jiff::Timestamp::from_second(a_minute_ago).unwrap()),
+            entities: Vec::new(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+    for (path, expired) in [
+        ("notes%2Fdated.md", true),
+        ("notes%2Flater.md", false),
+        ("notes%2Fdb-only-dated.md", true),
+    ] {
+        let resp = get(
+            state.clone(),
+            &format!("/admin/read-page?workspace=default&project=scratch&path={path}"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let body = body_json(resp).await;
+        assert!(
+            body["body"].as_str().is_some_and(|text| !text.is_empty()),
+            "{body}"
+        );
+        assert_eq!(
+            body.get("expired").and_then(serde_json::Value::as_bool),
+            expired.then_some(true),
+            "{path}: {body}"
+        );
+    }
 }

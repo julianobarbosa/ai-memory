@@ -50,19 +50,22 @@ fn page(
         expires_at: None,
         entities: Vec::new(),
         evidence: Vec::new(),
+        trust_class: None,
     }
 }
 
-async fn user(store: &Store, name: &str, byte: u8) -> UserId {
+async fn user(store: &Store, name: &str) -> UserId {
     store
         .writer
-        .create_user(
+        .create_human_user(
             NewUser {
                 username: name.to_owned(),
                 name: None,
                 email: None,
             },
-            [byte; ai_memory_store::TOKEN_HASH_LEN],
+            ai_memory_core::UserRole::User,
+            None,
+            false,
         )
         .await
         .unwrap()
@@ -91,9 +94,9 @@ async fn fixture() -> Fixture {
         .get_or_create_project(ws, "client-work", None)
         .await
         .unwrap();
-    let reader = user(&store, "ray", 1).await;
-    let writer = user(&store, "wren", 2).await;
-    let outsider = user(&store, "otto", 3).await;
+    let reader = user(&store, "ray").await;
+    let writer = user(&store, "wren").await;
+    let outsider = user(&store, "otto").await;
     store
         .writer
         .grant_memory(reader, project, GrantLevel::Read, None)
@@ -113,6 +116,113 @@ async fn fixture() -> Fixture {
         writer,
         outsider,
     }
+}
+
+#[tokio::test]
+async fn access_mode_changes_are_audited_but_repeats_and_missing_projects_are_not() {
+    let f = fixture().await;
+    let writer = &f.store.writer;
+    for (mode, previous) in [
+        (AccessMode::Restricted, AccessMode::Open),
+        (AccessMode::Restricted, AccessMode::Restricted),
+        (AccessMode::Open, AccessMode::Restricted),
+    ] {
+        assert_eq!(
+            writer.set_access_mode(f.project, mode).await.unwrap(),
+            Some(previous)
+        );
+    }
+    assert_eq!(
+        writer
+            .set_access_mode(ProjectId::new(), AccessMode::Restricted)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let conn = rusqlite::Connection::open(f.store.db_path()).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT workspace_id, project_id, author_id, detail, at FROM audit_log \
+         WHERE op = 'set_project_access' ORDER BY id",
+        )
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2, "only actual transitions are recorded");
+    for (row, (previous, mode)) in rows
+        .iter()
+        .zip([("open", "restricted"), ("restricted", "open")])
+    {
+        assert_eq!(row.0, f.ws.as_bytes());
+        assert_eq!(row.1, f.project.as_bytes());
+        assert_eq!(row.2, None, "the root bearer has no users row");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row.3).unwrap(),
+            serde_json::json!({"previous": previous, "mode": mode})
+        );
+        assert!(row.4 > 0);
+    }
+}
+
+#[tokio::test]
+async fn access_mode_change_rolls_back_when_audit_cannot_be_written() {
+    let f = fixture().await;
+    let conn = rusqlite::Connection::open(f.store.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_access_audit BEFORE INSERT ON audit_log \
+         WHEN NEW.op = 'set_project_access' \
+         BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+    )
+    .unwrap();
+    assert!(
+        f.store
+            .writer
+            .set_access_mode(f.project, AccessMode::Restricted)
+            .await
+            .is_err()
+    );
+    let mode: String = conn
+        .query_row(
+            "SELECT access_mode FROM projects WHERE id = ?1",
+            [f.project.as_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(mode, "open", "an unaudited change must not take effect");
+
+    conn.execute_batch("DROP TRIGGER reject_access_audit")
+        .unwrap();
+    assert_eq!(
+        f.store
+            .writer
+            .set_access_mode(f.project, AccessMode::Restricted)
+            .await
+            .unwrap(),
+        Some(AccessMode::Open)
+    );
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE op = 'set_project_access'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "the writer remains usable after a rolled-back change"
+    );
 }
 
 /// Every caller shape against both modes, at both levels.
@@ -289,8 +399,15 @@ async fn new_projects_follow_the_server_default_and_admit_their_creator() {
             .await
             .unwrap();
         assert!(
-            admits(&f.store, f.ws, id, f.reader, ProjectAccess::Write).await,
+            admits(&f.store, f.ws, id, f.reader, ProjectAccess::Read).await,
             "{reserved} must stay open"
+        );
+        // The global scope reaches every user's reads, so its writes are
+        // gated even though it stays open (GHSA-7qj3-7wqw-m5w6).
+        assert_eq!(
+            admits(&f.store, f.ws, id, f.reader, ProjectAccess::Write).await,
+            reserved == ai_memory_core::DEFAULT_PROJECT_NAME,
+            "{reserved} write"
         );
     }
     // An existing project is not touched by the flag.
@@ -355,4 +472,79 @@ async fn existing_projects_are_open_after_upgrade() {
         [project.as_bytes().to_vec()],
     );
     assert!(bad.is_err(), "an unknown mode must not be storable");
+}
+/// `page_meta_by_id` / `page_meta_by_path` resolve a hit's scope only for a
+/// viewer allowed to read that repository. Search already filters its hits,
+/// but these helpers are reachable on their own and must fail closed too.
+#[tokio::test]
+async fn page_meta_lookups_apply_the_access_filter() {
+    let f = fixture().await;
+    f.store
+        .writer
+        .set_access_mode(f.project, AccessMode::Restricted)
+        .await
+        .unwrap();
+    let id = f
+        .store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            f.project,
+            "decisions/shared.md",
+            "zebracrossing decision",
+            Some(f.writer),
+        ))
+        .await
+        .unwrap();
+
+    // A granted teammate and root resolve it.
+    assert!(
+        f.store
+            .reader
+            .page_meta_by_id(id, Some(f.reader))
+            .await
+            .unwrap()
+            .is_some(),
+        "a granted teammate resolves the page"
+    );
+    assert!(
+        f.store
+            .reader
+            .page_meta_by_id(id, None)
+            .await
+            .unwrap()
+            .is_some(),
+        "root resolves the page"
+    );
+
+    // The outsider gets nothing, by id or by path.
+    assert!(
+        f.store
+            .reader
+            .page_meta_by_id(id, Some(f.outsider))
+            .await
+            .unwrap()
+            .is_none(),
+        "an outsider must not resolve a restricted page by id"
+    );
+    assert!(
+        f.store
+            .reader
+            .page_meta_by_path("decisions/shared.md", Some(f.outsider))
+            .await
+            .unwrap()
+            .is_none(),
+        "an outsider must not resolve a restricted page by path"
+    );
+
+    // The teammate resolves it by path too.
+    assert!(
+        f.store
+            .reader
+            .page_meta_by_path("decisions/shared.md", Some(f.reader))
+            .await
+            .unwrap()
+            .is_some(),
+        "a granted teammate resolves the page by path"
+    );
 }

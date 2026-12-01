@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+
+{% block title %}{{ i18n.text("web-workstreams-ai-memory") }}{% endblock %}
+{% block nav_workstreams_current %}aria-current="page"{% endblock %}
+
+{% block content %}
+<div class="mb-6 flex flex-wrap items-end justify-between gap-4">
+  <div>
+    <h1 class="text-3xl font-semibold text-text">{{ i18n.text("web-managed-workstreams") }}</h1>
+    <p class="mt-1 text-sm text-muted">{{ i18n.text("web-operational-state-across-projects-ordered-by-attention-and-recent-activity") }}</p>
+  </div>
+  <span class="text-xs text-muted">{{ i18n.text("web-page-workstreams") }} {{ page }}</span>
+</div>
+
+{% if rows.is_empty() %}
+<p class="text-sm text-muted">{{ i18n.text("web-no-managed-workstreams-on-this-page") }}</p>
+{% else %}
+<div class="overflow-x-auto border-y border-line">
+  <table class="w-full text-left text-sm">
+    <thead class="section-label bg-tint">
+      <tr>
+        <th scope="col" class="px-3 py-2 font-semibold">{{ i18n.text("web-workstream") }}</th>
+        <th scope="col" class="px-3 py-2 font-semibold">{{ i18n.text("web-status") }}</th>
+        <th scope="col" class="px-3 py-2 font-semibold">{{ i18n.text("web-latest-run") }}</th>
+        <th scope="col" class="hidden sm:table-cell px-3 py-2 font-semibold">{{ i18n.text("web-evidence") }}</th>
+        <th scope="col" class="hidden sm:table-cell px-3 py-2 font-semibold text-right">{{ i18n.text("web-activity-workstreams") }}</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-line">
+      {% for row in rows %}
+      <tr>
+        <td class="px-3 py-3 align-top">
+          <div class="font-medium text-text">{{ row.name }}</div>
+          <div class="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted">
+            <a href="{{ row.project_href }}" class="hover:text-green">{{ row.scope_label }}</a>
+            <span class="font-mono">{{ row.short_id }}</span>
+          </div>
+          <div class="mt-1 text-xs text-muted sm:hidden">{{ row.event_count }} {{ i18n.count("web-count-event", row.event_count) }}</div>
+        </td>
+        <td class="px-3 py-3 align-top">
+          {% if row.status == "active" %}
+          <span class="badge whitespace-nowrap" data-hue="green">{{ row.status_label }}</span>
+          {% else if row.status == "interrupted" %}
+          <span class="badge whitespace-nowrap" data-hue="amber">{{ row.status_label }}</span>
+          {% else %}
+          <span class="badge whitespace-nowrap">{{ row.status_label }}</span>
+          {% endif %}
+        </td>
+        <td class="px-3 py-3 align-top">
+          {% if row.latest_agent.is_empty() %}
+          <span class="text-muted">{{ i18n.text("web-not-launched") }}</span>
+          {% else %}
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="badge">{{ row.latest_agent }}</span>
+            <span class="font-mono text-xs text-muted">{{ row.latest_run_short }}</span>
+          </div>
+          <div class="mt-1 text-xs text-muted">{{ i18n.text("web-started") }} {{ row.latest_started_relative }}{% if !row.latest_ended_relative.is_empty() %}{{ i18n.text("web-ended-workstreams") }} {{ row.latest_ended_relative }}{% endif %}</div>
+          {% endif %}
+        </td>
+        <td class="hidden sm:table-cell px-3 py-3 align-top">
+          <div>{{ row.event_count }} {{ i18n.count("web-count-event", row.event_count) }}</div>
+          {% if !row.linked_harnesses.is_empty() %}
+          <div class="mt-1 flex flex-wrap gap-1">
+            {% for harness in row.linked_harnesses %}
+            <span class="badge">{{ harness }}</span>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </td>
+        <td class="hidden sm:table-cell px-3 py-3 align-top text-right whitespace-nowrap text-xs text-muted">{{ row.last_active_relative }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if prev_href.is_some() || next_href.is_some() %}
+<nav aria-label="{{ i18n.text("web-workstream-pages") }}" class="mt-6 flex items-center justify-between gap-4 text-sm">
+  {% if let Some(href) = prev_href %}<a href="{{ href }}" class="font-medium text-green hover:underline">{{ i18n.text("web-previous-workstreams") }}</a>{% else %}<span></span>{% endif %}
+  {% if let Some(href) = next_href %}<a href="{{ href }}" class="font-medium text-green hover:underline">{{ i18n.text("web-next-workstreams") }}</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

@@ -20,8 +20,8 @@ use crate::codex_responses::{CODEX_RESPONSES_URL, CodexResponsesAuth, post_codex
 use crate::error::{LlmError, LlmResult};
 use crate::openai::{STRUCTURED_OUTPUT_SCHEMA_NAME, enforce_strict_object_schemas};
 use crate::openai_oauth::{
-    CodexResponsesRequest, CodexText, CodexTextFormat, build_request, extract_output_text,
-    into_chat_response,
+    CodexResponsesRequest, CodexText, CodexTextFormat, build_request, into_chat_response,
+    require_output_text,
 };
 use crate::provider::LlmProvider;
 use crate::types::{ChatRequest, ChatResponse, ExtraHeaders, ReasoningEffort};
@@ -74,7 +74,10 @@ impl CodexProvider {
     pub fn new(auth: CodexAuth, model: impl Into<String>) -> LlmResult<Self> {
         read_credentials(&auth.auth_file)?;
         Ok(Self {
-            client: reqwest::Client::builder().build().map_err(LlmError::from)?,
+            client: reqwest::Client::builder()
+                .redirect(crate::redirect::same_origin_redirects())
+                .build()
+                .map_err(LlmError::from)?,
             model: model.into(),
             auth,
             timeout: Duration::from_secs(crate::DEFAULT_REQUEST_TIMEOUT_SECS),
@@ -207,8 +210,12 @@ impl LlmProvider for CodexProvider {
                 self.reasoning_effort,
             ))
             .await?;
-        serde_json::from_str(&extract_output_text(&response).unwrap_or_default())
-            .map_err(LlmError::from)
+        // No content at all is a distinct terminal failure, not a JSON parse
+        // error, as the OpenAI path already treats it: `unwrap_or_default()` fed
+        // an empty string to serde, so the caller saw "EOF while parsing a value
+        // at line 1 column 0", which names neither the model nor the cause.
+        let text = require_output_text(&response, &self.model)?;
+        serde_json::from_str(&text).map_err(LlmError::from)
     }
 }
 
@@ -256,8 +263,11 @@ async fn recover_with_codex(auth: &CodexAuth, request_timeout: Duration) -> LlmR
     if let Some(codex_home) = auth.auth_file.parent() {
         command.env("CODEX_HOME", codex_home);
     }
-    let mut child = command.spawn().map_err(|_| {
-        codex_reauth_error("Could not start `codex app-server --stdio` for recovery")
+    let mut child = command.spawn().map_err(|error| {
+        codex_reauth_error(&format!(
+            "Could not start `{} app-server --stdio` for recovery ({error})",
+            auth.executable.display()
+        ))
     })?;
     let timeout = request_timeout.min(Duration::from_secs(MAX_RECOVERY_SECS));
     let result = tokio::time::timeout(timeout, run_recovery_protocol(&mut child)).await;
@@ -786,6 +796,33 @@ mod tests {
             .unwrap();
 
         assert_eq!(value, json!({"answer": 42}));
+    }
+
+    #[tokio::test]
+    async fn recovery_spawn_failure_names_the_executable_and_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-codex");
+        let auth = CodexAuth {
+            auth_file: dir.path().join("auth.json"),
+            executable: missing.clone(),
+        };
+
+        let error = recover_with_codex(&auth, Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains(&missing.display().to_string()),
+            "the executable that failed to start must be named, got {error}"
+        );
+        // The OS message for the same failed spawn, whatever the platform says.
+        let cause = StdCommand::new(&missing).spawn().unwrap_err().to_string();
+        assert!(
+            error.contains(&cause),
+            "the spawn error must be kept, got {error}"
+        );
+        assert!(error.contains("run `codex login status`"));
     }
 
     #[tokio::test]

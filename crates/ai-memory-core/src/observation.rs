@@ -12,6 +12,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentKind, ObservationId, ProjectId, SessionId, WorkspaceId};
 
+/// Splits a tool observation body into its metadata header (`tool_family:
+/// …`, ids, `outcome: …`) and its output excerpt.
+pub const TOOL_BODY_SEPARATOR: &str = "\n---\n";
+
+/// Starts the header's outcome line; the outcome follows.
+pub const TOOL_OUTCOME_LINE_PREFIX: &str = "\noutcome: ";
+
+/// The header's last line when the harness reported the call as failed.
+pub const FAILED_TOOL_OUTCOME_LINE: &str = "\noutcome: error";
+
+/// Readers check the header on this many leading characters only. Every
+/// header the router writes fits, so an output excerpt is never scanned.
+pub const TOOL_BODY_HEADER_MAX_CHARS: usize = 512;
+
+/// Longest checkout-relative path the file index stores, the bound the
+/// handoff file list uses for stored paths.
+pub const FILE_PATH_MAX_CHARS: usize = 512;
+
+/// Whether `path` is a checkout-relative file index key: non-empty, at most
+/// [`FILE_PATH_MAX_CHARS`], not rooted (`/`, `\` or a drive letter) and with no
+/// `..` segment. The client folds `..` before sending, so one reaching the
+/// server was forged.
+#[must_use]
+pub fn valid_file_path_key(path: &str) -> bool {
+    !path.is_empty()
+        && path.chars().count() <= FILE_PATH_MAX_CHARS
+        && !path.starts_with(['/', '\\'])
+        && !matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        && !path.split(['/', '\\']).any(|segment| segment == "..")
+}
+
 /// Classification of a single observation, mirroring the headline
 /// Claude Code / Codex lifecycle hook events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -56,6 +87,17 @@ impl ObservationKind {
             Self::Other => "other",
         }
     }
+
+    /// Whether an observation of this kind can corroborate a `_rules/` page
+    /// (#2164, `docs/design-memory-poisoning-provenance.md` Steps 2–3).
+    ///
+    /// Lifecycle and metadata events carry `TrustClass::ModelGenerated` as
+    /// context, never as a rule source; only `user-prompt` (`OperatorAuthored`)
+    /// and `stop` (`ModelGenerated`) can back a `_rules/` emission.
+    #[must_use]
+    pub const fn can_back_rule(self) -> bool {
+        matches!(self, Self::UserPrompt | Self::Stop)
+    }
 }
 
 impl std::str::FromStr for ObservationKind {
@@ -78,6 +120,15 @@ impl std::str::FromStr for ObservationKind {
             ))),
         }
     }
+}
+
+/// A sanitized harness label and the native revision that supplied it.
+#[derive(Debug, Clone)]
+pub struct SessionDisplayName {
+    /// Text shown next to the stable session id.
+    pub name: String,
+    /// Unix nanoseconds of the harness's name update, independent of activity.
+    pub updated_ns: i64,
 }
 
 /// Input for inserting an observation.
@@ -111,6 +162,28 @@ pub struct NewObservation {
     /// store fills it in at write time.
     #[serde(default)]
     pub occurred_at: Option<i64>,
+    /// Checkout-relative path of the one file a kept file-tool call named,
+    /// when `[ingest] index_file_paths` is on. [`crate::Sanitized::new`]
+    /// clears a value that fails [`crate::Sanitizer::admits_file_path`].
+    #[serde(default)]
+    pub file_path: Option<String>,
+    /// Trust class assigned once at hook ingress (#2164). `None` falls back to
+    /// [`crate::TrustClass::from_observation_kind`] via
+    /// [`Self::effective_trust_class`].
+    #[serde(default)]
+    pub trust_class: Option<crate::TrustClass>,
+}
+
+impl NewObservation {
+    /// Trust class to persist for this observation: the explicit ingress value
+    /// when set, otherwise derived from [`Self::kind`].
+    #[must_use]
+    pub const fn effective_trust_class(&self) -> crate::TrustClass {
+        match self.trust_class {
+            Some(class) => class,
+            None => crate::TrustClass::from_observation_kind(self.kind),
+        }
+    }
 }
 
 /// Materialised view of an observation row.
@@ -138,6 +211,47 @@ pub struct Observation {
     pub importance: u8,
     /// Wall-clock capture time.
     pub created_at: Timestamp,
+    /// Immutable ingress trust class (V113, #2164).
+    pub trust_class: crate::TrustClass,
+}
+
+/// How a session was launched, when a launcher declares it. Absent (the
+/// common case) means an ordinary interactive session. The set is closed and
+/// parsed once at the hook boundary ([`SessionOrigin::parse_wire`]); only a
+/// recognised token is ever stored, so the `sessions.origin` column holds
+/// either a known value or NULL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOrigin {
+    /// An orchestrator or batch runner started this session non-interactively
+    /// (for example a nightly fan-out of agents), and set
+    /// `AI_MEMORY_SESSION_ORIGIN=automation` in the harness environment. The
+    /// profile harvester can be told to skip such sessions' prompts so a
+    /// generated brief is not mistaken for the operator's own preferences
+    /// (#2180). Capture, handoff and recall are unaffected.
+    Automation,
+}
+
+impl SessionOrigin {
+    /// The stored token for this origin.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Automation => "automation",
+        }
+    }
+
+    /// Parse a client-supplied origin token from the hook query string.
+    /// Returns `None` for an empty, unknown or malformed value, so an
+    /// unrecognised origin is treated exactly like an ordinary session rather
+    /// than stored verbatim.
+    #[must_use]
+    pub fn parse_wire(value: &str) -> Option<Self> {
+        match value.trim() {
+            "automation" => Some(Self::Automation),
+            _ => None,
+        }
+    }
 }
 
 /// Input for beginning a session row.
@@ -164,6 +278,35 @@ pub struct NewSession {
     /// store fills it in at write time.
     #[serde(default)]
     pub occurred_at: Option<i64>,
+    /// How the session was launched, when a launcher declared it (#2180).
+    /// `None` is an ordinary interactive session. Only set by the hook ingest
+    /// path, from a validated `AI_MEMORY_SESSION_ORIGIN`; absent everywhere
+    /// else.
+    #[serde(default)]
+    pub origin: Option<SessionOrigin>,
+}
+
+/// Reported cumulative token usage for one session (token-cost visibility).
+/// Sourced client-side from the harness's own transcript at `session-end`;
+/// see `ai-memory-cli`'s `session_usage` module. Values are cumulative
+/// totals for the whole session, not deltas — the store's upsert keeps
+/// `MAX(existing, reported)` per column so a replayed or out-of-order hook
+/// can never lower a total (docs: session usage tracking).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NewSessionUsage {
+    /// Session this usage belongs to.
+    pub session_id: SessionId,
+    /// Fresh (non-cached) input tokens.
+    pub input_tokens: u64,
+    /// Output tokens (including any reasoning/thinking breakdown the
+    /// harness reports as part of the same total).
+    pub output_tokens: u64,
+    /// Tokens written to a prompt cache.
+    pub cache_write_tokens: u64,
+    /// Tokens served from a prompt cache.
+    pub cache_read_tokens: u64,
+    /// Last-seen model name, when the transcript records one.
+    pub model: Option<String>,
 }
 
 #[cfg(test)]
@@ -202,5 +345,94 @@ mod tests {
             "PostCompaction".parse::<ObservationKind>().unwrap(),
             ObservationKind::PostCompaction,
         );
+    }
+
+    #[test]
+    fn session_origin_parses_only_the_closed_set() {
+        assert_eq!(
+            SessionOrigin::parse_wire("automation"),
+            Some(SessionOrigin::Automation),
+        );
+        // Surrounding whitespace is tolerated, as a hook query value may carry it.
+        assert_eq!(
+            SessionOrigin::parse_wire("  automation "),
+            Some(SessionOrigin::Automation),
+        );
+        // Anything outside the closed set is ignored, so an unknown origin is
+        // treated as an ordinary session rather than stored verbatim (#2180).
+        for unknown in ["", "Automation", "auto", "interactive", "batch", "1"] {
+            assert_eq!(SessionOrigin::parse_wire(unknown), None, "{unknown:?}");
+        }
+        assert_eq!(SessionOrigin::Automation.as_str(), "automation");
+    }
+}
+
+/// Content-free usage of one model response, keyed by its native identity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenCall {
+    /// Stable response identity; retries update the same row.
+    pub call_id: String,
+    /// Fresh input tokens (cached input excluded).
+    pub input_tokens: u64,
+    /// Output tokens, including reasoning when reported within output.
+    pub output_tokens: u64,
+    /// Input tokens written to cache.
+    pub cache_write_tokens: u64,
+    /// Input tokens read from cache.
+    pub cache_read_tokens: u64,
+    /// Reported model, if available.
+    pub model: Option<String>,
+    /// Optional transcript provenance; absent on older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<TokenCallContext>,
+}
+
+/// Reported transcript coordinates, without prompts, tool arguments or outputs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenCallContext {
+    /// Native user-turn identity, when explicitly present in the transcript.
+    pub turn_id: Option<String>,
+    /// Native provider response identity, when supplied independently of counters.
+    pub response_id: Option<String>,
+    /// RFC 3339 response timestamp reported by the harness.
+    pub recorded_at: Option<String>,
+    /// Bounded tool references with an explicit relationship.
+    #[serde(default)]
+    pub tools: Vec<TokenToolRef>,
+}
+
+/// A tool identity associated with a response or its turn; never its payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenToolRef {
+    /// Native tool-call identity.
+    pub id: String,
+    /// Sanitized tool label.
+    pub name: String,
+    /// Strength and direction of the association.
+    pub relation: TokenToolRelation,
+    /// Explicit tool-result error flag, if the harness reported it.
+    pub is_error: Option<bool>,
+}
+
+/// Exact response links remain distinct from a shared-turn association.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenToolRelation {
+    /// The response itself requested this tool.
+    Requested,
+    /// A tool result was supplied directly before this response.
+    Input,
+    /// Tool activity was recorded in the same native turn; causality is unknown.
+    Turn,
+}
+
+impl TokenToolRelation {
+    /// Stable storage and wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Input => "input",
+            Self::Turn => "turn",
+        }
     }
 }

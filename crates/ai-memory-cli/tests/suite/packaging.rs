@@ -360,6 +360,14 @@ fn docker_source_build_uses_vendored_tailwind() {
     let dockerfile = read_repo("docker/Dockerfile");
     assert!(dockerfile.contains("cargo build --locked --release -p ai-memory-cli"));
     assert!(
+        dockerfile.contains("COPY Cargo.toml Cargo.lock rust-toolchain.toml deny.toml LICENSE ./"),
+        "the source builder must copy files embedded by ai-memory-cli"
+    );
+    assert!(
+        dockerfile.contains("COPY CHANGELOG.md ./"),
+        "the source builder must include bundled release notes"
+    );
+    assert!(
         !dockerfile.contains("TAILWIND"),
         "the vendored stylesheet is the default; the image build must not opt into a regeneration"
     );
@@ -487,6 +495,10 @@ fn docker_wrappers_keep_stdin_attached_independently_of_tty_allocation() {
         posix.contains("CLAUDE_CODE_SESSION_ID"),
         "POSIX wrapper must forward Claude's session id into the bridge container"
     );
+    assert!(
+        posix.contains("  MUSE_SESSION_ID \\"),
+        "POSIX wrapper must forward Muse's session id into the bridge container"
+    );
     assert!(posix.contains("git -C \"${PWD}\" rev-parse --show-toplevel"));
     assert!(posix.contains("AI_MEMORY_SCOPE_CWD=/scope${SCOPE_REL}"));
     assert!(posix.contains("${SCOPE_ROOT}:/scope:ro"));
@@ -507,6 +519,10 @@ fn docker_wrappers_keep_stdin_attached_independently_of_tty_allocation() {
     assert!(
         powershell.contains("\"CLAUDE_CODE_SESSION_ID\""),
         "PowerShell wrapper must forward Claude's session id into the bridge container"
+    );
+    assert!(
+        powershell.contains("\"MUSE_SESSION_ID\""),
+        "PowerShell wrapper must forward Muse's session id into the bridge container"
     );
     assert!(powershell.contains("AI_MEMORY_SCOPE_CWD=$ScopeCwd"));
     assert!(powershell.contains("${ScopeRoot}:/scope:ro"));
@@ -600,6 +616,7 @@ const WRAPPER_FORWARDED_PROVIDER_KEYS: &[&str] = &[
     "GITHUB_COPILOT_API_TOKEN",
     "COPILOT_API_URL",
     "LLM_API_KEY",
+    "AI_MEMORY_LLM_API_KEY_FILE",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
 ];
@@ -645,6 +662,13 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "AI_MEMORY_COPILOT_CLIENT_ID",
         "AI_MEMORY_WORKSTREAM_ID",
         "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "COPILOT_HOME",
+        "GEMINI_CLI_HOME",
+        "GROK_HOME",
+        "KIMI_CODE_HOME",
+        "KIRO_HOME",
+        "HERMES_HOME",
     ] {
         assert!(
             allowlist
@@ -671,6 +695,8 @@ fn wrapper_updates_and_install_docs_use_verified_release_assets() {
         "ai-memory-wrapper.cmd",
         "ai-memory-install-hooks",
         "ai-memory-hooks.tar.gz",
+        "install.sh",
+        "install.ps1",
     ] {
         assert!(release.contains(asset), "release must publish {asset}");
         assert!(
@@ -703,6 +729,58 @@ fn wrapper_updates_and_install_docs_use_verified_release_assets() {
     assert!(!hook_installer.contains("raw.githubusercontent.com"));
 }
 
+/// `install.ps1` runs only on Windows CI; these source checks keep its safety
+/// properties visible to every platform's gate: the checksum is compared
+/// before anything is unpacked, archive entries escaping the install dir are
+/// refused, it never `exit`s (which would close the shell under `iex`), and
+/// it runs from one function called on the last line.
+#[test]
+fn install_ps1_keeps_its_safety_checks() {
+    let script = read_repo("install.ps1");
+    let hash = script.find("Get-FileHash").expect("checksum computed");
+    let mismatch = script.find("checksum mismatch").expect("mismatch refused");
+    let unsafe_entry = script.find("unsafe path").expect("unsafe entries refused");
+    let expand = script.find("Expand-Archive").expect("archive unpacked");
+    assert!(hash < expand && mismatch < expand && unsafe_entry < expand);
+    assert!(script.contains("$parts -contains '..'"));
+    assert!(script.contains("ai-memory-windows-x86_64.zip"));
+    assert!(script.contains("AI_MEMORY_NO_MODIFY_PATH"));
+    assert!(
+        !script
+            .lines()
+            .any(|line| line.trim_start().starts_with("exit")),
+        "install.ps1 must throw, not exit"
+    );
+    assert_eq!(script.trim_end().lines().last(), Some("Install-AiMemory"));
+    assert!(!script.contains("raw.githubusercontent.com"));
+
+    // A plain-http GitHub base must be refused, and the refusal must not be
+    // nested inside a branch that already requires https. That nesting is what
+    // made it unreachable: both arms of
+    // `$base -eq $defaultBase -or StartsWith('https://github.com/')` imply
+    // `https://`, so the inner `-not StartsWith('https://')` could never fire,
+    // and an `http://github.com/...` base matched neither arm and skipped the
+    // check entirely.
+    assert!(script.contains("[Uri]::TryCreate($base"));
+    assert!(script.contains("$baseUri.Scheme -eq 'http'"));
+    assert!(script.contains("$baseUri.Host.TrimEnd('.') -eq 'github.com'"));
+    assert!(
+        !script.contains("StartsWith('https://github.com/'"),
+        "the GitHub refusal must not be gated on an https-only branch again"
+    );
+    assert!(
+        script.contains("refusing a non-https GitHub URL"),
+        "the refusal keeps its operator-facing message"
+    );
+    // Scoped to GitHub on purpose: `tests/install_ps1.ps1` serves its fixture
+    // releases over plain http from loopback, and the header documents a
+    // non-GitHub base as the operator's own trust decision.
+    assert!(
+        !script.contains("-match '(?i)^http://'"),
+        "refusing every plain-http base would break the loopback test harness"
+    );
+}
+
 #[test]
 fn github_actions_are_pinned_to_full_commits() {
     for path in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
@@ -724,34 +802,29 @@ fn github_actions_are_pinned_to_full_commits() {
 }
 
 #[test]
-fn workflows_keep_fixed_rust_jobs_on_the_fixed_toolchain() {
-    for (path, expected_fixed_jobs) in [
-        (".github/workflows/ci.yml", 2),
-        (".github/workflows/release.yml", 3),
-    ] {
+fn workflows_take_the_rust_toolchain_from_the_toolchain_file() {
+    // rust-toolchain.toml is the one place that names the toolchain. A step
+    // that names its own can drift from it: when the toolchain action moved to
+    // its generic `stable` commit, the fixed jobs kept asking for 1.95 only
+    // because each one was given the version by hand (#339).
+    for path in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
         let workflow = read_repo(path);
-        let lines = workflow.lines().collect::<Vec<_>>();
-        let mut fixed_jobs = 0;
-        for (index, line) in lines.iter().enumerate().filter(|(_, line)| {
-            line.contains("uses: dtolnay/rust-toolchain@") && line.ends_with("# 1.95")
-        }) {
-            fixed_jobs += 1;
-            assert_eq!(
-                lines.get(index + 1).map(|line| line.trim()),
-                Some("with:"),
-                "{path} must configure the fixed toolchain after: {line}"
+        let mut installs = 0;
+        for line in workflow.lines().map(str::trim) {
+            assert!(
+                !line.contains("rust-toolchain@"),
+                "{path} must not pick a toolchain through an action: {line}"
             );
-            assert_eq!(
-                lines.get(index + 2).map(|line| line.trim()),
-                Some("toolchain: \"1.95\""),
-                "{path} must keep its # 1.95 job on Rust 1.95"
-            );
+            if line.contains("rustup toolchain install") {
+                installs += 1;
+                assert!(
+                    line.ends_with("rustup toolchain install --no-self-update"),
+                    "{path} must install what rust-toolchain.toml names: {line}"
+                );
+            }
         }
 
-        assert_eq!(
-            fixed_jobs, expected_fixed_jobs,
-            "{path} has an unexpected number of fixed Rust jobs"
-        );
+        assert!(installs > 0, "{path} no longer installs the toolchain");
     }
 }
 
@@ -759,7 +832,23 @@ fn workflows_keep_fixed_rust_jobs_on_the_fixed_toolchain() {
 fn dev_loop_is_wired_consistently() {
     // One gate, written down in four places; keep them from drifting apart.
     let ci = read_repo(".github/workflows/ci.yml");
-    assert!(ci.contains("cargo test --workspace --all-targets"));
+    assert!(ci.contains("cargo nextest run --workspace --all-targets --profile ci"));
+    // nextest does not run doctests.
+    assert!(ci.contains("cargo test --workspace --doc"));
+    // Windows stays on plain `cargo test`: nextest's per-test processes cost
+    // more there than its parallelism saves.
+    let windows = read_repo(".github/workflows/windows.yml");
+    assert!(windows.contains("cargo test --workspace --all-targets"));
+    // The `ci` profile is what makes CI a full gate: every tier, nothing
+    // turned green by a retry.
+    let nextest = read_repo(".config/nextest.toml");
+    let ci_profile = nextest
+        .split("[profile.ci]")
+        .nth(1)
+        .expect("nextest.toml defines [profile.ci]");
+    let ci_profile = ci_profile.split("\n[").next().unwrap_or(ci_profile);
+    assert!(ci_profile.contains("default-filter = \"all()\""));
+    assert!(ci_profile.contains("retries = 0"));
     assert!(
         ci.contains("TAILWIND_BUILD=1"),
         "CI must regenerate the stylesheet somewhere"
@@ -818,6 +907,29 @@ fn dev_loop_is_wired_consistently() {
 }
 
 #[cfg(unix)]
+#[test]
+fn hook_installer_normalizes_the_open_code_alias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = shell_script_command(&repo_root().join("scripts/install-hooks.sh"))
+        .args(["--agent", "open-code", "--to"])
+        .arg(tmp.path().join("hooks"))
+        .env("HOME", tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "installer failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("install-hooks --agent opencode --apply"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("unsupported agent"), "{stdout}");
+}
+
+#[cfg(unix)]
 fn installed_hook_names(agent_arg: &str, canonical_agent: &str, hooks: &[&str]) -> Vec<String> {
     let tmp = tempfile::tempdir().unwrap();
     let bundle = tmp.path().join("bundle/hooks").join(canonical_agent);
@@ -829,6 +941,11 @@ fn installed_hook_names(agent_arg: &str, canonical_agent: &str, hooks: &[&str]) 
         )
         .unwrap();
     }
+    std::fs::write(
+        tmp.path().join("bundle/hooks/_lib.sh"),
+        "# shared helper sourced by every event script\n",
+    )
+    .unwrap();
     let archive = tmp.path().join("ai-memory-hooks.tar.gz");
     let status = Command::new("tar")
         .arg("-czf")
@@ -886,6 +1003,10 @@ fn installed_hook_names(agent_arg: &str, canonical_agent: &str, hooks: &[&str]) 
         "installer failed: stdout={} stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        destination.join("_lib.sh").is_file(),
+        "the shared helper must land beside the agent directories"
     );
     let installed = destination.join(canonical_agent);
     let mut names = std::fs::read_dir(&installed)
@@ -1120,6 +1241,14 @@ fn run_wrapper_with_fake_docker_env(
         .env("HOME", shell_path(tmp.path()))
         .env_remove("AI_MEMORY_SERVER_URL")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("COPILOT_HOME")
+        .env_remove("GEMINI_CLI_HOME")
+        .env_remove("GROK_HOME")
+        .env_remove("KIMI_CODE_HOME")
+        .env_remove("KIRO_HOME")
+        .env_remove("HERMES_HOME")
+        .env_remove("AI_MEMORY_LLM_COMPAT_STREAM")
         // Guarantees the "unset" case in
         // `posix_wrapper_forwards_embedding_prefixes_by_presence_not_non_emptiness`
         // is actually unset rather than silently inheriting whatever the
@@ -1174,6 +1303,43 @@ fn powershell_wrapper_lists_subscription_oauth_tokens_in_its_env_allowlist() {
 }
 
 #[test]
+fn powershell_wrapper_forwards_compat_stream_setting() {
+    let wrapper = read_repo("bin/ai-memory.ps1");
+    let allowlist = wrapper
+        .split_once("foreach ($Name in @(")
+        .and_then(|(_, rest)| rest.split_once(")) {"))
+        .map(|(allowlist, _)| allowlist)
+        .expect("PowerShell wrapper env allowlist");
+    assert!(
+        allowlist
+            .lines()
+            .any(|line| line.trim() == "\"AI_MEMORY_LLM_COMPAT_STREAM\","),
+        "PowerShell wrapper must forward AI_MEMORY_LLM_COMPAT_STREAM"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_wrapper_forwards_compat_stream_setting() {
+    const STREAM: &str = "AI_MEMORY_LLM_COMPAT_STREAM";
+    for stream in [None, Some("false")] {
+        let forwarded: Vec<(&str, &str)> =
+            stream.map(|value| (STREAM, value)).into_iter().collect();
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["llm-test"],
+            "[name=seccomp]",
+            &forwarded,
+        );
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["-e", STREAM]),
+            stream.is_some(),
+            "wrapper must forward the configured stream setting by name"
+        );
+    }
+}
+
+#[test]
 fn powershell_wrapper_trims_paths_with_single_character_separators() {
     let wrapper = read_repo("bin/ai-memory.ps1");
 
@@ -1185,6 +1351,77 @@ fn powershell_wrapper_trims_paths_with_single_character_separators() {
     assert!(
         !wrapper.contains(r"TrimEnd([char[]]@('/', '\\'))"),
         "a multi-character backslash string cannot be converted to System.Char"
+    );
+}
+
+// The helper container has no host harnesses, so both Docker wrappers
+// intercept the managed launch/discovery commands and run them through a
+// native client on the host (#1545). The two lists must stay identical, and
+// every surface that refuses or explains a missing client must point at the
+// same documented Windows installer.
+#[test]
+fn docker_wrappers_intercept_the_same_native_host_commands() {
+    let expected = [
+        "run",
+        "show",
+        "continue",
+        "resume",
+        "workstreams",
+        "rename-workstream",
+    ];
+
+    let posix = read_repo("bin/ai-memory");
+    let case_line = posix
+        .lines()
+        .find(|line| {
+            line.starts_with("  run | show | continue | resume | workstreams | rename-workstream)")
+        })
+        .expect("POSIX wrapper native host command case arm");
+    let posix_list: Vec<&str> = case_line
+        .trim()
+        .trim_end_matches(')')
+        .split('|')
+        .map(str::trim)
+        .collect();
+    assert_eq!(posix_list, expected, "POSIX wrapper intercept list drifted");
+
+    let powershell = read_repo("bin/ai-memory.ps1");
+    let (array_body, _) = powershell
+        .split_once("$NativeHostCommands = @(")
+        .expect("PowerShell wrapper native host command array")
+        .1
+        .split_once(')')
+        .expect("PowerShell wrapper native host command array terminator");
+    let ps1_list: Vec<&str> = array_body
+        .lines()
+        .filter_map(|line| {
+            let item = line.trim().trim_end_matches(',').trim();
+            item.strip_prefix('"')?.strip_suffix('"')
+        })
+        .collect();
+    assert_eq!(
+        ps1_list, expected,
+        "PowerShell wrapper must intercept exactly the commands bin/ai-memory does"
+    );
+
+    let installer =
+        "https://github.com/akitaonrails/ai-memory/releases/latest/download/install.ps1";
+    assert!(
+        powershell.contains(installer),
+        "the PowerShell wrapper's missing-client refusal must name the documented installer"
+    );
+    assert!(
+        posix.contains(installer),
+        "the POSIX wrapper's native-Windows refusal must name the documented installer"
+    );
+    let run_cmd = read_repo("crates/ai-memory-cli/src/commands/run.rs");
+    assert!(
+        run_cmd.contains(installer),
+        "the Windows missing-harness advice must name the documented installer"
+    );
+    assert!(
+        run_cmd.contains("Docker users should run `ai-memory upgrade` to refresh the host wrapper"),
+        "the non-Windows missing-harness advice must stay on `ai-memory upgrade`"
     );
 }
 
@@ -1222,6 +1459,10 @@ fn run_powershell_wrapper_with_server_url(args: &[&str], server_url: Option<&str
         .args(args)
         .env("AI_MEMORY_DOCKER", &docker)
         .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args)
+        // This helper asserts container argv. `install-hooks` defaults to the
+        // native host client now; opt into the documented script fallback so
+        // that subcommand still exercises the container-routing contract.
+        .env("AI_MEMORY_HOOK_PLATFORM", "windows")
         .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
         .env_remove("AI_MEMORY_DATA_DIR");
     match server_url {
@@ -1231,11 +1472,90 @@ fn run_powershell_wrapper_with_server_url(args: &[&str], server_url: Option<&str
     let output = command.output().unwrap();
     assert!(
         output.status.success(),
-        "PowerShell wrapper failed: stdout={} stderr={}",
+        "PowerShell wrapper failed for {args:?}: stdout={} stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     std::fs::read_to_string(docker_args).unwrap()
+}
+
+/// Runs `bin/ai-memory.ps1` with a fake native client (`AI_MEMORY_NATIVE_BIN`)
+/// and a fake container engine, returning the wrapper's exit code plus what
+/// each side saw. Native-host commands must reach only the native client, so
+/// an empty engine log is itself an assertion input; the fake client exits
+/// with a marker code so the wrapper's exit-code pass-through is visible.
+#[cfg(windows)]
+fn run_powershell_wrapper_with_fake_native(
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (Option<i32>, String, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let native_args = tmp.path().join("native-args.txt");
+    let docker_args = tmp.path().join("docker-args.txt");
+    let native = tmp.path().join("native.cmd");
+    std::fs::write(
+        &native,
+        concat!(
+            "@echo off\r\n",
+            ">>\"%AI_MEMORY_TEST_NATIVE_ARGS%\" echo argv: %*\r\n",
+            "if defined AI_MEMORY_SERVER_URL ",
+            ">>\"%AI_MEMORY_TEST_NATIVE_ARGS%\" echo server-url: %AI_MEMORY_SERVER_URL%\r\n",
+            "if not defined AI_MEMORY_SERVER_URL ",
+            ">>\"%AI_MEMORY_TEST_NATIVE_ARGS%\" echo server-url: unset\r\n",
+            "if defined AI_MEMORY_RUN_AUTOWIRE ",
+            ">>\"%AI_MEMORY_TEST_NATIVE_ARGS%\" echo autowire: %AI_MEMORY_RUN_AUTOWIRE%\r\n",
+            "if not defined AI_MEMORY_RUN_AUTOWIRE ",
+            ">>\"%AI_MEMORY_TEST_NATIVE_ARGS%\" echo autowire: unset\r\n",
+            "if defined AI_MEMORY_AUTH__BEARER_TOKEN_FILE ",
+            ">>\"%AI_MEMORY_TEST_NATIVE_ARGS%\" echo bearer-file: %AI_MEMORY_AUTH__BEARER_TOKEN_FILE%\r\n",
+            "exit /b %AI_MEMORY_TEST_NATIVE_EXIT%\r\n",
+        ),
+    )
+    .unwrap();
+    let docker = tmp.path().join("docker.cmd");
+    std::fs::write(
+        &docker,
+        concat!(
+            "@echo off\r\n",
+            ">>\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\n",
+            "echo %* | findstr /c:\"auth-tokens/default\" >nul && echo test-volume-token\r\n",
+            "exit /b 0\r\n",
+        ),
+    )
+    .unwrap();
+
+    let mut command = Command::new(ai_memory_test_support::powershell_exe());
+    command
+        // Same execution-policy note as run_powershell_wrapper above.
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(repo_root().join("bin/ai-memory.ps1"))
+        .args(args)
+        .env("AI_MEMORY_DOCKER", &docker)
+        .env("AI_MEMORY_NATIVE_BIN", &native)
+        .env("AI_MEMORY_TEST_NATIVE_ARGS", &native_args)
+        .env("AI_MEMORY_TEST_NATIVE_EXIT", "7")
+        .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args)
+        .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
+        .env("LOCALAPPDATA", tmp.path())
+        .env_remove("AI_MEMORY_DATA_DIR")
+        .env_remove("AI_MEMORY_SERVER_URL")
+        .env_remove("AI_MEMORY_RUN_AUTOWIRE");
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
+    (
+        output.status.code(),
+        std::fs::read_to_string(&native_args).unwrap_or_default(),
+        std::fs::read_to_string(&docker_args).unwrap_or_default(),
+    )
 }
 
 #[test]
@@ -1313,12 +1633,47 @@ fn skip_pre_push_tests<T>(reason: &str) -> Option<T> {
 fn resolve_in_path(path: &std::ffi::OsStr, tool: &str) -> Option<PathBuf> {
     std::env::split_paths(path).find_map(|dir| {
         let bare = dir.join(tool);
-        if bare.is_file() {
+        if is_executable_candidate(&bare) {
             return Some(bare);
         }
         let exe = dir.join(format!("{tool}.exe"));
-        exe.is_file().then_some(exe)
+        is_executable_candidate(&exe).then_some(exe)
     })
+}
+
+#[cfg(any(unix, windows))]
+fn is_executable_candidate(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    {
+        path.is_file()
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn pre_push_fixture_path_skips_non_executable_shadows() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let shadow_dir = temp.path().join("shadow");
+    let executable_dir = temp.path().join("executable");
+    std::fs::create_dir(&shadow_dir).unwrap();
+    std::fs::create_dir(&executable_dir).unwrap();
+    let shadow = shadow_dir.join("env");
+    std::fs::write(&shadow, "not executable").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let executable = executable_dir.join("env");
+    std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths([shadow_dir.as_os_str(), executable_dir.as_os_str()]).unwrap();
+
+    assert_eq!(resolve_in_path(&path, "env"), Some(executable));
 }
 
 /// macOS hands back `/var/folders/...` while Git reports `/private/var/...`.
@@ -1390,7 +1745,7 @@ fn fixture_path(bin: &Path) -> Option<std::ffi::OsString> {
         let Some(real) = dirs
             .iter()
             .map(|dir| dir.join(tool))
-            .find(|candidate| candidate.is_file())
+            .find(|candidate| is_executable_candidate(candidate))
         else {
             return skip_pre_push_tests(&format!("{tool} was not found on PATH"));
         };
@@ -1483,14 +1838,14 @@ struct PrePushFixture {
     cygpath: Option<PathBuf>,
     hook_toplevel: String,
     fixture_toplevel: String,
+    _guard: tempfile::TempDir,
 }
 
 #[cfg(any(unix, windows))]
 impl PrePushFixture {
     fn new() -> Option<Self> {
-        // `keep()`: the sandbox is the evidence behind a failure, so it outlives
-        // the test rather than being deleted on drop.
-        let root = sandbox_root(tempfile::tempdir().unwrap().keep());
+        let guard = tempfile::tempdir().unwrap();
+        let root = sandbox_root(guard.path().to_path_buf());
         assert!(
             !root.starts_with(repo_root()),
             "the sandbox must live outside this checkout, got {}",
@@ -1552,9 +1907,15 @@ impl PrePushFixture {
             system_config,
             hook_toplevel: String::new(),
             fixture_toplevel: String::new(),
+            _guard: guard,
         };
-        fixture.git(&fixture.hook_repo, &["init", "-q"]);
-        fixture.git(&fixture.fixture_repo, &["init", "-q"]);
+        // Do not depend on installed Git templates: relocatable Git binaries
+        // can lose their template path through the fixture's tool symlink.
+        // Tests that seed a user hook need its directory before installation.
+        // https://git-scm.com/docs/git-init#_template_directory
+        fixture.git(&fixture.hook_repo, &["init", "-q", "--template="]);
+        fixture.git(&fixture.fixture_repo, &["init", "-q", "--template="]);
+        std::fs::create_dir_all(fixture.hook.parent().unwrap()).unwrap();
         // Compare Git's own answers rather than Rust path strings: Git Bash
         // reports `C:/...` where Rust reports `C:\...`.
         fixture.hook_toplevel = fixture.git(&fixture.hook_repo, &["rev-parse", "--show-toplevel"]);
@@ -2415,16 +2776,30 @@ mod slow {
             .env("FAKE_WRAPPER_PAYLOAD", &payload)
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "upgrade failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("wrapper checksum mismatch; refusing update"));
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("hostile payload executed"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The wrapper self-update refuses the mismatched download, keeps the
+        // original script, and never runs the hostile payload.
+        assert!(
+            stdout.contains("wrapper checksum mismatch; refusing update"),
+            "stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("hostile payload executed"),
+            "stderr={stderr}"
+        );
         assert_eq!(std::fs::read_to_string(&wrapper).unwrap(), original);
+        // The native host-launch client, whose checksum the same fake curl also
+        // fails, then fails closed instead of installing an unverified binary,
+        // so the upgrade stops with a non-zero status (GHSA-f43g).
+        assert!(
+            !output.status.success(),
+            "upgrade must fail closed on the native-client mismatch: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("native host-launch client checksum mismatch"),
+            "stderr={stderr}"
+        );
     }
 
     #[cfg(unix)]
@@ -2561,6 +2936,8 @@ mod slow {
             "session-end",
             "session-start",
             "stop",
+            "subagent-start",
+            "subagent-stop",
             "user-prompt-submit",
         ];
 
@@ -2583,6 +2960,43 @@ mod slow {
             .map(|hook| format!("{hook}.sh"))
             .collect::<Vec<_>>();
         assert_eq!(names, expected);
+    }
+
+    // The installer lists each agent's scripts by hand, so a bundle that gains
+    // or loses a script leaves the list stale: a script the list still asks for
+    // aborts the install, and one it never asks for is silently not installed.
+    // Feeding it the file names the repository bundles really ship catches both.
+    #[cfg(unix)]
+    #[test]
+    fn hook_installer_installs_every_script_each_shipped_bundle_has() {
+        for agent in [
+            "claude-code",
+            "codex",
+            "cursor",
+            "gemini-cli",
+            "antigravity-cli",
+            "grok",
+            "kimi-code",
+            "kiro-cli",
+            "command-code",
+        ] {
+            let mut shipped = std::fs::read_dir(repo_root().join("hooks").join(agent))
+                .unwrap()
+                .filter_map(|entry| {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    name.strip_suffix(".sh").map(str::to_owned)
+                })
+                .collect::<Vec<_>>();
+            shipped.sort();
+            let hooks = shipped.iter().map(String::as_str).collect::<Vec<_>>();
+            let expected = shipped
+                .iter()
+                .map(|hook| format!("{hook}.sh"))
+                .collect::<Vec<_>>();
+
+            let installed = installed_hook_names(agent, agent, &hooks);
+            assert_eq!(installed, expected, "{agent}");
+        }
     }
 
     #[cfg(unix)]
@@ -2963,6 +3377,52 @@ mod slow {
 
     #[cfg(unix)]
     #[test]
+    fn wrapper_forwards_agent_config_homes_to_helper_container() {
+        let agent_homes = [
+            ("CODEX_HOME", "/home/alice/.config/codex"),
+            ("COPILOT_HOME", "/home/alice/.config/copilot"),
+            ("GEMINI_CLI_HOME", "/home/alice/.config/gemini"),
+            ("GROK_HOME", "/home/alice/.config/grok"),
+            ("KIMI_CODE_HOME", "/home/alice/.config/kimi"),
+            ("KIRO_HOME", "/home/alice/.config/kiro"),
+            ("HERMES_HOME", "/home/alice/.config/hermes"),
+        ];
+
+        for subcommand in ["backup-agents", "restore-agents"] {
+            let args_with_env = run_wrapper_with_fake_docker_env(
+                &[subcommand],
+                FakeInfo::Docker("[name=seccomp,profile=default]"),
+                None,
+                None,
+                None,
+                &agent_homes,
+            );
+            for (var, _) in agent_homes {
+                assert!(
+                    args_with_env.contains(&format!("-e\n{var}")),
+                    "wrapper must forward {var} for {subcommand}; got {args_with_env}"
+                );
+            }
+
+            let args_unset = run_wrapper_with_fake_docker_env(
+                &[subcommand],
+                FakeInfo::Docker("[name=seccomp,profile=default]"),
+                None,
+                None,
+                None,
+                &[],
+            );
+            for (var, _) in agent_homes {
+                assert!(
+                    !args_unset.contains(&format!("-e\n{var}")),
+                    "wrapper must omit unset {var} for {subcommand}; got {args_unset}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rootless_docker_uses_root_uid_only_for_host_config_commands() {
         let rootless_info = "[name=apparmor name=seccomp,profile=default name=rootless]";
 
@@ -2978,6 +3438,8 @@ mod slow {
             "uninstall",
             "backup",
             "restore",
+            "backup-agents",
+            "restore-agents",
         ] {
             let args = run_wrapper_with_fake_docker(&[subcommand], rootless_info);
             assert!(
@@ -3054,6 +3516,8 @@ mod slow {
             "uninstall",
             "backup",
             "restore",
+            "backup-agents",
+            "restore-agents",
         ] {
             let args = run_wrapper_with_fake_selinux(&[subcommand], selinux_info, "Enforcing");
             assert!(
@@ -3242,6 +3706,219 @@ mod slow {
 
     #[cfg(windows)]
     #[test]
+    fn windows_wrapper_upgrades_after_valid_global_options_only() {
+        for args in [
+            &["upgrade"][..],
+            &["--config", "C:\\tmp\\config with spaces.toml", "upgrade"],
+            &["--config=C:\\tmp\\config.toml", "upgrade"],
+            &["--data-dir", "C:\\tmp\\data", "upgrade"],
+            &["--data-dir=C:\\tmp\\data", "upgrade"],
+        ] {
+            let docker = run_powershell_wrapper(args);
+            assert!(
+                docker.starts_with("pull "),
+                "valid global options must not hide the wrapper-only upgrade; args={args:?}, docker={docker}"
+            );
+        }
+
+        for args in [
+            &["--unknown", "upgrade"][..],
+            &["--help", "upgrade"],
+            &["--config", "--help", "upgrade"],
+            &["--data-dir=", "upgrade"],
+            &["--CONFIG", "C:\\tmp\\config.toml", "upgrade"],
+            &["--DATA-DIR=C:\\tmp\\data", "upgrade"],
+            &["--config", "C:\\tmp\\config.toml", "UPGRADE"],
+        ] {
+            let docker = run_powershell_wrapper(args);
+            assert!(
+                docker.starts_with("run "),
+                "invalid or help options must not trigger an image pull; args={args:?}, docker={docker}"
+            );
+        }
+
+        // `powershell.exe -File` consumes a bare `-` before the script sees it,
+        // so exercise this valid config value through a PowerShell command.
+        let script = repo_root()
+            .join("bin/ai-memory.ps1")
+            .display()
+            .to_string()
+            .replace('\'', "''");
+        let output = Command::new(ai_memory_test_support::powershell_exe())
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+            ])
+            .arg(format!("& '{script}' --config '-' upgrade"))
+            .env("AI_MEMORY_DOCKER", "Write-Output")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).starts_with("pull"),
+            "a single dash is a valid config value: status={:?}, stdout={}, stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // #1545: the helper container has no host harnesses, so the managed
+    // launch/discovery commands must run through the native Windows client —
+    // never the container engine — with the child's exit code preserved.
+    #[cfg(windows)]
+    #[test]
+    fn windows_wrapper_routes_native_host_commands_through_the_native_client() {
+        let cases: &[&[&str]] = &[
+            &["run", "claude"],
+            &["run", "--new", "docs", "codex"],
+            &["show", "--json"],
+            &["continue", "--yolo"],
+            &["resume"],
+            &["workstreams", "--limit", "5"],
+            &[
+                "rename-workstream",
+                "--from",
+                "typo-nmae",
+                "--to",
+                "refactor-db",
+            ],
+            // Global options precede the subcommand in real invocations too.
+            &["--config", "C:\\tmp\\config.toml", "run", "codex"],
+        ];
+        for args in cases {
+            let (code, native_log, docker_log) = run_powershell_wrapper_with_fake_native(args, &[]);
+            assert_eq!(
+                code,
+                Some(7),
+                "wrapper must exit with the native client's code for {args:?}"
+            );
+            assert!(
+                native_log.contains(&format!("argv: {}", args.join(" "))),
+                "native client must receive the full argv for {args:?}; got {native_log}"
+            );
+            assert!(
+                docker_log.is_empty(),
+                "native host command {args:?} must not reach the container engine; got {docker_log}"
+            );
+        }
+
+        // The child inherits AI_MEMORY_SERVER_URL untouched: unset means the
+        // client's own host-loopback default applies (never the container's
+        // host.docker.internal alias), and an explicit value wins.
+        let (_, native_log, _) = run_powershell_wrapper_with_fake_native(&["run", "claude"], &[]);
+        assert!(
+            native_log.contains("server-url: unset"),
+            "the wrapper must not inject a server URL into native host commands; got {native_log}"
+        );
+        assert!(
+            native_log.contains("autowire: false"),
+            "the wrapper must keep container-rendered wiring authoritative unless the \
+             operator set AI_MEMORY_RUN_AUTOWIRE; got {native_log}"
+        );
+
+        let (_, native_log, _) = run_powershell_wrapper_with_fake_native(
+            &["run", "claude"],
+            &[("AI_MEMORY_SERVER_URL", "http://192.168.1.50:49374")],
+        );
+        assert!(
+            native_log.contains("server-url: http://192.168.1.50:49374"),
+            "an explicit AI_MEMORY_SERVER_URL must reach the native client; got {native_log}"
+        );
+
+        let (_, native_log, _) = run_powershell_wrapper_with_fake_native(
+            &["run", "claude"],
+            &[("AI_MEMORY_RUN_AUTOWIRE", "true")],
+        );
+        assert!(
+            native_log.contains("autowire: true"),
+            "an explicit AI_MEMORY_RUN_AUTOWIRE must win; got {native_log}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_hooks_refreshes_the_volume_bearer_for_managed_launches() {
+        let (code, native_log, docker_log) = run_powershell_wrapper_with_fake_native(
+            &["install-hooks", "--agent", "claude-code"],
+            &[],
+        );
+        assert_eq!(code, Some(7));
+        assert!(
+            native_log.contains("argv: install-hooks --agent claude-code"),
+            "native install must receive the original argv; got {native_log}"
+        );
+        assert!(
+            native_log.contains("bearer-file:"),
+            "native install must receive the refreshed bearer path; got {native_log}"
+        );
+        assert!(
+            docker_log.contains("auth-tokens/default"),
+            "setup must read the configured bearer from the named volume; got {docker_log}"
+        );
+    }
+
+    // Without the native client the wrapper must refuse clearly (pointing at
+    // the documented installer) instead of silently falling back to the
+    // helper container, where the command used to die with a misleading
+    // "executable not found in the host PATH" (#1545).
+    #[cfg(windows)]
+    #[test]
+    fn windows_wrapper_refuses_native_host_commands_without_the_native_client() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docker_args = tmp.path().join("docker-args.txt");
+        let docker = tmp.path().join("docker.cmd");
+        std::fs::write(
+            &docker,
+            "@echo off\r\n>>\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+
+        let mut command = Command::new(ai_memory_test_support::powershell_exe());
+        command
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(repo_root().join("bin/ai-memory.ps1"))
+            .args(["run", "claude"])
+            .env("AI_MEMORY_DOCKER", &docker)
+            .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args)
+            // A temp LOCALAPPDATA holds no installed client, standing in for
+            // "the installer never ran" regardless of the host machine.
+            .env("LOCALAPPDATA", tmp.path())
+            .env_remove("AI_MEMORY_NATIVE_BIN")
+            .env_remove("AI_MEMORY_SERVER_URL");
+        let output = command.output().unwrap();
+        assert!(
+            !output.status.success(),
+            "a missing native client must fail instead of entering the container"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("install.ps1"),
+            "the refusal must name the documented installer; got {stderr}"
+        );
+        assert!(
+            stderr.contains("AI_MEMORY_NATIVE_BIN"),
+            "the refusal must name the override; got {stderr}"
+        );
+        let docker_log = std::fs::read_to_string(&docker_args).unwrap_or_default();
+        assert!(
+            docker_log.is_empty(),
+            "a missing native client must not fall back to the container; got {docker_log}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn powershell_wrapper_forwards_subscription_oauth_tokens_without_putting_values_in_argv() {
         let tmp = tempfile::tempdir().unwrap();
         let docker_args = tmp.path().join("docker-args.txt");
@@ -3318,6 +3995,8 @@ mod slow {
             "uninstall",
             "backup",
             "restore",
+            "backup-agents",
+            "restore-agents",
         ] {
             let args = run_wrapper_with_fake_podman(&[subcommand], true, true, "Enforcing");
             assert!(
@@ -3383,6 +4062,50 @@ mod slow {
             args.contains("--security-opt\nlabel=disable"),
             "the same read applies under Docker on an SELinux host; got {args}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_gets_host_file_treatment() {
+        for (info, rootless, selinux) in [
+            (FakeInfo::Docker("[name=rootless]"), true, false),
+            (FakeInfo::Docker("[name=seccomp]"), false, false),
+            (
+                FakeInfo::Podman {
+                    rootless: true,
+                    selinux: true,
+                },
+                true,
+                true,
+            ),
+            (
+                FakeInfo::Podman {
+                    rootless: false,
+                    selinux: true,
+                },
+                false,
+                true,
+            ),
+        ] {
+            let args = run_wrapper_with_fake_docker_env(
+                &["doctor"],
+                info,
+                Some("Linux"),
+                None,
+                Some("Enforcing"),
+                &[],
+            );
+            assert_eq!(
+                args.contains("-u\n0:0"),
+                rootless,
+                "doctor must map the host user correctly when reading the home marker; got {args}"
+            );
+            assert_eq!(
+                args.contains("--security-opt\nlabel=disable"),
+                selinux,
+                "doctor must get the host-file SELinux exception only when required; got {args}"
+            );
+        }
     }
 
     #[cfg(unix)]

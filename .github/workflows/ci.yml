@@ -16,15 +16,23 @@ env:
 permissions:
   contents: read
 
+# A newer push to a pull request supersedes its in-flight run, so cancel it.
+# Pushes to main and manual dispatches are never cancelled: each is the record
+# for its commit (a dispatch is the pre-release matrix on an exact SHA).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
-          components: rustfmt
+          persist-credentials: false
+      # Installs what rust-toolchain.toml names, with the rustup the runner ships.
+      - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -32,11 +40,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Pull requests only restore. Each run that saved its own target/ put about
+      # 5 GB under the PR's ref, two runs filled the 10 GB quota, and main's
+      # entries, the only ones a PR can restore, were evicted (#1965).
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  management-ui:
+    name: optional server-rendered management console
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --workspace --all-targets --features ai-memory-cli/management-ui -- -D warnings
+      - run: cargo test -p ai-memory-mcp --features management-ui management
+      - run: cargo test -p ai-memory-store owned_session_purge
+      - run: cargo test -p ai-memory-web --features management-ui management
+      - run: cargo test -p ai-memory-cli --features management-ui --lib management_ui
 
   test:
     name: test (${{ matrix.os }})
@@ -56,8 +86,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # On macOS, rustls-tls-native-roots otherwise enumerates Keychain every
       # time a test process builds a reqwest client. Scope the PEM-bundle
       # shortcut to macOS CI instead of setting a repo-wide Cargo env var that
@@ -70,12 +104,19 @@ jobs:
       - name: Regenerate the Tailwind bundle
         if: matrix.os == 'ubuntu-latest'
         run: echo "TAILWIND_BUILD=1" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --all-targets
+      # nextest runs every test binary's tests in parallel across the runner's
+      # cores; `cargo test` ran the binaries one after another, which was most
+      # of this job's wall clock. Profile `ci` (.config/nextest.toml) runs every
+      # tier, including slow::/stress::, with no retries.
+      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --all-targets --profile ci
       # `--all-targets` deliberately excludes doctests, so a doc-comment code
       # block that fails to compile (e.g. an indented shell example rustdoc
       # reads as Rust) shipped unnoticed. Run them explicitly.
       - run: cargo test --workspace --doc
-      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: false
       - name: Build the external lifecycle relay
@@ -87,22 +128,91 @@ jobs:
           uv run --no-project python tests/e2e/external_relay_smoke.py
           --ai-memory-bin "${{ github.workspace }}/target/debug/ai-memory"
           --relay-bin "${{ github.workspace }}/target/debug/ai-memory-relay"
-      # The capture policy every generated OpenCode/OMP/Pi/OpenClaw plugin
-      # embeds is TypeScript; only Node can execute it against the shared
-      # capture-policy fixture. The test is ignored locally, where Node is not
-      # a build requirement.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      # The companion job runs the importer's unit tests without a server;
+      # its agentmemory end-to-end tests need the binary built above.
+      - name: agentmemory import against the real server
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          AI_MEMORY_IMPORTER_E2E_BIN: ${{ github.workspace }}/target/debug/ai-memory
+        run: cargo test --locked --manifest-path companions/ai-memory-importer/Cargo.toml e2e
+      # The Jev reranker adapter under docs/examples is stdlib Python with its
+      # own unittest suite; nothing else runs it. `unittest discover` exits 5
+      # when it finds no tests, so the step skips cleanly until a test file
+      # exists there.
+      - name: Jev reranker adapter example tests
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          dir=docs/examples/jev-reranker-adapter
+          if compgen -G "$dir/test_*.py" > /dev/null; then
+            uv run --no-project python -m unittest discover -s "$dir" -p 'test_*.py' -v
+          else
+            echo "no tests under $dir"
+          fi
+      # The two example eval scorers must keep giving the same verdict; the
+      # suite runs the Python one and the sh + awk one on the same proposals.
+      - name: Auto-improve eval example scorer tests
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: uv run --no-project python -m unittest discover -s docs/examples/auto-improve-eval -p 'test_*.py' -v
+      # Node executes the capture policy and spool drain emitted by the
+      # generated integrations. Node is not a build requirement.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: matrix.os == 'ubuntu-latest'
         with:
           node-version: "24"
-      - name: Generated capture-policy TypeScript runtime evidence
+      # Browser tooling is test-only. Building/distributing the Rust server
+      # and its embedded web UI still needs Cargo alone.
+      - name: Install pinned Chromium for dashboard regression tests
+        if: matrix.os == 'ubuntu-latest'
+        run: npx --yes playwright@1.63.0 install --with-deps --only-shell chromium
+      - name: Real dashboard browser tests and mutation checks
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          AI_MEMORY_BIN: ${{ github.workspace }}/target/debug/ai-memory
+        run: node tests/e2e/web_dashboard_mutations.mjs
+      - name: Generated TypeScript runtime evidence
         if: matrix.os == 'ubuntu-latest'
         # `--workspace` reuses the test binaries built above instead of
         # re-resolving features for one package.
-        run: cargo test --workspace --lib -- --ignored --exact commands::render_shared::tests::generated_capture_policy_v1_node_runtime_evidence
+        run: |
+          cargo test --workspace --lib -- --ignored --exact commands::render_shared::tests::generated_capture_policy_v1_node_runtime_evidence
+          cargo test --workspace --lib -- --exact commands::render_shared::tests::generated_ts_spool_leaves_native_oidc_entries_for_the_native_drain
+      # The optional TypeScript SDK (companions/ai-memory-ts) against the server
+      # built above: integration tests, the MCP schema drift test and every
+      # example. A pull request that changes an MCP tool schema fails here
+      # until the SDK's schema snapshot is updated, even when it never touches
+      # companions/. The harness gives the server a scratch data dir, a
+      # loopback port and an environment without inherited AI_MEMORY_* values.
+      - name: TypeScript SDK against the real server
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: companions/ai-memory-ts
+        env:
+          AI_MEMORY_BIN: ${{ github.workspace }}/target/debug/ai-memory
+        run: |
+          npm ci --ignore-scripts
+          npm run test:integration
       - name: Vendored tailwind.css is current
         if: matrix.os == 'ubuntu-latest'
         run: git diff --exit-code -- crates/ai-memory-web/static/tailwind.css
+
+  # The script edits tracked source and rebuilds target/ once per mutant, so
+  # it runs alone: no later step consumes the binary it leaves behind, and a
+  # surviving mutant fails this check rather than the test suite (#1967).
+  mutation-checks:
+    name: dashboard mutation checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: python3 scripts/check-dashboard-core-mutations.py
 
   # Native Windows *test* coverage lives in `.github/workflows/windows.yml`: it
   # runs nightly, on demand, and on any pull request carrying the `windows`
@@ -127,16 +237,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Pin to 1.95 to match rust-toolchain.toml: that file overrides the
-      # active toolchain inside the repo, so the MSVC target's std must be added
-      # to 1.95 (not `stable`) or the cross-build fails with "can't find crate
-      # for `core`".
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # 1.95
         with:
-          toolchain: "1.95"
-          targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+          persist-credentials: false
+      # rust-toolchain.toml selects 1.95 inside the repo, so the MSVC target's
+      # std is added to that toolchain: on `stable` the cross-build fails with
+      # "can't find crate for `core`".
+      - run: |
+          rustup toolchain install --no-self-update
+          rustup target add x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: windows-cross
       # cargo-xwin drives clang-cl / lld-link against an auto-downloaded MSVC
       # CRT + Windows SDK, so bundled SQLite and vendored libgit2 (both C) build
@@ -156,19 +267,75 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        companion: [ai-memory-importer, ai-memory-relay]
+        companion: [ai-memory-client, ai-memory-importer, ai-memory-relay, ai-memory-wikisync]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: companions/${{ matrix.companion }}
       - run: cargo fmt --check --manifest-path companions/${{ matrix.companion }}/Cargo.toml
       - run: cargo clippy --locked --manifest-path companions/${{ matrix.companion }}/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path companions/${{ matrix.companion }}/Cargo.toml
+
+  # The TypeScript SDK's checks that need no server. They run on a pull
+  # request that touches the SDK or this workflow, and always on pushes and
+  # dispatches. Its tests against a real server run in the `test` job above,
+  # on every pull request.
+  sdk-ts-changes:
+    name: detect TypeScript SDK changes
+    runs-on: ubuntu-latest
+    permissions:
+      # `dorny/paths-filter` lists a pull request's changed files through the
+      # GitHub API; no checkout is needed.
+      pull-requests: read
+    outputs:
+      sdk: ${{ steps.filter.outputs.sdk }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            sdk:
+              - 'companions/ai-memory-ts/**'
+              - '.github/workflows/ci.yml'
+
+  sdk-ts:
+    name: TypeScript SDK (node ${{ matrix.node }})
+    needs: sdk-ts-changes
+    if: github.event_name != 'pull_request' || needs.sdk-ts-changes.outputs.sdk == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Node 22 is the supported floor; 24 is the current LTS.
+        node: ["22", "24"]
+    defaults:
+      run:
+        working-directory: companions/ai-memory-ts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      # Install scripts stay off: the lockfile holds dev tooling only.
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run test:unit
+      # Every wire argument a wrapper can send exists in schema/tools.json.
+      - run: npm run schema:check
+      # The README method table and docs/arguments.md match src/coverage.ts.
+      - run: npm run docs:check
+      # TypeDoc with warnings as errors: an undocumented export fails.
+      - run: npm run docs:api
+      - run: npm audit --audit-level=moderate
 
   # Build the release binary on its own so a release-only failure
   # (LTO crash, codegen issue, dead-code-with-debug-assertions) doesn't
@@ -192,10 +359,14 @@ jobs:
               || fromJSON('[{"artifact": "linux-x86_64", "runner": "ubuntu-22.04"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --bin ai-memory
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-ai-memory-${{ matrix.artifact }}
           path: target/release/ai-memory
@@ -208,10 +379,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # 1.95
         with:
-          toolchain: "1.95"
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install with a fresh dependency resolution
         run: cargo install --path crates/ai-memory-cli --debug --root target/source-install
       - name: Smoke test installed binary
@@ -222,9 +395,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y rpm
       - run: scripts/check-native-packaging.sh
       - run: tests/wrapper_upgrade.sh
+      - run: tests/install_sh.sh
+      - run: bash tests/backup_snapshot.sh
 
   # `tests/hooks/test_lib.sh` covers `hooks/_lib.sh`, the POSIX shell bundle —
   # the one shipped surface no Rust job reaches. Its own header says "POSIX
@@ -255,6 +432,8 @@ jobs:
         awk: [gawk, mawk, original-awk, busybox]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # A PATH shim rather than `update-alternatives`, so the leg is explicit
       # about which binary the suite gets and fails loudly if a package ever
       # stops shipping that path.
@@ -292,9 +471,12 @@ jobs:
           # `check-changelog-frozen.sh` diffs against the merge base, so it
           # needs history rather than a shallow clone.
           fetch-depth: 0
+          persist-credentials: false
       - run: scripts/check-changelog-sections.sh
       - name: released sections stay frozen
         run: scripts/check-changelog-frozen.sh "origin/${{ github.base_ref || github.event.repository.default_branch }}"
+      - name: released database migrations stay frozen
+        run: scripts/check-migrations-immutable.sh "origin/${{ github.base_ref || github.event.repository.default_branch }}"
 
   # End-to-end docker smoke: packages the release-build binary and confirms
   # the image runs. Catches Dockerfile drift (missing COPY, bad ENTRYPOINT)
@@ -305,7 +487,9 @@ jobs:
     needs: release-build
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-ai-memory-linux-x86_64
           path: dist/docker/ai-memory-linux-x86_64
@@ -314,6 +498,21 @@ jobs:
         run: docker build --target runtime-prebuilt-amd64 -f docker/Dockerfile -t ai-memory:ci .
       - name: --version smoke
         run: docker run --rm ai-memory:ci --version
+      - name: container init reaps orphaned helpers
+        run: |
+          test "$(docker image inspect ai-memory:ci --format '{{json .Config.Entrypoint}}')" = '["/usr/bin/tini","--","/usr/local/bin/ai-memory"]'
+          container=$(docker run -d --rm --entrypoint /usr/bin/tini ai-memory:ci -- sh -c 'sh -c "sleep 0.1 & exit 0"; exec sleep 10')
+          trap 'docker kill "$container" >/dev/null 2>&1 || true' EXIT
+          sleep 0.5
+          docker exec "$container" sh -ec '
+            test "$(cat /proc/1/comm)" = tini
+            for status in /proc/[0-9]*/status; do
+              if grep -q "^State:.*Z" "$status" 2>/dev/null; then
+                echo "unreaped child: $status" >&2
+                exit 1
+              fi
+            done
+          '
       - name: bundled hooks present
         run: docker run --rm --entrypoint sh ai-memory:ci -c "ls /usr/local/share/ai-memory/hooks/"
       - name: --help lists the v0.3 subcommands
@@ -328,6 +527,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
         with:
           log-level: warn
@@ -346,15 +547,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo install cargo-audit --locked
       - run: >
           cargo audit
           --ignore RUSTSEC-2025-0141
           --ignore RUSTSEC-2024-0320
+          --ignore RUSTSEC-2026-0543
       - run: cargo audit --file companions/ai-memory-relay/Cargo.lock
       - run: cargo audit --file companions/ai-memory-importer/Cargo.lock
+      - run: cargo audit --file companions/ai-memory-client/Cargo.lock
+      - run: cargo audit --file companions/ai-memory-wikisync/Cargo.lock
 
   gitleaks:
     name: gitleaks (secret scan)
@@ -365,6 +573,7 @@ jobs:
           # The action scans the pushed/PR commit range. Full history is
           # checked separately by secret-scan.yml on a schedule or on demand.
           fetch-depth: 0
+          persist-credentials: false
       - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

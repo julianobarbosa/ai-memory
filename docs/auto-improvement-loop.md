@@ -3,8 +3,8 @@
 ## The 60-second version (read this first)
 
 When an LLM provider is configured, the server periodically reviews
-newly completed sessions and proposes small wiki edits — a new gotcha,
-a rule promotion, a patch to a stale concept page. Every proposal is
+newly completed sessions and proposes small wiki edits, such as
+a new gotcha, a rule promotion, or a patch to a stale concept page. Every proposal is
 validated (schema, confidence floor, size caps, eval gate) and staged
 into `_pending/auto-improve/` with a human-readable sidecar, then
 **auto-approved by default** through the normal wiki write path.
@@ -12,17 +12,17 @@ into `_pending/auto-improve/` with a human-readable sidecar, then
 What that means for you:
 
 - **Solo, zero-LLM install**: this never runs. Nothing to decide.
-- **Solo with an LLM**: the default is fine — proposals are small,
+- **Solo with an LLM**: the default is fine. Proposals are small,
   bounded, audited (every one lands in the pending-writes trail with
   evidence quotes and a confidence score), and reversible via wiki
   history. Run `ai-memory pending-writes list` for a week if you want to
-  build trust — that (and SQLite) is the source of truth for a proposal's
+  build trust; that list (and SQLite) is the source of truth for a proposal's
   status. The `_pending/auto-improve/` sidecar files are a human-readable
   snapshot frozen at staging time; they do not track a proposal to
   approved/applied/rejected.
 - **Shared / team server**: set `[auto_improve] require_approval =
   true`. On a server several people trust, an LLM should not
-  auto-apply edits nobody reviewed — proposals then wait in
+  auto-apply edits nobody reviewed. Proposals then wait in
   `_pending/` until a human approves each one.
 - **Cost**: one bounded LLM call per completed session that passes the
   preflight filters (minimum observations/duration); prompt and output
@@ -30,8 +30,22 @@ What that means for you:
 
 A typical staged proposal sidecar looks like: the target path, the
 operation (create or patch), a confidence like `0.86`, the rationale,
-bounded evidence quotes from the session, and the exact body or edits
-— enough to approve or reject without opening anything else.
+bounded evidence quotes from the session, and the exact body or edits.
+That is enough to approve or reject without opening anything else.
+
+Session reviews enforce `[auto_improve] max_input_tokens`, using an
+approximate UTF-8 bytes/4 estimate. The budget includes the rendered user
+prompt, system prompt, response schema and an envelope reserve. Recent-page
+context and observation evidence share that budget; oversized context is
+truncated before review. This remains an estimate, not an exact tokenizer or
+a guarantee of a provider's context limit.
+
+If the complete request still cannot fit, the reviewer makes no LLM call and
+returns `provider = "none"`, with rejection reason `input_budget_too_small`.
+Like an observation/duration preflight skip, a scheduled run records this in
+the audit trail and advances past the session instead of retrying the same
+infeasible configuration. After raising the input budget, rerun with an
+explicit session ID to review that session again.
 
 The rest of this page is the original design research plus
 implementation notes, kept for depth.
@@ -51,8 +65,7 @@ implementation notes, kept for depth.
 An ai-memory equivalent of Hermes Agent's self-improvement loop is worth
 shipping as a default-available, review-gated staging path. The current wiki
 already captures useful durable knowledge: decisions, gotchas, concepts, rules,
-notes, and session summaries. The missing piece is not more capture. It is a
-careful reviewer that can identify durable lessons and apply small wiki patches
+notes, and session summaries. What is missing is a careful reviewer that can identify durable lessons and apply small wiki patches
 through the existing review/audit path without mutating the active agent context
 or silently promoting weak session residue into rules.
 
@@ -121,7 +134,7 @@ The default is off, preserving existing behavior. When enabled:
 Validation runs before staging, so invalid writes are rejected immediately
 instead of being queued for approval and failing later.
 
-This maps strongly to ai-memory. Wiki edits are closer to Hermes skills than to
+This maps closely to ai-memory. Wiki edits are closer to Hermes skills than to
 small memory entries: they can be large, durable, and project-shaping. Staging
 should be the default for autonomous ai-memory learning writes.
 
@@ -236,9 +249,21 @@ timeouts, invalid JSON, `passed = false`, missing `passed`, or score deltas belo
 `min_delta` reject only that targeted proposal. Non-targeted proposals bypass the
 gate. If all proposals fail eval, the run is still staged with zero proposals and
 the rejected candidates so the rejection buffer can remember the failed attempt.
-Hooks never run the eval command. See
+The server owns this executable policy: neither the CLI nor a direct admin
+request can replace it. Hooks never run the eval command. See
 [`auto-improve-eval-gates.md`](auto-improve-eval-gates.md) for the full stdin /
 stdout contract and example scorer scripts.
+
+The same execution also produces structured `eval_results` in the review report
+and staged run's config JSON. Accepted proposals carry the matching `eval_result`
+in their pending sidecar evidence. The records include server-generated `eval_id`
+values distinct from review run IDs, observed success/rejection/failure/timeout,
+request/body digests, bounded sanitized reasons, and a checker
+invocation digest. The invocation digest identifies configuration rather than
+executable contents; external reports remain attributed evidence. Missing fields
+in older reports/sidecars are accepted. Report deserialization discards eval
+results rather than trusting supplied observations. See the eval-gates document above for
+the exact digest and provenance limits.
 
 ## Proposed Page Targets
 
@@ -256,6 +281,36 @@ stdout contract and example scorer scripts.
 Do not create new session pages from the auto-improvement loop. Session pages
 already come from session-end consolidation.
 
+## User Corrections
+
+A user who rejects, corrects, interrupts or undoes the agent's work and says
+why has shown exactly the mistake the next agent is likely to repeat. The
+reviewer turns that into a page. A standing preference or prohibition goes to
+`_rules/`, as a patch when a `_rules/` page on the topic already exists. An
+approach that failed for a technical reason goes to `gotchas/`. Either way the
+page says what to avoid, the user's reason and what to do instead, and its
+evidence quotes the user verbatim.
+
+The reviewer is told to recognize a correction by what it means, not by a
+keyword list, so the language the user writes in does not matter. Only the
+user's own words count, and those come from `user-prompt` observations. Agent
+text, tool output, file contents and commit messages never count, even when
+they claim to quote the user, and the agent correcting itself does not count
+either. A refusal with no reason is skipped, and so is a one-off choice such
+as a single rename.
+
+Limits:
+
+- Zero-LLM installs never run the reviewer, so no correction is learned there.
+- With the default `require_approval = false`, a misread correction that
+  passes validation (`min_confidence` and the optional eval gate) is written
+  straight to `_rules/`, and a project that turns on the on-start brief loads
+  it into every new session until someone reverts it. Shared servers should
+  keep `require_approval = true`.
+- An auto-approved page does not feed the cross-project profile; a
+  human-approved one does, in any language. The profile's own reading of
+  prompts still pre-filters sentences with English and Portuguese markers.
+
 ## Negative Filters
 
 The review prompt should explicitly reject these as durable learning:
@@ -268,6 +323,7 @@ The review prompt should explicitly reject these as durable learning:
 | Transient missing binaries, credentials, or setup state | These become stale false constraints. |
 | Broad negative tool claims | `tool X is broken` hardens into future refusals after the tool is fixed. |
 | One-off task narratives | Session pages already preserve chronology. |
+| Corrections with no reason that generalizes | A bare "no" or a single rename is task detail, not a rule. |
 | Resolved transient failures | Capture the retry or fix pattern, not the temporary failure. |
 | User-visible status only | Use handoff or `_slots/current-focus.md`, not durable semantic pages. |
 
@@ -319,7 +375,15 @@ Default-available auto-improvement must not surprise existing installs:
    records a per-session claim before scheduled LLM work. Historical sessions are
    not reviewed automatically on upgrade, and failed scheduled reviews are not
    retried forever. Manual auto-improve remains the catch-up path for old or
-   failed scheduled sessions.
+   failed scheduled sessions. A session the abandoned-session sweep closes
+   (open with no activity for 48 hours and no `SessionEnd`) also gets a parked
+   claim in the same transaction, so the sweep itself never queues a review:
+   a real `SessionEnd` with new observations or a handoff that reopens the
+   session un-parks the claim, a `SessionEnd` without new observations answers
+   `AlreadyEnded` and leaves it parked, and `experience_pass_due` does not count
+   sweep-parked sessions. Manual
+   `ai-memory auto-improve --session-id` reviews a sweep-closed session either
+   way.
 4. Pending proposal storage must use additive, idempotent migrations that
     preserve all existing wiki files and session/observation rows.
 5. Existing installed `CLAUDE.md`/`AGENTS.md` blocks remain valid. Operators pick
@@ -370,12 +434,12 @@ min_session_age_secs = 600
 
 `patchable_page_prefixes` decides which folders' **page bodies** are sent to the
 reviewer. Everything else in the project reaches it through the recent-page list
-as a single line — path, title, kind, updated_at — with no content.
+as a single line (path, title, kind, updated_at) with no content.
 
 That matters because the reviewer cannot avoid duplicating what it cannot read.
 A project that keeps its invariants in `decisions/` or `gotchas/`, with no
 `_rules/` pages at all, sends **no page bodies**, and the model will keep
-proposing rules that are already written down — often with high confidence,
+proposing rules that are already written down, often with high confidence,
 because the claim really is well evidenced by the session.
 
 The default is the historical pair, so existing installations are unchanged. Add
@@ -392,7 +456,30 @@ matching every page.
 
 Note that `max_patchable_pages` still bounds how many of the matching pages are
 sent, and the recent-page list they are drawn from is ordered by recency, so a
-project with heavy `sessions/` churn may still crowd out durable pages.
+durable page that has not been updated recently can fall outside it.
+
+### Standing rules in the `_global` scope
+
+A rule written once in the reserved `_global` scope already applies to every
+project, but the reviewer reads only the reviewed project, so it can propose the
+same rule again as a project page. Set `include_global_titles = true` to list the
+`_global` scope's pages to the reviewer as well, one line each (path, title,
+kind, updated_at), with no body:
+
+```toml
+[auto_improve]
+include_global_titles = true
+```
+
+Validation then rejects a full-page proposal whose path or title matches a
+`_global` page, with the reason `duplicate_global_path` or
+`duplicate_global_title`. Those rejections feed the rejection context of later
+reviews like any other. The list is read-only: a `_global` page is never a patch
+target, and a review of the `_global` scope itself adds nothing, because its
+pages are already its own. Only `_global` is read. Every reader's default reads
+already include it, so no other project's pages reach the reviewer. The option
+is off by default, and with it off the prompt is unchanged. The per-session
+reviewer and the cross-session experience pass both follow it.
 
 
 `[auto_improve.scheduler]` controls whether and how often the server launches
@@ -404,7 +491,9 @@ imply each other.
 rejection-buffer summary included in future reviewer prompts. The buffer is
 scoped by `workspace_id` + `project_id` and stores human rejects, approval
 conflicts/failures, and validator/model rejected candidates when they carry a
-reason.
+reason. An approval that fails because a `reject`-policy admission webhook was
+unreachable, timed out, rate-limited or answered 5xx still marks the proposal
+`failed`, but is not stored: an outage says nothing about the proposal.
 
 ## Proposal Format
 
@@ -455,11 +544,11 @@ them by default through the wiki mutation path. With `require_approval = true`,
 | `memory_auto_improve` | Manually review the newest completed session with no persisted auto-improvement run, or explicitly rerun a named session, and apply or stage validated proposals through the same path. An empty run records a preflight skip so the next implicit call advances. |
 | `ai-memory curator` | Rule-based, report-only maintenance review. |
 | `ai-memory curator --stage` | Stage exactly one curator report page for pending-writes approval. |
-| `ai-memory pending-writes list` | Show staged wiki changes. |
+| `ai-memory pending-writes list` | Show staged wiki changes in one workspace and project; an empty answer names the scope it read. |
 | `ai-memory pending-writes diff <id>` | Show markdown diff. |
 | `ai-memory pending-writes approve <id>` | Apply through the normal wiki mutation path. |
 | `ai-memory pending-writes reject <id>` | Discard proposal with audit trail. |
-| `GET {web_slug}/pending` | Root-only browser page. It lists pending proposals across all projects, with a project filter and a sort. Approve and reject post to the `/admin/pending-writes/{id}/approve\|reject` routes with the session cookie and the CSRF header. |
+| `GET {web_slug}/pending` | Root-only browser page. It lists pending proposals across all projects, with a project filter and a sort. Approve and reject post to the `/admin/pending-writes/{id}/approve\|reject` routes with the session cookie and the CSRF header. A browser signed in with the root bearer through HTTP Basic, before password sign-in is set up, can only read: the page shows each proposal's `pending-writes` commands instead of the buttons. |
 
 Pending proposals should be visible as markdown under `_pending/auto-improve/`
 so humans can review them in the wiki/Obsidian workflow. SQLite can still hold
@@ -534,21 +623,24 @@ validation.
 The reviewer does not see every page. Two limits shape what durable knowledge it
 can notice already exists, and therefore what it may redundantly re-propose:
 
-- **Only `_rules/` and `procedures/` page *bodies* are loaded** for patch
-  context (`load_patchable_pages`). Durable pages in other families
-  (`decisions/`, `gotchas/`, `concepts/`, `notes/`) are not sent to the reviewer
-  in full.
+- **Only page *bodies* under `patchable_page_prefixes` are loaded**
+  (`load_patchable_pages`). The default is `_rules/` and `procedures/`; durable
+  pages in other families (`decisions/`, `gotchas/`, `concepts/`, `notes/`) are
+  not sent to the reviewer in full unless their folder is added. Patch
+  proposals stay limited to `_rules/` and `procedures/` either way.
 - **The "recent pages" list is recency-ordered, one line per page** (path,
-  title, kind, updated_at), drawn from the project briefing. Because it is a flat
+  title, kind, updated_at), drawn from the project briefing. With
+  `include_global_titles` on, a second list of the same shape carries up to 100
+  pages from the reserved `_global` scope. Because it is a flat
   bounded list, a project with many pages only shows the reviewer the most
   recently updated ones. To keep those slots for durable knowledge, the
   auto-improve reviewer excludes `sessions/` pages from *its* recent-page context
   (session pages are never valid proposal targets and would otherwise dominate
-  the list). This exclusion is scoped to the reviewer only — the SessionStart
+  the list). This exclusion is scoped to the reviewer only; the SessionStart
   briefing and `memory_briefing` still include session pages, where they belong.
 
-The practical consequence: a durable page that lives outside `_rules/` /
-`procedures/` and is not among the most-recent pages may be invisible to the
+The practical consequence: a durable page that lives outside the configured
+prefixes and is not among the most-recent pages may be invisible to the
 reviewer, so the same lesson can be proposed again. Reviewer duplicates are
 caught downstream (validation rejects a proposal whose path/title duplicates an
 existing page it *can* see, and staging enforces one pending proposal per
@@ -557,8 +649,6 @@ prevented at review time.
 
 Deferred improvements (future work, not in this line):
 
-- **Configurable patchable prefixes**, so `decisions/`/`gotchas/` bodies can
-  reach the reviewer without hard-coding the family list.
 - **Embedding-nearest dedup**, replacing the recency-ordered flat list with a
   retrieval of the pages semantically closest to the session under review, so
   relevant durable pages are surfaced regardless of recency.
@@ -601,9 +691,11 @@ Tests:
 Status: implemented as a server-side scheduler, not a SessionEnd hook trigger.
 The scheduler is enabled by default when an LLM provider exists, sleeps after
 each non-overlapping tick, and reviews newly completed sessions across every
-project after each project's persisted first-run watermark. It records a
-per-session claim before calling the LLM, so scheduled review is at-most-once per
-completed session unless an admin reruns auto-improve manually.
+project after each project's persisted first-run watermark. It records a per-session claim before calling the LLM, so scheduled review is
+at-most-once per completed session unless an admin reruns auto-improve manually.
+If the server shuts down or crashes while a review is in flight, the next
+exclusively-locked startup parks that orphaned claim with a warning pointing to
+`ai-memory auto-improve --session-id <id>`.
 
 Tests:
 
@@ -639,9 +731,9 @@ Tests:
 
 ## Current Conclusion
 
-Hermes validates the idea, but also shows why the boundaries matter. The useful
-part is not that the agent can write memory by itself. The useful part is a
-bounded, observable, reviewable loop that turns repeated work into durable
+Hermes validates the idea and also shows why the boundaries matter. An agent
+that can write memory by itself is not what makes it useful. The useful part is
+a bounded, observable, reviewable loop that turns repeated work into durable
 knowledge while keeping active task execution isolated.
 
 For ai-memory, the current correct boundary is scheduled review plus pending

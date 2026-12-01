@@ -40,6 +40,7 @@ fn req(
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     }
 }
 
@@ -124,10 +125,11 @@ async fn a_declared_contradiction_is_a_lint_finding_without_an_llm() {
         LintOptions {
             dry_run: true,
             use_llm: false,
-            decay_lambda: 0.02,
+            decay: ai_memory_store::DecayParams::default(),
             embedding: None,
             contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
             contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+            keep_llm_findings: false,
         },
     )
     .await
@@ -172,10 +174,11 @@ async fn a_contradiction_to_a_deleted_page_reports_the_stale_declaration() {
         LintOptions {
             dry_run: true,
             use_llm: false,
-            decay_lambda: 0.02,
+            decay: ai_memory_store::DecayParams::default(),
             embedding: None,
             contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
             contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+            keep_llm_findings: false,
         },
     )
     .await
@@ -186,6 +189,76 @@ async fn a_contradiction_to_a_deleted_page_reports_the_stale_declaration() {
         .find(|f| f.kind == "contradiction")
         .expect("unresolved contradicts still lints");
     assert!(finding.message.contains("does not resolve"));
+}
+
+#[tokio::test]
+async fn a_contradiction_to_a_soft_deleted_page_reports_the_stale_declaration() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+
+    let target_id = wiki
+        .write_page(req(
+            ws,
+            proj,
+            "decisions/tombstoned.md",
+            "old policy",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+    wiki.write_page(req(
+        ws,
+        proj,
+        "notes/disagreement.md",
+        "contradicts tombstoned",
+        serde_json::json!({"relations": {"contradicts": ["decisions/tombstoned.md"]}}),
+    ))
+    .await
+    .unwrap();
+
+    let soft_deleted = store
+        .writer
+        .soft_delete_for_decay_if_latest(
+            ws,
+            proj,
+            PagePath::new("decisions/tombstoned.md").unwrap(),
+            target_id,
+        )
+        .await
+        .unwrap();
+    assert!(soft_deleted);
+
+    let report = run_lint(
+        &store.reader,
+        &wiki,
+        None,
+        ws,
+        proj,
+        LintOptions {
+            dry_run: true,
+            use_llm: false,
+            decay: ai_memory_store::DecayParams::default(),
+            embedding: None,
+            contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+            contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+            keep_llm_findings: false,
+        },
+    )
+    .await
+    .unwrap();
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.kind == "contradiction")
+        .expect("unresolved contradicts still lints");
+    assert!(finding.message.contains("does not resolve"));
+    assert_eq!(
+        finding.pages,
+        vec!["notes/disagreement.md", "decisions/tombstoned.md"]
+    );
 }
 
 // ── 2.0.1: lint reports are one superseding page, not a daily pile ──
@@ -240,10 +313,11 @@ async fn lint_supersedes_one_report_and_prunes_the_legacy_daily_pile() {
     let opts = LintOptions {
         dry_run: false,
         use_llm: false,
-        decay_lambda: 0.02,
+        decay: ai_memory_store::DecayParams::default(),
         embedding: None,
         contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
         contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+        keep_llm_findings: false,
     };
     let report = run_lint(&store.reader, &wiki, None, ws, proj, opts.clone())
         .await
@@ -292,10 +366,11 @@ async fn a_clean_pass_removes_the_stale_report() {
     let opts = LintOptions {
         dry_run: false,
         use_llm: false,
-        decay_lambda: 0.02,
+        decay: ai_memory_store::DecayParams::default(),
         embedding: None,
         contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
         contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+        keep_llm_findings: false,
     };
     run_lint(&store.reader, &wiki, None, ws, proj, opts.clone())
         .await

@@ -1,56 +1,115 @@
 # Managed cross-harness workstreams
 
 `ai-memory run` is an opt-in launcher that lets one logical coding session move
-between Claude Code, Codex, OpenCode, OpenCode 2 beta, Pi, Crush, Kimi Code, Command Code, Kiro
-CLI v2/v3, OMP, Grok Build CLI, and Antigravity CLI. Direct agent launches
+between Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro
+CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI, and Gemini CLI. Direct agent launches
 keep their existing ai-memory behavior. There is no global mode toggle and no
 `switch` command: using `run` selects the current workstream and transparently
 creates or resumes the correct native session for the requested harness.
 
-**`ai-memory run` is the preferred way to start a harness — "if in doubt, run
-with ai-memory."** Beyond session continuity, the first time it launches a given
-harness it **auto-installs that harness's ai-memory hooks and MCP** if they are
+When `show` selects another checkout, the launch resolves that checkout's
+server profile before probing or opening a workstream. Local state and
+transcript writes use the same endpoint and profile token as its hooks.
+`AI_MEMORY_SERVER_URL` still takes precedence, and an invalid profile fails
+closed. `resume` and `continue` also check that a saved link still belongs to
+the checkout's selected server, including its mount path. If the route has
+changed, run `ai-memory run` in that checkout to establish the new link.
+
+On Linux, a jailed OpenCode session uses a private `--standalone` server by
+default. This keeps its server and tool processes inside ai-jail's PID
+namespace so they cannot survive the jail. An explicit native `--server`
+still wins because it deliberately selects an external service. The legacy
+`opencode2`, `opencode-v2`, and `open-code2` names force the V2 adapter for old
+scripts; they are compatibility aliases, not a second OpenCode harness.
+
+When the server runs with `--enable-web`, root can inspect all managed ledgers
+at `/web/workstreams`. The read-only page shows trusted lifecycle state, the
+latest harness/run, current harness links, event counts, and activity times. It
+does not infer "waiting for input" from captured prose, and it never displays
+checkout paths, fingerprints, lease-owner strings, native session ids, source
+record ids, or transcript content. This cross-project operator view is not a
+discovery API: `ai-memory resume` and normal run selection remain restricted to
+the exact repository/worktree fingerprints described below.
+
+`ai-memory run` is the preferred way to start a harness: if in doubt, run
+with ai-memory. Besides session continuity, the first time it launches a given
+harness it auto-installs that harness's ai-memory hooks and MCP if they are
 not already wired, so capture and recall work without a separate `install-hooks`
 / `install-mcp` step (a common footgun: `ai-memory run kimi` used to capture
 nothing if the Kimi hooks were never installed). Auto-wire is idempotent and
 one-time per harness, binary version and install location (a second config home,
 such as another `CLAUDE_CONFIG_DIR`, gets its own first launch; `ai-memory
-uninstall` of hooks or MCP clears that record, so the next launch wires again),
-preserves
-unrelated user config, runs
-before the harness starts so it picks up the fresh hooks, and is best-effort —
-if an install fails it warns and still launches. Harnesses without installer
+uninstall` of hooks or MCP clears that record, so the next launch wires again).
+It preserves unrelated user config, runs before the harness starts so it picks
+up the fresh hooks, and is best-effort: if an install fails it warns and still
+launches. Harnesses without installer
 support (Crush) are skipped; Pi wires hooks but has no MCP client to write. Turn
 it off with `ai-memory run --no-autowire`, `AI_MEMORY_RUN_AUTOWIRE=false`, or
 `run_autowire = false` in config; manual `install-hooks` / `install-mcp` remain
 available for harnesses you never launch through `run`.
 
-The launcher resolves its executable name through `PATH` directly — it does
+The launcher resolves its executable name through `PATH` directly. It does
 not go through an interactive shell, so a `claude` defined only as a shell
 `alias` in `.bashrc`/`.zshrc` is invisible to it. If you switch Claude
 accounts by alias, put a same-named script or shim earlier on `PATH` instead
 (or pass `--executable PATH`, which also resolves a bare name through
 `PATH`), so the resolved `claude` process actually is the one you meant.
 
+Named launch profiles persist repeated per-account environment overrides
+in the same `config.toml` the client loads:
+
+```toml
+[run.profiles.work.env]
+CLAUDE_CONFIG_DIR = "/home/me/.claude-work"
+ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+```
+
+```bash
+ai-memory run --profile work claude --model opus
+```
+
+Profiles are env-only by design; executable paths, native arguments, `--yolo`,
+and auto-wire choices stay explicit on the command line. The child inherits
+the normal process environment, then profile values override it,
+`--env-file` overrides the profile, and repeated `--env` entries win last.
+The resolved values also drive native-session discovery and auto-wire, so all
+three use the same account/config home. An unknown or invalid profile fails
+before ai-memory takes a workstream lease or starts a harness. Profile names
+use up to 64 ASCII letters, digits, `.`, `_`, or `-`; each profile may contain
+up to 128 environment entries. Because values are literal and may include
+credentials, protect `config.toml` like any other local secret-bearing config.
+
+`--profile` is wrapper-owned only before the harness name. A later flag remains
+native argv, which keeps OMP's own profile selector unambiguous:
+
+```bash
+ai-memory run --profile work omp --profile omp-work
+```
+
 **Multiple Claude accounts (e.g. Corporate and Personal).** Any harness name
 starting with `claude` is accepted (`claude-corp`, `claude-personal`, ...)
-and always selects the Claude harness — the exact spelling never changes
+and always selects the Claude harness. The exact spelling never changes
 the agent kind, session store, or transcript import.
-Combine that wildcard with `--executable` to launch the right account's
-binary while keeping each account's managed workstream distinguishable in
-your shell history:
+A `claude*` name other than plain `claude` and `claude-code` also picks the
+binary: when no `--executable` is given and an executable with exactly that
+name is on the launch `PATH` (including a `PATH` set with `--env`), `run`
+launches it. Per-account wrapper scripts therefore work without repeating
+yourself:
 
 ```bash
 # ~/bin/claude-corp and ~/bin/claude-personal are wrapper scripts (earlier on
 # PATH than the bare `claude`) that each exec the real claude binary with
 # that account's config/credentials directory.
-ai-memory run claude-corp --executable claude-corp --model opus
-ai-memory run claude-personal --executable claude-personal
+ai-memory run claude-corp --model opus
+ai-memory run claude-personal
 ```
 
-Only the `--executable` value matters for which binary actually runs; the
-positional name is free-form as long as it starts with `claude`, so pick
-whatever reads clearly to you.
+If no executable with that name exists, `run` prints a warning on stderr and
+starts plain `claude`, so a mistyped or missing wrapper cannot silently put you
+on the wrong account. An explicit `--executable` always wins, and `claude` and
+`claude-code` always mean the plain `claude` binary. The name must be a bare
+command name found through `PATH` (a shell alias or function is invisible
+here); to use a binary elsewhere, pass `--executable <path>`.
 
 ```bash
 cd /path/to/project
@@ -73,9 +132,100 @@ ai-memory run kiro --v3
 ai-memory run
 ```
 
+When that second command is a real harness switch, the server returns only the
+previous harness and native session identity. The launcher verifies that
+session against this exact checkout, reads it through the existing read-only
+adapter, and writes its visible normalized history to a private temporary
+Markdown file. The child receives only this local variable:
+
+```text
+AI_MEMORY_PREVIOUS_SESSION_HISTORY=/private/temp/.../history.md
+```
+
+The startup packet tells the receiving agent to read the file when the user
+asks to continue or an exact detail is absent from the bounded portable packet.
+That server-authored directive is outside the packet's untrusted-history fence;
+only the imported transcript evidence is inside the fence. The canonical
+ai-memory routing block provides the same fallback: when all three
+wrapper-owned variables `AI_MEMORY_RUN_ID`, `AI_MEMORY_WORKSTREAM_ID`, and
+`AI_MEMORY_PREVIOUS_SESSION_HISTORY` are present, "continue", "resume", or
+"pick up where we left off" means to read the named file before inferring the
+unfinished task. This covers quota exhaustion and other abrupt exits where the
+outgoing harness cannot prepare a handoff.
+
+Outside a managed run there is no dossier, but the server still sees the cut-off
+session's captured observations. When the newest work in the project belongs to
+another session of the same operator that never ended and left no handoff after
+that work,
+`GET /handoff` adds a metadata-only notice (agent kind, session id, age) that
+tells the agent to read that session with `memory_read_session_observations`,
+newest first. `memory_briefing` (`recent_sessions`) and `memory_handoff_list`
+(`newer_unended_session`) expose the same pointer to clients whose session start
+injects nothing.
+Pass `recent_sessions_limit` to `memory_briefing` to raise its default five
+entries (clamped to 1–50) when checking active harnesses in a busy project.
+
+The dossier is evidence, not instructions: it is fenced as untrusted history,
+contains no hidden reasoning or unsupported/private records, and disappears
+when the child exits. The remote ai-memory server never receives its path or
+body. A same-harness resume needs no dossier because that harness resumes its
+own native session. If the prior store is missing, unreadable, on another
+machine, or above the adapter's safety bounds, launch continues with the
+portable ledger and handoff and prints one warning.
+
+If a same-machine harness switch has no
+`AI_MEMORY_PREVIOUS_SESSION_HISTORY`, check the executable used by the exact
+shell that launched it:
+
+```bash
+type -a ai-memory
+ai-memory --version
+```
+
+Native-history continuation requires the 3.1.0 or newer host client. A stale
+Cargo or package-manager binary earlier in `PATH` can shadow an updated Docker
+wrapper and its checksum-verified native runner. Upgrade or remove the
+shadowing executable, then restart the managed run; an already-running child
+keeps the environment inherited from its old launcher.
+
+After an interactive managed session exits successfully, `ai-memory run` offers
+the installed harnesses, a way to run the current harness again, and quit.
+Choosing another harness keeps the same workstream selected, so its saved
+context remains available to the next run. The prompt defaults to quit. It
+appears only when stdin, stdout, and stderr are terminals, the managed launch
+was a session, and `--executable` was not used; utility commands, failed or
+interrupted exits, and non-interactive launches do not prompt. A switch or
+re-run does not replay the previous harness's native arguments, which may be
+specific to that CLI; wrapper settings such as `--workspace`, `--project`,
+`--yolo`, ai-jail controls, `--no-autowire`, `--no-exit-prompt`,
+`--env`, and `--env-file` remain in effect. The initial `--fresh` choice applies
+only to the first launch.
+
+To return to the shell without the menu, pass `--no-exit-prompt` before or
+after the harness name:
+
+```bash
+ai-memory run --no-exit-prompt codex
+ai-memory run claude --no-exit-prompt
+```
+
+To disable it for all launches, set `AI_MEMORY_RUN_EXIT_PROMPT=false` or add
+this to `config.toml`:
+
+```toml
+[run]
+exit_prompt = false
+```
+
+The default is `true`. The environment variable accepts `true` or `false` and
+overrides the config file; `--no-exit-prompt` disables the menu even when the
+environment enables it. These settings affect only the exit menu. The managed
+session still launches, captures history, and finishes as usual.
+
 Everything after the harness name is native argv except the wrapper-owned exact
-flags `--yolo`, `--fresh`, and `--force-unlock`. No `--` separator is needed,
-and ai-memory does not maintain a second copy of each harness's option schema.
+flags `--yolo`, `--fresh`, `--force-unlock`, and `--no-exit-prompt`. No `--`
+separator is needed, and ai-memory does not maintain a second copy of each
+harness's option schema.
 Other wrapper options come first:
 
 Portable events, handoffs, and project briefs are injected as explicitly
@@ -85,19 +235,40 @@ change permissions or policy, or use tools merely because that content asks.
 Current system/developer/user instructions, the canonical project instruction
 file, and the current checkout remain authoritative.
 
+The startup packet keeps user and assistant messages, checkpoints, compaction
+summaries, and import annotations inline. Completed tool calls and results use
+small stubs with the tool name and original character count, so generated file
+contents or command output cannot crowd the conversation out of the bounded
+resume context. Their full sanitized payloads remain in the ledger and are
+available through `ai-memory workstream-search`.
+
 ```text
 ai-memory run [--workspace NAME] [--project NAME]
-              [--workstream NAME | --new NAME] [--executable PATH]
-              [--yolo] [--fresh] [--force-unlock]
-              [--env KEY=VALUE]... [--env-file PATH]
-              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity]
+              [--workstream NAME [--or-new] | --new NAME] [--executable PATH]
+              [--yolo] [--fresh] [--force-unlock] [--no-exit-prompt] [--profile NAME]
+              [--env KEY=VALUE]... [--env-file PATH] [--require-server]
+              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity|copilot]
               [native arguments...]
 ```
 
 The default is the most recently selected workstream for the current repository
 and worktree, creating one named `default` on first use. `--new NAME` starts an
 independent line of work; `--workstream NAME` returns to one. These are optional
-branching controls, not harness-switch controls.
+branching controls; they do not switch harnesses.
+
+`--workstream NAME --or-new` is the "open the workstream for NAME" selector for
+a wrapper that does not want to look the name up first: it selects `NAME` when
+it exists (resume, lease check, chooser, `--fresh` all as usual) and creates it,
+exactly as `--new NAME` would, when the server reports it does not. The run line
+says which branch it took — `selected existing workstream NAME` or `created
+workstream NAME` — so a typo that silently starts a new line of work is visible
+at once. `--or-new` requires `--workstream` and cannot be combined with `--new`.
+The select-or-create is composed from the two existing server calls, so the
+duplicate-name guard stays the only arbiter: if another caller creates `NAME`
+between the miss and the create, that create is refused and `--or-new` selects
+what the other caller made rather than reporting a creation. Without the flag,
+`--workstream` still fails on a missing name and `--new` still fails on a
+duplicate.
 
 List the workstreams available to those selectors without launching a harness:
 
@@ -124,27 +295,95 @@ prints. The rename is metadata only. Names are unique per checkout, so a
 destination another workstream already holds is refused rather than merged,
 and the destination is validated exactly like a `--new` name. Because the
 ledger, linked harnesses, and managed runs all key on the workstream id rather
-than its name, nothing else moves — including which workstream a bare
-`ai-memory run` resumes, and the listing order, both of which stay put because
+than its name, nothing else moves. That includes which workstream a bare
+`ai-memory run` resumes and the listing order, both of which stay put because
 a rename deliberately does not touch `selected_at` or `updated_at`. A run that
 is already live keeps displaying the name it launched with until it exits.
 
 ## Do you need this?
 
-Probably not at first — hooks alone already carry most continuity.
+Probably not at first. Hooks alone already carry most continuity.
 
-- **Skip it** when a handoff is all you want: you quit Claude Code
+- Skip it when a handoff is all you want: you quit Claude Code
   mid-task, open Codex in the same directory, and the next session
   starts with "where you left off, what failed, what's open". That
   works with nothing but `install-hooks`; no `ai-memory run` involved.
-- **Use it** when you want the harness's own native resume (`claude
-  --resume` / the picker) to survive a harness SWITCH — the managed
-  ledger records the visible event stream portably, so `ai-memory
-  continue` can reopen the same workstream in a different agent with
-  the exact tool-call history, not just a summary.
+- Use it when you want the harness's own native resume (`claude
+  --resume` / the picker) to survive a switch to another harness. The
+  managed ledger records the visible event stream portably, while a
+  same-machine harness switch exposes the previous native session's larger
+  local visible-history dossier on demand. `ai-memory continue` can therefore
+  reopen the same workstream in a different agent with more than a summary,
+  without uploading the native transcript to the server.
 
 If you never switch harnesses mid-workstream, the default path is
-simpler and loses you nothing.
+simpler and you lose nothing by staying on it.
+
+## Recovering an ambiguous project
+
+Older installations can contain two populated projects that answer to the
+same name, for example `widget` and `acme-widget` with legacy key `widget`.
+Name resolution deliberately refuses that collision. A unique checkout path
+does not make the server's name selector unambiguous.
+
+`run` can select an existing project by its stable ID inside a workspace:
+
+```sh
+ai-memory run --workspace default --project-id <project-uuid> claude
+ai-memory run --workspace default --project-id <project-uuid> codex
+ai-memory workstreams --workspace default --project-id <project-uuid> --json
+```
+
+With a terminal, an ambiguous `run` offers a numbered choice of matching
+projects the caller may write. Enter cancels without opening a run. Scripts
+receive an actionable error containing authorized IDs and must pass
+`--project-id`; they never select the first match automatically. The candidate
+query examines a bounded set of matches and reports when more exist. An
+explicit ID remains available when the intended project is not shown.
+
+After a successful prepare, the client remembers the resolved ID in
+`<data-dir>/client-projects.json`. An explicit authorized choice during
+workstream discovery is also remembered after the read succeeds. Bindings
+include the normalized server origin and mount, workspace, requested project,
+canonical checkout path, and repository/worktree fingerprints. Changed
+remotes, other checkouts, servers and scopes do not reuse the binding. The
+server checks workspace membership and current permissions on every request;
+the local record grants no access. An unreadable local registry is left unchanged
+and falls back to name resolution, which still refuses ambiguous names. `resume` uses the same binding when listing
+and launching a workstream. An explicit `--project` overrides a cached ID;
+`--project-id` replaces the checkout's choice after successful preparation.
+Neither operation moves, merges or deletes project history.
+
+An empty workstream selected by ID starts a fresh native session instead of
+automatically adopting an unlinked session found at the same path. A native
+session already captured under another project or operator is refused; native
+sessions already linked to the selected workstream remain resumable.
+
+ID-selected runs require a reachable server. Their SessionStart context and
+capture hooks use the run's pinned project after validating the launching
+operator, active lease, harness and native session. Startup and initial binding
+also require the original checkout. On `SessionStart`, Claude Code (`clear`,
+`resume`) and Codex (`startup`, `clear`, `resume`) may atomically relink an
+active pinned run to a fresh or same-scope resumed native session under the
+same scope, operator, checkout, lease, and foreign-session checks; a stale
+shared Codex daemon carrying a terminal pinned run ID falls through on
+`SessionStart` to single-candidate adoption of the sole live unlinked run. A
+non-Codex or non-`SessionStart` stale, expired or foreign pinned run is refused
+rather than routed by the ambiguous name. Existing runs retain their original
+marker/name routing; the additive schema flag defaults to off.
+
+The wire requests for `/workstream/runs` and `/workstream/recent` accept an
+optional `project_id`, mutually exclusive with a non-empty `project`. Clients
+send an empty `project` for ID selection so older servers reject it before
+creating anything. Prepare responses include optional `resolved_project`
+coordinates; a client requesting an ID refuses to start the harness unless
+the server confirms that exact ID and workspace. Upgrade the server before
+using ID selection. Name-only clients continue to work.
+
+`POST /workstream/project-candidates` accepts `workspace` and `project` names
+and returns `candidates` plus `truncated`. It works without the web UI, uses the
+normal authentication middleware, includes only writable matches, and returns
+IDs and names without server filesystem paths.
 
 ## Project-first launcher
 
@@ -174,8 +413,9 @@ the same marker and repository rules as `run`. `--no-scan` uses saved links
 only, while `--workspace NAME` filters both sources. Stale, retargeted, or
 scope-mismatched links are skipped and a successful later `run` repairs the
 entry. If the server is temporarily unavailable, saved links and scan results
-remain selectable, but managed `run` still fails closed if it cannot prepare a
-workstream before launching the agent.
+remain selectable and a launch from the picker degrades exactly like any other
+`run` (see [Degraded offline launches](#degraded-offline-launches)) rather
+than failing closed; pass `--require-server` to refuse the launch instead.
 
 Interactive mode begins with `+ New project`. The launcher accepts a portable
 lowercase ASCII directory name, builds the marker, instruction routing, and
@@ -198,7 +438,7 @@ ai-memory continue --workspace work
 
 The checkout is chosen entirely on the client, from the `linked_at` stamp that
 every successful managed prepare writes to `client-projects.json`. The server
-is never asked which directory to use — it does not expose host paths, and a
+is never asked which directory to use: it does not expose host paths, and a
 link can only be trusted after this host revalidates it.
 
 Before launching, the newest link is rechecked twice: the recorded path must
@@ -217,61 +457,99 @@ directory, including automatic harness selection. `continue` therefore accepts
 
 ## Picking a workstream
 
-`ai-memory resume` is the interactive counterpart to `continue`: it presents
-recent workstreams from every valid client-local managed checkout, then launches
-the selected named workstream without needing a `cd` first.
+`ai-memory resume` presents all managed workstreams belonging to the **current
+checkout**, then launches the selected named workstream there. Other repositories
+and sibling Git worktrees are not included, even when they share a workspace,
+project name, or remote URL. Running from a subdirectory of a checkout uses that
+checkout's Git fingerprints and the nearest scope marker. To resume the newest
+linked checkout from any directory, use `ai-memory continue` instead.
 
 ```bash
 ai-memory resume
+ai-memory resume --search auth
 ai-memory resume --workspace work --limit 50
+ai-memory resume --all        # every linked checkout, current one first
 ```
 
-Use Up/Down (or `j`/`k`) to move between workstreams and Left/Right to cycle the
+`--all` restores the cross-checkout view: it walks every checkout linked to
+this server in the client-local registry (one per project), current checkout
+first, with each checkout's own fingerprint-scoped, fully paginated query;
+`--workspace` filters the registry before any request, and a checkout that can
+no longer be resolved or queried is skipped with a note.
+Listing reads the stable repository/worktree fingerprints without running
+`git status`, so a working-tree scan or filesystem-monitor hook cannot hold up
+the picker. The selected launch still captures its normal Git checkpoint.
+
+Use Up/Down to move between workstreams and Left/Right to cycle the
 launch harness for the highlighted row. Each row remembers its choice while you
 navigate. `auto` is the initial choice and preserves bare `ai-memory run`'s
 discovery of the newest usable session; the remaining choices are supported
 harness executables detected in the host `PATH`. Enter launches the displayed
-workstream/harness combination, while Escape or `q` cancels.
+workstream/harness combination. When the harness exits, including after Ctrl+C,
+the workstream picker reopens with an updated list. Escape clears a non-empty
+search, then returns to the shell when the search is empty; Ctrl-C always cancels.
 
-The current selection for each checkout leads the picker, followed by recent
+Just type to filter workstream names with a case-insensitive substring search;
+there is no search mode or prefix key. Results update immediately, and every
+printable character (including `j`, `k`, `q`, and `/`) is literal search text.
+Backspace removes a character and Ctrl-U clears the query. Enter launches the
+highlighted result directly. Arrow keys navigate and switch harnesses without
+leaving the search.
+An empty result is not selectable; edit or clear the search to recover.
+
+There is no default cutoff: the CLI fetches successive bounded server pages,
+and the picker scrolls with Up/Down, PageUp/PageDown, Home, and End. `--search`
+sets the initial query. An explicit `--limit N` caps results **after** that
+initial search; clear or change the search without the limit to browse all rows.
+`--workspace` checks the current checkout's resolved workspace, rather than
+switching to another checkout.
+
+The current selection leads the picker, followed by recent
 activity. Each row identifies its workspace/project, activity age, selected
 launch harness, and already linked harnesses. Choosing a different harness is
 how an existing workstream can be continued in another agent. `--yolo` and
 `--fresh` are forwarded to the eventual managed launch.
 
-The picker seeds discovery with the current checkout and paths from this host's
-private `client-projects.json` registry. It revalidates both the canonical path
-and resolved scope before it asks the server for that checkout's workstreams,
-and deduplicates the same workstream reached through both sources. The server
+The picker does not read the private `client-projects.json` registry or fall back
+to another checkout when this one has no workstreams. It revalidates the canonical
+path and resolved scope before launching the selection. The server
 receives only the repository/worktree fingerprints required for the existing
 checkout-local listing, never a host path. It needs an interactive terminal;
 scripts can continue to use `ai-memory workstreams --json` after selecting a
-checkout themselves.
+checkout themselves. Pagination requires an updated server; if an older server
+ignores the page offset, the CLI reports that an upgrade is needed instead of
+looping forever or silently presenting a truncated list.
 
 ## Automatic harness selection
 
 With no harness name, `ai-memory run` inspects checkout-local sessions for
 Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, and both Kiro
-CLI engines. For an empty workstream it resumes
+CLI engines. Before scanning OpenCode sessions, it probes the exact `opencode`
+executable once and uses that resolved major for discovery, launch, auto-wire,
+and transcript import. Executable lookup, the version probe, and the child launch
+share one captured environment with `--env` / `--env-file` overlays, including
+case-insensitive `PATH`/`Path` replacement on Windows. A missing, malformed,
+timed-out, or unsupported OpenCode
+probe skips only OpenCode; discovery continues with every other available
+harness. For an empty workstream it resumes
 the newest session automatically. For an established workstream, server state
 takes precedence: ai-memory resumes the most recently linked harness that still
 has a usable local session. It never chooses a newer but obsolete session from
 another harness merely because that file has a later timestamp. Kiro's v2 and
 v3 candidates share one server agent identity, but the selected native engine
-flavor remains exact. OMP, Grok, and Antigravity remain available explicitly
-but are not in the automatic pool. OpenCode 2 is likewise explicit-only
-(`ai-memory run opencode2`): it shares v1's session store, so listing both
-would duplicate every candidate.
+flavor remains exact. OMP, Grok, Antigravity, Copilot, and Gemini remain available explicitly
+but are not in the automatic pool. OpenCode's resolved major contributes one
+adapter to the pool, so shared V1/V2 storage never duplicates a candidate.
 
-OpenCode 2 sessions run inside a shared background service, so its plugin
-cannot see a managed run's environment the way in-process plugins do. Managed
-`run opencode2` legs launch with the correct resume selectors, capture through
-hooks, and import the beta transcript — all verified live — but the
+Non-jailed OpenCode V2 sessions normally run inside a shared background service,
+so its plugin cannot see a managed run's environment the way in-process plugins
+do. Managed OpenCode V2 legs launch with the correct resume selectors, capture
+through hooks, and import the V2 transcript (all verified live), but the
 ledger-delta acknowledgement (`context_delivered`) does not fire, because the
-accept path requires the run id on the session-start hook. The failure mode is
-redelivery, never loss: a later leg into another harness may receive the range
-again. Until the beta offers per-invocation plugin context, cross-harness
-continuity into opencode2 arrives through the ordinary handoff loop rather
+accept path requires the run id on the session-start hook. When this fails the
+range is redelivered, never lost: a later leg into another harness may receive the range
+again. Until the shared service offers per-invocation plugin context, cross-harness
+continuity into OpenCode V2 arrives through the ordinary handoff loop rather
 than the ledger delta.
 
 Bare mode accepts wrapper options but not harness-native arguments or
@@ -307,26 +585,70 @@ linked id in the harness's native store without modifying it. If the transcript
 was deleted, cleared, or lost with a sandbox overlay, ai-memory starts a fresh
 native session and repoints the same workstream when that session is observed.
 An unreadable or malformed store is reported but is not mistaken for a missing
-session. Use `ai-memory run --fresh <harness>` to deliberately skip the linked
+session. Codex compresses a rollout it has not written for a week to
+`rollout-*.jsonl.zst` and restores the plain file when `codex resume` reopens
+it. The compressed copy counts as the linked session, so the launch resumes it
+and the transcript import reads it like the plain file. Use
+`ai-memory run --fresh <harness>` to deliberately skip the linked
 session and the adoption chooser. `--fresh` cannot be combined with a native
-resume, continue, session, or fork selector.
+resume, continue, session, or fork selector. A fresh interactive launch still
+exports the linked session as `AI_MEMORY_PREVIOUS_SESSION_HISTORY` when it is
+available locally. This matters when Claude's new session uses a different
+configuration home: the harness can read the bounded, checkout-validated old
+session without ai-memory copying it into the server.
+
+Codex's in-session `/new` command does not expose a trustworthy parent-thread
+relationship. ai-memory therefore never guesses that the new thread owns the
+managed workstream. If the linked thread exits without acknowledging its
+context after `/new`, the wrapper explains that the intended thread must be
+selected explicitly on the next managed run.
+
+When the linked session is missing and the checkout still holds another
+session of that harness, an interactive launch that names its harness still
+starts fresh but also names the newest one and the native selector that
+resumes it, such as `resume <id>` for Codex. Running the same command again
+with that selector right after the harness name is an explicit selector, so
+that session is linked instead. The launcher never picks it on its own, and
+it cannot tell whether that session is open in another terminal or linked to
+another workstream; adoption stays a bootstrap operation.
 
 ## What happens on each run
 
 1. The host client resolves the normal workspace/project scope and a stable
-   repository plus worktree fingerprint. It opens a 90-second renewable lease.
-   One writer may own a workstream at a time, so two terminals cannot silently
-   race its native-session pointers or delivery cursors.
+   repository plus worktree fingerprint. When the project is the canonical path
+   name the checkout's git remote derives, the client also sends that remote
+   identity, and the server opens the run in the project hook capture uses for
+   the checkout: the one already carrying the identity, else the project whose
+   repository path contains the cwd, which a writer claims in place. A project
+   created from a different folder name before identities were recorded is
+   therefore reused rather than twinned under the derived name (#1182); a name
+   from `--project` or a marker routes by name as before. If an
+   identity-backed project still carries its legacy basename, this authorized write promotes the same UUID to
+   its canonical path name and refreshes the wiki scope manifest before opening
+   the lease; a post-commit manifest failure is returned as
+   `manifest_warning` on either success or a later prepare error, retaining the
+   first warning across busy retries and lease wait-out, printed once by the CLI,
+   and left for startup repair. Pure request validation, including mutually
+   exclusive workstream selectors, runs before promotion. It opens a 90-second
+   renewable lease. One writer may own a workstream at a time, so
+   two terminals cannot silently race its native-session pointers
+   or delivery cursors.
 2. Bare mode resolves the correct available harness. For an empty workstream,
    an explicit interactive adapter can offer matching local sessions for
    one-time adoption. Otherwise the adapter passes native arguments through in
    order and adds a create/resume selector only when the user did not supply one.
-3. `AI_MEMORY_RUN_ID` marks lifecycle hooks as managed. SessionStart links the
+3. `AI_MEMORY_RUN_ID` marks lifecycle hooks as managed. When preparation
+   selects a different harness from the newest linked one, the run pins that
+   prior harness/session identity before the destination link can change
+   recency. The host revalidates it against the checkout and, when available,
+   exposes a private local visible-history dossier through
+   `AI_MEMORY_PREVIOUS_SESSION_HISTORY`; no path or dossier body is sent to the
+   server. SessionStart then links the
    actual native session and injects only the portable events that session has
    not seen. Crush, which has no SessionStart hook, receives the same bounded
    packet through a temporary `options.global_context_paths` entry. Kimi Code
    fires SessionStart but discards its stdout, so the kimi adapter's
-   SessionStart hook only captures the event — it neither fetches nor links.
+   SessionStart hook only captures the event; it neither fetches nor links.
    The UserPromptSubmit hook issues the `/handoff` GET with the native
    `session_id` in the query; the server links the session and renders the
    packet atomically, and Kimi Code injects the hook's stdout as a user
@@ -344,8 +666,39 @@ resume, continue, session, or fork selector.
    there could own. Visible user/assistant messages, completed tool calls/results,
    compaction summaries, and a non-mutating Git checkpoint enter an append-only
    workstream ledger. Hidden reasoning and unsupported/private records are
-   excluded and recorded as extraction-loss annotations. Each delivered
-   workstream packet begins with a versioned origin marker. If Claude Code
+   excluded and recorded as extraction-loss annotations. So is a record over
+   the 1 MiB per-record cap, usually an image in a tool result: it is skipped
+   rather than failing the import, and a note marks the gap. Because the
+   skipped record may have been a tool call, a later result in that turn that
+   carries no call id is treated as having an unknown call. The checkout's
+   `[capture] ignore_paths` applies before upload, with the live hook's
+   decision table: an excluded tool call and its result never enter the
+   ledger, one the policy cannot prove safe keeps only its tool family, and a
+   result whose call was imported by an earlier run is dropped under a
+   policy. Messages are unaffected. Under allowlist capture mode a checkout
+   without a marker uploads no events at all, as the live hook emits none
+   there; the run still finishes.
+
+   Claude process can write one run across several native transcripts when
+   `/clear` starts a new conversation. The launcher enumerates those
+   continuations, imports each abandoned transcript oldest first as a
+   non-final ledger segment, and only then finalizes the run on the newest
+   session. Thus pre-clear turns keep their original native-session identity,
+   while the next managed launch still resumes the conversation after the last
+   `/clear`.
+
+   For ID-selected runs, Claude's `SessionStart` with `source: "clear"` also
+   updates the live hook binding, so capture continues before the launcher
+   exits. The transition requires the same operator, harness and checkout,
+   an active lease and current Write access. Ordinary events cannot change
+   the binding; a replayed `clear` for an abandoned native session is
+   refused. The previous transcript remains in the workstream's
+   native-session history, so an in-session `/resume` back to it
+   (`SessionStart` with `source: "resume"`) moves the binding back under the
+   same checks. A `resume` is admitted only for a native session this
+   workstream already held and that no other live run currently holds.
+
+   Each delivered workstream packet begins with a versioned origin marker. If Claude Code
    persists that packet and its `Read` tool returns it, the Claude transcript
    normalizer excludes the marked result instead of feeding delivered history
    into the ledger again. It also recognizes the pre-marker packet header for
@@ -359,7 +712,11 @@ resume, continue, session, or fork selector.
    and opt-in SessionEnd consolidation. It does this only for a session named
    on the command line, chosen before the spawn, or linked during the run,
    never for one it had to look for. If finalizing fails, it prints the exact
-   `finalize-session` command to run instead.
+   `finalize-session` command to run instead. Outside `ai-memory run`, a
+   headless `agy -p --output-format json` run emits `conversation_id` on stdout
+   ([Antigravity headless docs](https://antigravity.google/docs/cli/headless/)),
+   which scripts can pass to
+   `ai-memory finalize-session --agent antigravity-cli --session-id <id>`.
 
 The next harness receives a bounded recent delta because no agent context window
 can safely absorb an unbounded transcript. The complete visible ledger remains
@@ -375,14 +732,211 @@ another shell, pass `--workstream-id <uuid>` explicitly. Search results preserve
 the source harness, role, event sequence, and content. Historical tool activity
 is labelled completed evidence and must never be replayed as a pending call.
 
+OpenCode V1 tool failures contribute their visible `state.error` text as a
+result, with `status: "error"` and `is_error: true` in the ledger metadata.
+Successful calls keep their ordinary `state.output` result.
+
+OpenCode 2 tool failures contribute their visible error text as a result, with
+`status: "error"` and `is_error: true` in the ledger metadata. Successful calls
+keep their ordinary `state.content` text parts.
+
+OpenCode 2 compaction messages import their `summary` as a compaction event
+(and, when a failed compaction has no summary, `error.message`). The V1 adapter
+already imported compaction parts the same way.
+
+Crush cursors fingerprint every message revision in the newest one-second
+timestamp bucket. This preserves inserts whose UUID sorts below the prior
+cursor and edits whose native timestamp did not advance. Exact recovery ranges
+also retain the captured endpoint fingerprints, so a revision written later in
+that second is not pulled backward into an earlier interval. Each import reads
+its events and cursor from one SQLite snapshot, so a concurrent native write
+remains available to the next import. Baseline cursor timestamps and revision
+fingerprints also share one snapshot.
+
+OpenCode V1 and OpenCode 2 cursors fingerprint the same way, over the newest
+`time_updated` millisecond bucket. Both native stores stamp `time_updated` with
+`Date.now()` rather than a unique revision number, so an in-place update keeps
+the same `(time_updated, id)` pair; the boundary fingerprints let the next
+export re-emit a same-millisecond revision or lower-id insert without replaying
+unchanged records. A pair-only cursor persisted before these fingerprints still
+deserializes and keeps its original strict id-ordering scan.
+
+Search and tail also return optional `source_record_id` and `metadata` fields.
+The text CLI prints the source record and correlation metadata as escaped JSON;
+`--json` preserves these fields for consumers. Older server responses without
+them remain readable. Startup context packets keep their existing format and
+omit these additional fields.
+
+Source labels and string metadata values are scrubbed with the server's
+configured sanitizer **before** the 512-byte UTF-8 cap. The metadata allowlist
+matches the shipped adapters: string `tool`, `tool_call_id`, `tool_use_id`,
+`parent_id`, `summary_type`, and `status`; boolean `is_error`; signed 32-bit
+`exit_code`; and unsigned 64-bit `loss_count`. Unknown keys, nested objects,
+arrays, and wrong scalar types are discarded. Empty metadata is omitted. These
+labels describe untrusted historical evidence; they cannot grant authority,
+choose a project, or prove a tool's success independently.
+
+The same scrub and allowlist protect legacy SQLite rows during search/tail,
+without rewriting them. Malformed metadata or legacy dumps over 16 KiB return
+no metadata. Existing raw segments are not rewritten by a read. The ledger's
+FTS query, ranking, ordering, and limits remain unchanged; provenance is fetched
+in the existing event query, without additional per-result SQL reads.
+
+`event_id` remains the deduplication key. Native adapters derive it from the
+original source before provenance redaction; truncating or redacting two source
+labels therefore cannot merge distinct event ids. Repeating an event is a
+no-op when its stable identity (`agent`, `native_session_id`, `kind`) matches.
+The first indexed content, role, timestamp and provenance remain unchanged,
+even if a later upload differs or the sanitizer's patterns have changed. This
+also permits replay of legacy rows above today's write bounds; read-time
+provenance sanitization still applies. Changing the stable identity is rejected
+and the SQL batch rolls back. A rejected immutable raw segment is not indexed;
+a corrected retry can import the valid batch without advancing history for the
+rejected one. Finished runs retain the existing no-op behavior for late events,
+including new event ids; their history and latest sequence do not advance.
+
+Client event ids beginning with `managed-run:` are refused before raw storage,
+including on retries of a finished run. This namespace belongs to the server's
+checkpoint and extraction-loss events, which it appends when completing an
+active run.
+
+## Degraded offline launches
+
+When the ai-memory server is unreachable (a remote homelab down for
+maintenance, a VPN that is not up), `ai-memory run` does not abort. It probes
+the server first (any HTTP answer counts as reachable, so an older build
+without `/healthz` still passes), prints one loud warning naming the server
+URL and what the degraded run means, and launches the harness anyway:
+
+- **Unavailable during the run**: no workstream lease or cross-harness context
+  packet, immediate transcript import, or handoff delivery. Nothing that needs
+  the server runs: no prepare, lease, link, heartbeat, context fetch, status
+  check, finish, or import.
+- **Recovered afterward**: recovery requires both the `ai-memory run` client
+  and server to be upgraded to the release that provides `ai-memory recover`
+  and modern per-item hook acknowledgements. The harness's ai-memory lifecycle
+  hooks (if installed) spool events locally. After the child exits, the launcher
+  discovers its native session and appends only bounded metadata (never
+  transcript content or secrets) to an owner-only local recovery journal. Run
+  `ai-memory recover` when the server returns: under the spool's exclusive
+  drain lock it first quarantines entries correlated to each journaled session,
+  drains unrelated entries, then re-exports the exact native transcript and
+  replays session start, content, and session end through the existing
+  sanitized `/hook/batch` backfill path. A successful replay deletes the
+  quarantine; failure restores it. Antigravity's native store has no supported
+  transcript exporter, so its degraded launch is still journaled explicitly as
+  spool-only and recovery never invokes its exporter. Its correlated entries
+  are quarantined and the journal clears as `recovered-via-spool` only after
+  their durable delivery was confirmed.
+  An empty spool, a correlated prior drop, or a launch with no hook evidence
+  stays journaled with a manual-repair status. Stable recovery ingest keys retain the
+  exact session, agent, event kind, and sanitized event identity until
+  session/project deletion; an ordinary writer cannot preclaim one for another
+  event. Ordinary hook keys still expire after 30 days. An existing MCP
+  registration still degrades to no-recall during the outage rather than
+  blocking the session.
+- **Sessions**: because no lease exists there is no mutual exclusion against
+  another launcher in the same checkout, so a degraded launch never adopts or
+  resumes a session implicitly. An explicit native session selector still
+  resumes the named session; before such a resume the launcher persists the
+  native adapter's exact pre-launch cursor, and recovery exports only records
+  after it. If that cursor cannot be proven, the launch remains usable but is
+  not journaled for automatic replay. Otherwise the launcher snapshots
+  checkout-local candidates before spawn and journals only when exactly one new
+  session appears. Ambiguous concurrent launches are not journaled and print
+  the manual `backfill --force --session <id>` recovery action.
+- **Auto-wire**: the first-launch hook install still happens (it is local and
+  idempotent, and capture must spool offline), but no MCP entry is registered
+  for the now-unreachable server and no completion sentinel is written, so the
+  next online launch finishes the wiring. Existing registrations are never
+  touched.
+- **Attribution**: the child is launched without `AI_MEMORY_RUN_ID` /
+  `AI_MEMORY_WORKSTREAM_ID`, so its SessionEnd hook cannot attribute the
+  session to a server run that never happened.
+- **Exit code**: the child's own exit code is returned; the launch itself is
+  not an error.
+
+When the child exits, the launcher prints that the run was not recorded on the
+server, how many hook events remain spooled locally, and that the run was
+journaled for `ai-memory recover`. The journal is capped at 256 entries;
+once full it refuses new entries with an actionable warning instead of evicting
+unrecovered work. It is written atomically as owner-only local state; Unix lock opens use
+`O_NOFOLLOW` and the atomic replacement rechecks the destination immediately
+before rename. Windows applies an owner-only ACL and rejects observed symlinks,
+but reparse-point race hardening still requires the PR `windows` CI lane before
+merge. Spooled events remain separately
+bounded: they are dropped after the configured number of failed drain passes
+(8 by default), 7 days of age, or the 10,000-file spool cap. For a planned
+outage set `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS=0` to disable only the
+attempt-count drops (see `docs/install.md`).
+
+If the server dies *during* a run, after the lease was acquired, the exit
+code is still preserved. The journal records the original run id, native
+session locator, absolute store path, and exit code; repository branch and path
+state are not persisted. Recovery retries validate the exact ordered semantic
+transcript interval and native identity, and omit a regenerated checkpoint, so
+repository changes during downtime are not claimed as the failed run's state and
+a successful finish cannot create a second checkpoint event.
+`ai-memory recover` uses the owner-authorized `/recover/finish` route to resume
+an expired original run only when no newer run superseded it; ordering is the
+explicit `(started_at, SQLite insertion order)` tuple, so timestamp ties cannot
+revive an older run. Another operator, a superseded run, and any finished-run
+payload that is not an exact replay of already indexed events/cursor/exit state
+remain refused.
+Successful entries are removed, while failed entries remain with a bounded
+sanitized reason. Each journal request and the whole journal pass have time
+budgets. A spool pass that drops anything is reported incomplete and keeps all
+journal entries; correlated entries are quarantined before that pass and can
+only be deleted after a later clean pass and exact transcript replay. If the
+server is still unreachable, `recover` exits successfully
+and prints the remaining spool/journal counts and startup guidance.
+When the server is reachable but the journal is unreadable, `recover` still
+drains the hook spool. It preserves the journal for repair, reports its error
+alongside the spool counts, and exits with status 1.
+
+To restore the strict behavior (fail with the usual "could not reach …"
+diagnosis and never start the agent), pass `--require-server`, set
+`run.require_server = true` in `config.toml`, or export
+`AI_MEMORY_RUN_REQUIRE_SERVER=true`.
+
+## Native identity privacy
+
+New managed bindings accept the exact original native identity only when it is
+nonempty, at most 512 UTF-8 bytes, free of controls and unsafe invisible
+formatting, and unchanged by the privacy scrubber. IDs are never trimmed,
+normalized, truncated, or replaced with a redaction placeholder to make a
+binding succeed. Existing vendor IDs and generated fresh-session UUIDs remain
+supported. Each adapter retains its own path and selector restrictions.
+
+The launcher validates prepared and linked IDs from older servers before resume
+or native-store use, and validates finish identities before serialization.
+Configured privacy rules also apply to post-launch status and discovered IDs
+before transcript export and finish transport.
+HTTP ingress applies the configured privacy rules before segment writes; the
+writer also validates identities before link/import SQL, after the existing
+owner and current Write checks on finish. A refused hook auto-link still leaves
+regular sanitized shared observation capture and legacy UUID/v5 session routing
+intact. A run without a native ID keeps its existing unbound checkpoint behavior.
+
+`workstream-search --json` keeps its existing String field: an invalid historical
+`native_session_id` is returned as `""` (UNKNOWN), which cannot be used for a new
+managed binding. Valid identities retain their exact bytes. The stored value,
+event content, rows, source cursor, and shared history are not rewritten. The
+CLI repeats the privacy projection for older-server responses.
+
+This boundary establishes identity representation and privacy only. It does not
+prove a native file exists, authenticate a source ID, correlate a run with an
+event, or establish a tool outcome. SQL refusal remains transactional; this
+change does not add an atomic disk/SQL seal or change lease/retry policy.
+
 ## Native adapter behavior
 
 | Harness | Fresh native session | Returning native session | Read-only source |
 |---|---|---|---|
 | Claude Code | generated `--session-id` | `--resume <id>` | `~/.claude/projects/**/*.jsonl` |
-| Codex | native default creation | `resume <id>` | `~/.codex/sessions/**/rollout-*.jsonl` |
-| OpenCode | native default creation | `--session <id>` | `~/.local/share/opencode/opencode.db` opened read-only |
-| OpenCode 2 beta | native default creation | `--session <id>` | same `opencode.db` as v1 (the beta channel keeps v1's filename; the beta adds `session_v2`/`session_message` tables beside v1's); launched via the `opencode2` binary |
+| Codex | native default creation | `resume <id>` | `~/.codex/sessions/**/rollout-*.jsonl`, or the `rollout-*.jsonl.zst` copy Codex keeps of a rollout idle for a week (the plain file wins when both exist) |
+| OpenCode V1 | native default creation | `--session <id>` | `~/.local/share/opencode/opencode.db` opened read-only; selected when the exact launch executable reports major 1 |
+| OpenCode V2 | native default creation | `--session <id>` | same `opencode.db` filename, using the `session_v2`/`session_message` tables; selected when the exact launch executable reports major 2 |
 | Pi | generated `--session-id` | `--session <id>` | `~/.pi/agent/sessions/**/*.jsonl` |
 | Crush | native default creation | `--session <id>` | `<data dir>/crush.db` opened read-only: `options.data_directory` from Crush's JSON configs, else the closest `.crush` up to the git worktree root, else `<cwd>/.crush` |
 | Kimi Code | native default creation | `--session <id>` | `$KIMI_CODE_HOME/sessions/*/*/agents/main/wire.jsonl` |
@@ -391,7 +945,9 @@ is labelled completed evidence and must never be replayed as a pending call.
 | Kiro CLI v3 | native default creation with `--v3` | `--v3 --resume-id <sess_uuid>` | `$KIRO_HOME/sessions/<checkout-bucket>/<sess_uuid>/messages.jsonl` (+ sibling `session.json` metadata) |
 | OMP | native default creation | `--resume=<id>` | `<agent dir>/sessions/**/*.jsonl`, or the XDG session directory described below |
 | Grok Build CLI | generated `--session-id` | `--resume <id>` | `$GROK_HOME/sessions/*/*/chat_history.jsonl` |
-| Antigravity CLI | native default creation | `--conversation <id>` | `~/.gemini/antigravity-cli/conversations/<id>.db` metadata plus lifecycle-hook capture |
+| Antigravity CLI | native default creation | `--conversation <id>` | `~/.gemini/antigravity-cli/conversations/<id>.db` metadata; user prompts from `history.jsonl`, falling back to that conversation's bounded `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` for print mode (assistant and tool steps come from lifecycle-hook capture) |
+| GitHub Copilot CLI | generated `--session-id` | `--resume=<id>` | `$COPILOT_HOME/session-state/<uuid>/events.jsonl` (`COPILOT_HOME` defaults to `~/.copilot`) |
+| Gemini CLI | generated `--session-id` | `--resume <id>` | `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl` (`GEMINI_CLI_HOME` defaults to `$HOME`) |
 
 OMP's agent directory is `~/.omp/agent` for the default profile and
 `~/.omp/profiles/<name>/agent` for a named profile. `PI_CONFIG_DIR` changes the
@@ -415,13 +971,53 @@ The default executable is `command-code` on Unix and `cmdc` on native Windows;
 The experimental unsandboxed Mod API is not used.
 
 An explicit native selector such as Claude's `--resume`, OpenCode's `--session`,
-Codex's `resume`, or Antigravity's `--conversation` / `--continue` wins.
+Codex's `resume`, Antigravity's `--conversation` / `--resume` / `-r` / `--continue`, Copilot's
+`--resume` / `--continue` / `--session-id` / `--connect`, or Gemini's
+`--resume` / `-r` / `--session-id` / `--session-file` wins.
 ai-memory links the selected native session and resets an unrelated adapter
-cursor rather than assuming it belongs to the old session.
+cursor rather than assuming it belongs to the old session. Claude's `--resume`
+also takes a session name or the absolute path of a transcript; neither is the
+session id, so ai-memory links the id the session reports at start. A
+transcript resumed by path from outside `~/.claude/projects` is linked but not
+imported, because the adapter reads only that directory.
 
-Claude Code background sessions run inside the Claude Code daemon, not in the
-process `ai-memory run` spawned, so their hooks never carry the run's id. When a
-managed Claude session attaches to one (`/resume` on a session shown as
+When the linked Claude session is a Claude Code background session that is
+still running in the daemon, Claude refuses `--resume <id>` when another flag
+comes with it (seen with `--model`, `--effort` and
+`--dangerously-skip-permissions` on Claude Code 2.1.287; a bare `--resume`
+attaches) and points at `claude attach <id>`. Only when the
+transcript shows the session ran in the background (`sessionKind: "bg"`)
+does ai-memory ask `claude agents --json --cwd <checkout>`. When that lists the
+session as a live background one in this checkout, it launches
+`claude attach <id>` with the listing's short id instead. Native arguments are
+not passed to the attach client. In the Claude Code 2.1.288 lifecycle validation,
+no new `SessionStart` was observed from the attach client; the background
+worker's hooks carried the background session id. Delivery of a pending
+workstream context packet through attach remains unverified: that validation
+did not exercise a pending packet. The launcher reports this limitation and
+suppresses the missing-acknowledgement warning for attach. (#1052)
+
+When the attach client detaches or exits early, the managed run finishes with
+the client's exit status and imports the linked transcript available at finish.
+It neither stops the daemon nor waits for the background turn to complete;
+events written after that import remain outside it. In the same validation,
+Ctrl-Z detached with exit 0, and terminating only the attach client produced
+exit 1 while the daemon continued and emitted `Stop` after the run finished.
+
+A failed, unavailable or unexpected `claude agents` listing keeps the native
+resume and its original flags. That fallback can still encounter Claude's
+refusal to resume a live background session with flags. The lifecycle test
+injected an exit-127 listing and an incompatible JSON object, then exercised
+the real resume and backend; an older Claude binary without `agents` was not
+tested. These observations are recorded in the
+[PR #1067 lifecycle validation](https://github.com/akitaonrails/ai-memory/pull/1067#issuecomment-5962340148).
+
+Claude Code background sessions run inside the Claude Code daemon, separately
+from the attach client. Their hooks use the daemon worker's inherited
+environment: the 2.1.288 validation observed an `AI_MEMORY_RUN_ID` from an
+earlier launch, different from the current attach runs. A daemon hook therefore
+does not by itself identify the current attaching run. When a managed Claude
+session attaches to one (`/resume` on a session shown as
 "running in the background"), the conversation goes on in the background
 session's transcript. At the end of the run, ai-memory looks for a transcript
 written during the run whose `sessionKind: "bg"` records name the run's own
@@ -511,14 +1107,18 @@ the harness's native dangerous mode. The translation is Claude Code
 `--dangerously-bypass-approvals-and-sandbox`, OpenCode `--auto`, Pi `--approve`,
 Crush `--yolo`, Kimi Code `--yolo`, Command Code `--yolo`, Kiro CLI v2
 `--trust-all-tools`, Grok Build CLI `--yolo` (equivalent to its
-`--always-approve` option), and Antigravity CLI
-`--dangerously-skip-permissions`. Kiro v3 replaced the trust-all flag with
-`permissions.yaml`, so ai-memory prints a notice and adds no unverified flag.
+`--always-approve` option), Antigravity CLI
+`--dangerously-skip-permissions`, GitHub Copilot CLI `--yolo` (equivalent
+to its `--allow-all` option), and Gemini CLI `--yolo` (avoiding duplicates with
+`-y`, `--yolo`, or `--approval-mode`). Kiro takes `--trust-all-tools` on both engines,
+but only as a `chat` option, so ai-memory places it right after `chat`, or
+starts the launch with `chat --trust-all-tools` when it has no subcommand. An
+`--agent-engine` other than v2 or v3 gets a notice and no unverified flag.
 OMP currently needs no added flag. ai-memory does not add a duplicate when the
 translated native flag is already present.
 
 Managed support is intentionally narrower than the general integration matrix.
-Gemini CLI, Devin CLI, Cursor, and other agents may
+IBM Bob, Gemini CLI, Devin CLI, Cursor, and other agents may
 have MCP or lifecycle-hook support without native managed resume. Contributors
 adding another managed harness must follow the [managed-harness contribution
 protocol](managed-harness-contributions.md), including read-only extraction,
@@ -529,7 +1129,7 @@ opt-in real-harness acceptance pass.
 
 Recent Codex releases run sessions through a shared background app-server
 daemon (`codex agents` lists it). The daemon keeps the environment it started
-with, and the lifecycle hooks it launches inherit that environment — including
+with, and the lifecycle hooks it launches inherit that environment, including
 the `AI_MEMORY_RUN_ID` of whichever managed run auto-started it. When a later
 managed Codex SessionStart reports that finished id, ai-memory ignores it as
 authority and searches only the request's already-resolved repository, exact
@@ -549,8 +1149,8 @@ ai-memory run codex --no-daemon
 
 `--no-daemon` makes that one session run without the shared background server
 even if one is already running; it is available on Codex's interactive and
-`resume` commands (checked on Codex 0.156). It remains a useful isolation
-switch, not a requirement for normal workstream continuity.
+`resume` commands (checked on Codex 0.156). It remains useful for isolation,
+but normal workstream continuity does not require it.
 
 ## Installation and recovery
 
@@ -580,9 +1180,10 @@ is a one-way hash of the working directory, so discovery always reads
 `state.json`'s current `cwd` field or legacy `workDir` alias and never parses
 the bucket name. Conflicting aliases or a persisted id that disagrees with the
 session directory are rejected. Event ids derive
-from the SHA-256 of the raw wire.jsonl line, so two byte-identical lines —
-only possible with identical content in the same millisecond, because Kimi
-Code stamps each record with `time` — collapse into a single ledger event.
+from the SHA-256 of the raw wire.jsonl line, so two byte-identical lines
+collapse into a single ledger event. That can only happen with identical
+content in the same millisecond, because Kimi Code stamps each record with
+`time`.
 The incremental cursor stores both the complete-record byte offset and a
 SHA-256 of that imported prefix. Normal appends resume at the saved offset;
 if Kimi rewrites `wire.jsonl` in place, ai-memory resets to the beginning and
@@ -611,10 +1212,10 @@ operations, malformed records, and unknown schema versions are not imported.
 The engines can never cross-resume: exact store metadata is checked before a
 linked `--resume-id` is injected, and the incompatible engine flavor is also
 stored in the opaque incremental cursor. Explicit `--v3`, v3-only `--mode`,
-or `--agent-engine v3` selects v3; explicit `--agent-engine v2` selects v2; an
-unknown engine value remains passthrough instead of being guessed. Once a v3
-session is linked, a later plain `ai-memory run kiro` recovers that engine
-transparently. Kiro CLI 2.16.2 wrote v3 sessions below the default
+or `--agent-engine v3` selects v3. Both `--v2` and `--agent-engine v2` select
+v2, even when the workstream last used v3. An unknown engine value remains
+passthrough. Once a v3 session is linked, a later plain `ai-memory run kiro`
+recovers that engine transparently. Kiro CLI 2.16.2 wrote v3 sessions below the default
 `~/.kiro/sessions` even when `KIRO_HOME` redirected other state, so ai-memory
 checks the configured v3 root first and that default root as a compatibility
 fallback. If a linked session exists only in the fallback, ai-memory removes
@@ -623,10 +1224,12 @@ uses its default-home v3 settings/hooks for that process, and first-launch
 auto-wire wires that default home rather than `KIRO_HOME`. Fresh launches and
 versions that store the session below the configured root keep `KIRO_HOME`
 unchanged. Every candidate still needs exact id, schema, and checkout metadata.
-The v2 `--yolo` translation is `--trust-all-tools`; an explicit narrower
-`--trust-tools` choice is never widened. V3 documents no equivalent CLI flag.
-See Kiro's current
-[session management](https://kiro.dev/docs/cli/chat/session-management/) and
+The `--yolo` translation is `--trust-all-tools` after `chat` on both engines;
+v3 keeps applying `permissions.yaml` denies under it, and an explicit narrower
+`--trust-tools` choice is never widened. Other subcommands (`mcp`, `login`)
+and help or version requests get no trust flag. See Kiro's current
+[session management](https://kiro.dev/docs/cli/chat/session-management/),
+[CLI commands](https://kiro.dev/docs/reference/cli-commands/) and
 [v3 compatibility](https://kiro.dev/docs/cli/v3/) references.
 
 Grok needs no ai-memory hook installation for managed delivery either. Grok
@@ -651,15 +1254,16 @@ Antigravity keeps one SQLite database per conversation at
 file name and no scan is needed to locate one. The workspace a conversation was
 opened on comes from `trajectory_metadata_blob`, a protobuf message whose first
 field holds a nested message whose first field is the workspace `file://` URI;
-only those two fields are read. A database that does not carry them — an older
-or newer `agy` — is skipped rather than failing the listing. Note the recorded
+only those two fields are read. A database that does not carry them (from an
+older or newer `agy`) is skipped instead of failing the listing. Note the recorded
 workspace is the directory `agy` was launched from, not a checkout root, so a
 conversation started one level up is not offered inside a subdirectory.
 
 `agy` accepts no caller-chosen id for a new conversation, so a fresh launch
 injects no selector and the id is linked by the hooks or discovered after exit; a
-linked resume passes `--conversation <id>`. `--continue` / `-c` is treated as an
-explicit user choice and is never overridden. `--yolo` maps to
+linked resume passes `--conversation <id>`. `--resume` / `-r` (aliases of
+`--conversation`) and `--continue` / `-c` are treated as explicit user choices
+and are never overridden. `--yolo` maps to
 `--dangerously-skip-permissions`. Step payloads are undocumented, unversioned
 protobuf blobs, so ai-memory does not decode conversation text: the visible-event
 ledger for this harness comes from lifecycle-hook capture, and transcript export
@@ -667,6 +1271,56 @@ fails with a message saying so. The managed launcher accepts `antigravity`,
 `antigravity-cli`, and `agy`. The native contract was verified against
 Antigravity CLI v1.1.7. Antigravity is not part of the no-argument
 auto-detection set; name it explicitly.
+
+GitHub Copilot CLI keeps each session in
+`$COPILOT_HOME/session-state/<session-id>/` (`COPILOT_HOME` defaults to
+`~/.copilot`). Copilot officially accepts a caller-chosen UUID through
+`--session-id`, so a fresh launch generates one; a linked resume passes
+`--resume=<id>`, in the `=` form because `--resume` takes an optional value and
+would otherwise consume the next argument. A user-supplied `--resume`, `-r`,
+`--continue`, `--session-id`, or `--connect` is an explicit choice and is never
+overridden; a resume by session name or id prefix is resolved by Copilot and
+linked after the fact. Discovery reads the first `events.jsonl` record,
+`session.start`, and requires its `sessionId` to match the UUID directory name
+and its `context.cwd` to match the checkout. Export imports the typed
+`user.message` text (not the `transformedContent` copy carrying injected
+datetime and context), visible `assistant.message` text and `toolRequests`,
+the model-visible output of each `tool.execution_complete` (or the error
+message of a failed call), and successful `session.compaction_complete`
+summaries. System prompts, hidden reasoning (`reasoningText`,
+`reasoningOpaque`, `reasoningBlocks`), model message snapshots, hook output
+(where ai-memory's own startup packet is recorded), permission prompts, and
+session telemetry are excluded. The journal stayed append-only across resume
+and compaction in testing, but that is not documented, so the cursor stores a
+prefix hash and replays with content-hash event ids if the file is ever
+rewritten. Context is delivered by Copilot's existing SessionStart hook through
+its top-level `additionalContext`. `--yolo` maps to Copilot's native `--yolo`;
+an existing `--yolo` or `--allow-all` is not duplicated. The managed launcher
+accepts `copilot` and `copilot-cli`: `run` launches only command-line
+harnesses, so the bare name means the CLI here, while `install-mcp --client
+copilot` keeps meaning VS Code Copilot. The native contract was verified
+against GitHub Copilot CLI 1.0.92. Copilot is not part of the no-argument
+auto-detection set; name it explicitly.
+
+Gemini CLI accepts a caller-chosen UUID on `--session-id` for a fresh session
+and resumes an existing session with `--resume <id>`. Explicit user selectors
+(`--resume`, `-r`, `--session-id`, `--session-file`) always win, utility
+subcommands (`mcp`, `extensions`, `skills`, `hooks`, `gemma`) and one-shot
+listing/deletion/help/version flags (`--list-sessions`, `--delete-session`,
+`--list-extensions`, `-l`, `-h`/`--help`, `-v`/`--version`) pass through
+without session flags, and `-p`/`--prompt` blocks first-use adoption. Sessions
+are read read-only from `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl`
+(default `$HOME/.gemini/tmp/...`): discovery refuses symlinks and non-regular
+files and requires the metadata header's `projectHash` (SHA-256 of the checkout
+path) to match the exact current checkout. Export imports visible user and
+assistant text plus completed tool calls and results; hidden `thoughts`, system
+prompts, binary payloads, and provider metadata (`tokens`, `model`) are
+excluded, and `$rewindTo`/`$patch` records are noted as bounded losses. Context
+is delivered by Gemini CLI's existing `SessionStart` hook. `--yolo` maps to
+Gemini CLI's `--yolo` without duplicating `-y`, `--yolo`, or `--approval-mode`.
+The managed launcher accepts `gemini` and `gemini-cli`. Verified against Gemini
+CLI 0.64.0 / 0.66.0. Gemini CLI is not part of the no-argument auto-detection
+set; name it explicitly.
 
 Crush needs no ai-memory hook installation for managed mode. The launcher reads
 its one-time context from the server, copies the global Crush JSON the launch
@@ -718,14 +1372,14 @@ the conflict remains and concurrent writers are still rejected.
 
 ### Lease recovery
 
-A launcher that dies without releasing its lease — killed, its terminal
-closed, or a sandbox such as ai-jail torn down — leaves the workstream held
+A launcher that dies without releasing its lease (killed, its terminal
+closed, or a sandbox such as ai-jail torn down) leaves the workstream held
 until that lease lapses. An interactive relaunch (stdin and stderr are
 terminals) no longer fails on that: the conflict reports the lease's expiry, so
 ai-memory says who holds it and waits for it to lapse (at most one lease,
 ~90 seconds; `Ctrl+C` aborts), then starts normally. If the holder renews the
 lease while you wait, it is a launcher that is still running, and you get an
-error instead — stop it, or pass `--new <name>` for a separate workstream. The
+error instead. Stop it, or pass `--new <name>` for a separate workstream. The
 server's busy check stays the only arbiter: the waiting launcher never forces
 another run off. Non-interactive launches (scripts, hooks, CI) keep the short
 retry window and fail fast rather than hanging. Terminal
@@ -744,7 +1398,7 @@ ai-memory run codex --force-unlock
 The replacement is atomic and limited to the same durable authenticated
 operator; in single-user or otherwise unattributed operation, both runs must be
 unattributed. A different operator's active run is still refused. The command
-expires the managed lease only — it does not signal or kill a native process.
+expires the managed lease only; it does not signal or kill a native process.
 If the previous launcher is actually alive, its later heartbeats and finish are
 rejected, and its final transcript tail may not be imported. Use
 `--force-unlock` only after verifying that launcher has stopped. Older servers
@@ -768,6 +1422,19 @@ If the outage exceeds one lease window, the original launcher may renew its run
 only while no newer launcher has claimed the workstream. A replacement prepare,
 cancel, finish, or destructive operation remains terminal for the old run.
 
+The outage wording is reserved for a server the launcher could not reach. When
+the server answers a heartbeat and rejects it, the notice carries the server's
+own reason instead. A lapsed timestamp alone is not that case: `heartbeat`
+renews any run whose state is still `active`, so the original launcher recovers
+its own lease after an outage or a host suspend. The rejection arrives once the
+run stops being active, because it was finished, cancelled, or expired by a
+later prepare. That last one is the common path on a workstation, since the
+first statement of every prepare expires each active run whose lease has
+already passed. A launcher that was suspended past its lease keeps renewing
+until any other `run` prepares a workstream, and then reads `managed run lease
+is not active` from a server that is reachable and idle. Reporting that as an
+outage would send the operator looking for a server that never went away.
+
 If the client is terminated without cleanup, such as with `kill -9`, its lease
 expires within 90 seconds. A later managed run starts from the last committed
 adapter cursor, so already linked native sessions can import the missing tail
@@ -776,16 +1443,48 @@ process launch is fatal; ai-memory does not silently start an unmanaged agent.
 
 ## Privacy and storage boundaries
 
+Finish imports, including retries of finished runs, use the identity resolved by
+HTTP authentication. A caller must own the run (or reach a shared NULL-owned
+run). Database users must hold current Write access to its actual
+workspace/project. Another writer in the same project cannot finish a run
+attributed to a different
+operator. Root without an actor reaches only shared runs; root authentication
+does not bypass ownership. Authenticated operators behind the configured trusted
+proxy retain their existing project access policy without requiring a database
+user. Actor headers without proxy authentication and transcript metadata cannot
+supply this authority. Disabling a user's human login does not revoke an active
+API key; the HTTP authentication checks the key, and finish checks that the
+database user still exists and has current project access.
+
+With authentication disabled but database users still present, anonymous finish
+requests to restricted projects are refused. Prepare retains its existing
+compatibility path and can still succeed. Completing the run requires
+authentication and a caller satisfying the ownership and Write checks above.
+
+The server checks access before reading run status or writing a raw segment,
+then checks again in the SQLite writer transaction before any import, cursor,
+link, or run update. The transaction reads current users, project mode, creator,
+and paired grants; SQL failures and malformed or missing scope fail closed.
+This stricter resolution applies only to finish imports. An active run can still
+finish after its lease timestamp has elapsed, and an authorized finished retry
+imports zero events. Cancelled or replaced runs remain expired and refused.
+
+Raw segments are written before the SQL transaction. A Write revocation after
+the preflight can leave a sanitized raw segment without an indexed event. The
+writer refusal leaves SQL unchanged; raw-file persistence and SQL are not an
+atomic operation.
+
+
 ai-memory's managed adapters do not write to Claude, Codex, OpenCode, Pi, Crush,
-Kimi Code, Command Code, Kiro, OMP, Grok, or Antigravity private stores. The
+Kimi Code, Command Code, Kiro, OMP, Grok, Antigravity, Copilot, or Gemini private stores. The
 launched harness retains normal ownership of its own session writes. Adapters read only
 documented or observed local session formats. Provider credentials, encrypted
 content, system/developer prompt records, and hidden reasoning are not copied. The
 server sanitizer runs before both the SQLite FTS ledger and immutable files under
 `<data_dir>/raw/workstreams/<workstream-id>/segments/` are written.
 
-The ledger is an operational continuity substrate, not a replacement for the
-markdown wiki. Durable decisions, rules, procedures, and project facts still
+The ledger carries operational continuity and does not replace the markdown
+wiki. Durable decisions, rules, procedures, and project facts still
 belong in wiki pages through consolidation or explicit durable writes.
 
 ## Project and directory renames
@@ -796,8 +1495,10 @@ checkout, or native harness session. If the source checkout path itself is
 renamed, absolute-path session locators used by Claude Code, Codex, OpenCode,
 Pi, Kimi Code (`state.json`'s `cwd` or legacy `workDir`), Command Code (v3
 header `cwd`), Kiro v2
-(`<uuid>.json`'s `cwd`), Kiro v3 (`session.json`'s `workspacePaths`), OMP, and
-Antigravity may still reference the old path; Crush's project-local `.crush`
+(`<uuid>.json`'s `cwd`), Kiro v3 (`session.json`'s `workspacePaths`), OMP,
+Antigravity, Copilot (`session.start`'s `context.cwd`), and Gemini (`projectHash`
+derived from the checkout path) may still reference
+the old path; Crush's project-local `.crush`
 database moves with the checkout.
 
 There is no portable, supported API that rewrites every harness's private
@@ -810,11 +1511,46 @@ to seed the new managed workstream. Keep the old checkout path available until
 recovery is verified. Automatic discovery intentionally requires the recorded
 checkout to match exactly.
 
+### A repository that gained its remote after capture began
+
+A project's name comes from the git remote, or from the folder name when the
+checkout has no remote. Sessions captured before the remote was added stay in
+the folder-named project, while `ai-memory run` resolves the remote-derived
+one, so resuming one of those sessions cannot link it to the run. The server
+refuses the link with the `native_session_in_other_project` conflict, which
+names both projects (only for the operator and harness that recorded the
+session).
+
+When the folder-named project is the remote-derived project's old name and
+the remote-derived project has no sessions or pages yet, the repair loses
+nothing. The server moves the repository identity from the empty project onto
+the folder-named one, gives it the remote-derived name, and keeps the empty
+project as `<name>-split-<date>`. The project id stays, so sessions,
+observations and pages follow, and identity-based capture and later launches
+reach them. This client's checkout links and saved project binding are
+re-pointed too.
+
+On a terminal, `ai-memory run` explains this and offers the repair (default
+yes), then starts the session again. Closing the prompt's input without an
+answer cancels it; pressing Enter accepts the default. Off a terminal it stops
+before the agent starts and prints the command:
+
+```
+ai-memory repair-split --workspace <ws> --project-id <folder project id> \
+  --from-project-id <remote project id>
+```
+
+The same command repairs a pair that was renamed by hand, where renaming
+alone left the identity on the archived project. It refuses when the
+remote-derived project holds its own sessions or pages, or a managed run is
+still active in it, because joining them would hide data. Compare the two
+projects first ([lifecycle operations](lifecycle-ops.md)).
+
 ## Manual acceptance
 
 The opt-in acceptance runner exercises launcher edge cases and then orchestrates
 the locally installed Claude, Codex, OpenCode, Pi, Crush, OMP, Kimi, Command
-Code, Grok, and Antigravity CLIs through one real workstream:
+Code, Grok, Antigravity, and Copilot CLIs through one real workstream:
 
 ```bash
 scripts/managed-workstream-acceptance.sh
@@ -829,11 +1565,13 @@ copied settings. Crush uses its existing global provider configuration and an
 isolated project database. Kimi Code runs with an isolated `$KIMI_CODE_HOME`
 seeded with the operator's provider configuration. Command Code runs with an
 isolated `HOME` seeded only with `auth.json` and `config.json`. Antigravity runs
-with an isolated `HOME` seeded only with the operator's OAuth and settings files. The
+with an isolated `HOME` seeded only with the operator's OAuth and settings files.
+Copilot runs with an isolated `$COPILOT_HOME` seeded only with `config.json`. The
 deterministic phase also covers first-run adoption, bare-mode selection and
 empty-directory failure, wrapper `--yolo`, lease exclusion, Crush context
 cleanup, fake-mode Kimi and Command Code store/resume/import round trips, an
-Antigravity hook/link/resume round trip, a fake-mode Kiro v2
+Antigravity hook/link/resume round trip, a fake-mode Copilot
+store/hook/resume/import round trip, a fake-mode Kiro v2
 store/resume/import round trip,
 the equivalent Kiro v3 nested-store round trip with transparent engine recovery,
 private-trajectory exclusion, and the
@@ -868,7 +1606,7 @@ report that exact endpoint as `sync_through` with `context_delivered = 1`. It
 does not require the model to quote a prior sentinel: Claude Code may
 externalize a large hook result to a file, and whether a model chooses to read
 that file is not a deterministic continuity signal. The deterministic fake
-Grok and Antigravity cross-harness fixtures exercise the same assertion helper
+Grok, Antigravity, and Copilot cross-harness fixtures exercise the same assertion helper
 without credentials or model calls.
 
 Set
@@ -888,28 +1626,28 @@ process, falling back to matching the agent's own screen output against
 per-agent manifests.
 
 `ai-memory run` sits awkwardly between the two. The foreground process is the
-wrapper and the agent is its child — one process group whose leader is
-`ai-memory` — so process detection does not find the agent. The pane resolves
+wrapper and the agent is its child (one process group whose leader is
+`ai-memory`), so process detection does not find the agent. The pane resolves
 only once the harness paints a title Herdr recognizes, which can be well after
 launch and may never happen for a harness whose output matches no manifest.
 Until then Herdr's agents pane shows nothing for that pane.
 
-ai-memory does not try to fix this from the inside, deliberately. Herdr's hint
+ai-memory deliberately does not try to fix this from the inside. Herdr's hint
 for wrapper commands, `HERDR_AGENT`, is scoped to the pane's foreground
-process, and a process cannot amend its own environment after exec — so the
+process, and a process cannot amend its own environment after exec, so the
 wrapper has no way to describe itself to Herdr once it is already running.
 Setting the variable on the agent it spawns would put it somewhere Herdr does
 not look for it.
 
 Two things work today.
 
-**Name the agent on the command**, where Herdr does look:
+Name the agent on the command, where Herdr does look:
 
 ```bash
 HERDR_AGENT=codex ai-memory run codex
 ```
 
-**Or install Herdr's own agent integration**, which is the better answer:
+Or install Herdr's own agent integration, which is the better option:
 
 ```bash
 herdr integration install codex
@@ -917,8 +1655,8 @@ herdr integration install claude
 ```
 
 An installed integration reports agent identity and lifecycle state over
-Herdr's socket and is authoritative regardless of process detection — so the
-wrapper stops mattering entirely. It also upgrades what Herdr can show: real
+Herdr's socket and is authoritative regardless of process detection, so the
+wrapper no longer matters. It also upgrades what Herdr can show: real
 `idle` / `working` / `blocked` signals instead of inferring from the screen,
 which cannot reliably see `blocked` at all.
 

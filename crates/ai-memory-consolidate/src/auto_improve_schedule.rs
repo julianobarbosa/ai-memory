@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use ai_memory_core::{ActorContext, PagePath, ProjectId, SessionId, WorkspaceId};
-use ai_memory_llm::LlmProvider;
+use ai_memory_llm::{LlmProvider, LlmProviders, LlmWorkload};
 use ai_memory_store::{
     ApproveAutoImproveProposalResult, AutoImproveProposalOperation, NewAutoImproveProposal,
     ReaderPool, SkippedProposal, StageAutoImproveRun, WriterHandle,
@@ -25,7 +25,15 @@ use ai_memory_wiki::Wiki;
 use anyhow::Result;
 use tracing::info;
 
-use crate::{AutoImproveReport, AutoImproveReviewConfig, run_auto_improve_review};
+use crate::{
+    AutoImproveError, AutoImproveReport, AutoImproveReviewConfig, redacted_auto_improve_summary,
+    run_auto_improve_review,
+};
+
+/// `ActorContext.agent` the scheduler stamps on proposals it auto-approves
+/// (`decided_by_actor_json`). The profile harvester reads it to keep model
+/// output nobody reviewed out of the cross-project profile (#1211).
+pub const AUTO_IMPROVE_AUTO_APPROVE_AGENT: &str = "auto_improve_scheduler_auto_approve";
 
 /// Settings for the scheduled auto-improvement loop, already mapped from
 /// the host's configuration. Bundles the review config with the
@@ -113,6 +121,16 @@ pub struct ScheduledAutoImproveTickOutcome {
     pub parked: usize,
     /// Cross-session ("experience") passes that ran this tick.
     pub experience_runs: usize,
+    /// Redacted class/status summaries of this tick's review and experience
+    /// failures, pushed in the same arms that log the `error_summary`
+    /// warnings, so the warnings' content is observable without log capture
+    /// (a callsite's cached `Interest` is process-wide and can be silenced by
+    /// a sibling test under a single-process harness).
+    pub failure_summaries: Vec<String>,
+    /// The proposals behind `skipped`: everything the store declined to
+    /// stage this tick. The per-session path warns about each of these; the
+    /// typed copy lets the unattended path be asserted without log capture.
+    pub skipped_proposals: Vec<SkippedProposal>,
 }
 
 struct ScheduledAutoImproveContext<'a> {
@@ -136,7 +154,7 @@ pub async fn run_auto_improve_scheduler_tick(
     reader: &ReaderPool,
     writer: &WriterHandle,
     wiki: &Wiki,
-    llm: &Arc<dyn LlmProvider>,
+    llms: &LlmProviders,
     settings: &ScheduledAutoImproveSettings,
 ) -> Result<ScheduledAutoImproveTickOutcome> {
     let scopes = reader.list_all_scopes().await?;
@@ -159,6 +177,99 @@ pub async fn run_auto_improve_scheduler_tick(
             );
             continue;
         }
+
+        // Cross-session ("experience") pass — cadence-gated per scope,
+        // independent of whether this tick has per-session candidates.
+        if let (Some(experience), Some(llm)) =
+            (&settings.experience, llms.get(LlmWorkload::Experience))
+        {
+            let ctx = ScheduledAutoImproveContext {
+                reader,
+                writer,
+                wiki,
+                llm,
+                workspace_id: scope.workspace_id,
+                project_id: scope.project_id,
+                settings,
+            };
+            match reader
+                .experience_pass_due(scope.workspace_id, scope.project_id)
+                .await
+            {
+                Ok((newer, _)) if newer >= experience.min_new_sessions => {
+                    match run_scheduled_experience(&ctx, experience).await {
+                        Ok(None) => {
+                            tracing::debug!(
+                                workspace = %scope.workspace_name,
+                                project = %scope.project_name,
+                                "experience pass skipped (too few session pages); \
+                                 cadence anchor kept"
+                            );
+                        }
+                        Ok(Some(run)) => {
+                            outcome.experience_runs += 1;
+                            outcome.skipped += run.skipped.len();
+                            outcome
+                                .skipped_proposals
+                                .extend(run.skipped.iter().cloned());
+                            if let Err(e) = writer
+                                .mark_experience_pass_run(scope.workspace_id, scope.project_id)
+                                .await
+                            {
+                                outcome.errors += 1;
+                                tracing::warn!(
+                                    workspace = %scope.workspace_name,
+                                    project = %scope.project_name,
+                                    error = %e,
+                                    "experience pass mark failed"
+                                );
+                            }
+                            info!(
+                                workspace = %scope.workspace_name,
+                                project = %scope.project_name,
+                                new_sessions = newer,
+                                run_id = %run.run_id,
+                                proposals = run.proposals,
+                                approved = run.approved,
+                                pending = run.pending,
+                                "experience pass completed"
+                            );
+                        }
+                        Err(e) => {
+                            outcome.errors += 1;
+                            // Redacted summary only: the `Display` of this
+                            // anyhow chain is transparent to the provider
+                            // error and would print the response body.
+                            let error_summary = redacted_scheduler_error_summary(&e);
+                            outcome.failure_summaries.push(error_summary.clone());
+                            tracing::warn!(
+                                workspace = %scope.workspace_name,
+                                project = %scope.project_name,
+                                error_summary = %error_summary,
+                                "experience pass failed"
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    outcome.errors += 1;
+                    tracing::warn!(
+                        workspace = %scope.workspace_name,
+                        project = %scope.project_name,
+                        error = %e,
+                        "experience cadence probe failed"
+                    );
+                }
+            }
+        }
+        if settings.max_sessions_per_tick == 0 {
+            continue;
+        }
+
+        let Some(llm) = llms.get(LlmWorkload::AutoImprove) else {
+            continue;
+        };
 
         let candidates = match reader
             .auto_improve_candidate_sessions(
@@ -190,73 +301,6 @@ pub async fn run_auto_improve_scheduler_tick(
             project_id: scope.project_id,
             settings,
         };
-
-        // Cross-session ("experience") pass — cadence-gated per scope,
-        // independent of whether this tick has per-session candidates.
-        if let Some(experience) = &settings.experience {
-            match reader
-                .experience_pass_due(scope.workspace_id, scope.project_id)
-                .await
-            {
-                Ok((newer, _)) if newer >= experience.min_new_sessions => {
-                    match run_scheduled_experience(&ctx, experience).await {
-                        Ok(None) => {
-                            tracing::debug!(
-                                workspace = %scope.workspace_name,
-                                project = %scope.project_name,
-                                "experience pass skipped (too few session pages); \
-                                 cadence anchor kept"
-                            );
-                        }
-                        Ok(Some(run)) => {
-                            outcome.experience_runs += 1;
-                            outcome.skipped += run.skipped.len();
-                            if let Err(e) = writer
-                                .mark_experience_pass_run(scope.workspace_id, scope.project_id)
-                                .await
-                            {
-                                outcome.errors += 1;
-                                tracing::warn!(
-                                    workspace = %scope.workspace_name,
-                                    project = %scope.project_name,
-                                    error = %e,
-                                    "experience pass mark failed"
-                                );
-                            }
-                            info!(
-                                workspace = %scope.workspace_name,
-                                project = %scope.project_name,
-                                new_sessions = newer,
-                                run_id = %run.run_id,
-                                proposals = run.proposals,
-                                approved = run.approved,
-                                pending = run.pending,
-                                "experience pass completed"
-                            );
-                        }
-                        Err(e) => {
-                            outcome.errors += 1;
-                            tracing::warn!(
-                                workspace = %scope.workspace_name,
-                                project = %scope.project_name,
-                                error = %e,
-                                "experience pass failed"
-                            );
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    outcome.errors += 1;
-                    tracing::warn!(
-                        workspace = %scope.workspace_name,
-                        project = %scope.project_name,
-                        error = %e,
-                        "experience cadence probe failed"
-                    );
-                }
-            }
-        }
 
         if candidates.is_empty() {
             continue;
@@ -300,6 +344,9 @@ pub async fn run_auto_improve_scheduler_tick(
                 Ok(run) => {
                     outcome.reviewed += 1;
                     outcome.skipped += run.skipped.len();
+                    outcome
+                        .skipped_proposals
+                        .extend(run.skipped.iter().cloned());
                     info!(
                         workspace = %scope.workspace_name,
                         project = %scope.project_name,
@@ -335,13 +382,19 @@ pub async fn run_auto_improve_scheduler_tick(
                     // reports `errors=1` once and clean runs forever after. Release it
                     // so the next tick retries, and let the attempt counter park it
                     // once a deterministic failure has proved it will not recover.
+                    // Redacted summary only: this exact string is persisted
+                    // to the claim's `last_error` and logged — the `Display`
+                    // of the anyhow chain would leak the provider body to
+                    // both.
+                    let error_summary = redacted_scheduler_error_summary(&e);
+                    outcome.failure_summaries.push(error_summary.clone());
                     let attempts = match ctx
                         .writer
                         .record_auto_improve_claim_failure(
                             ctx.workspace_id,
                             ctx.project_id,
                             candidate.session_id,
-                            &e.to_string(),
+                            &error_summary,
                         )
                         .await
                     {
@@ -368,7 +421,7 @@ pub async fn run_auto_improve_scheduler_tick(
                         workspace = %scope.workspace_name,
                         project = %scope.project_name,
                         session_id = %candidate.session_id,
-                        error = %e,
+                        error_summary = %error_summary,
                         attempts = attempts.unwrap_or(0),
                         parked,
                         "scheduled auto-improve failed"
@@ -379,6 +432,38 @@ pub async fn run_auto_improve_scheduler_tick(
     }
 
     Ok(outcome)
+}
+
+/// Redacted one-line summary of a scheduler failure, for the persisted claim
+/// `last_error` and the tick/experience log events.
+///
+/// `run_scheduled_auto_improve` and `run_scheduled_experience` convert the
+/// typed [`AutoImproveError`] into `anyhow::Error` on the way out, and
+/// `AutoImproveError::Llm` is transparent to `LlmError` — a provider 400
+/// would otherwise persist its response body to the claim and print it in
+/// the tick warnings. This is the scheduler's single redaction boundary:
+/// classify by the typed chain, never by its `Display` or `Debug`. A typed
+/// review error reuses [`redacted_auto_improve_summary`]; a bare
+/// [`LlmError`] is summarized by its class and status; anything else gets a
+/// generic class so an unrecognized cause cannot smuggle free text through.
+#[must_use]
+fn redacted_scheduler_error_summary(error: &anyhow::Error) -> String {
+    for cause in error.chain() {
+        if let Some(review_error) = cause.downcast_ref::<AutoImproveError>() {
+            return redacted_auto_improve_summary(review_error);
+        }
+        if let Some(llm_error) = cause.downcast_ref::<ai_memory_llm::LlmError>() {
+            return format!(
+                "auto-improve failed: class={} status={}",
+                llm_error.class(),
+                llm_error
+                    .http_status()
+                    .map(|status| status.to_string())
+                    .unwrap_or_else(|| "none".into())
+            );
+        }
+    }
+    "auto-improve failed: class=unrecognized status=none".to_string()
 }
 
 async fn run_scheduled_auto_improve(
@@ -473,6 +558,7 @@ async fn stage_and_apply(
                     "max_rule_page_tokens": cfg.max_rule_page_tokens,
                     "max_procedure_page_tokens": cfg.max_procedure_page_tokens,
                     "eval": cfg.eval,
+                    "eval_results": report.eval_results(),
                     "require_approval": ctx.settings.require_approval,
                 }),
                 proposal_actor: ActorContext {
@@ -505,7 +591,7 @@ async fn stage_and_apply(
                 ctx.project_id,
                 *proposal_id,
                 ActorContext {
-                    agent: Some("auto_improve_scheduler_auto_approve".into()),
+                    agent: Some(AUTO_IMPROVE_AUTO_APPROVE_AGENT.into()),
                     ..ActorContext::default()
                 },
                 None,
@@ -564,8 +650,7 @@ async fn scheduled_auto_improve_new_proposals(
             title: p.title.clone(),
             confidence: f64::from(p.confidence),
             rationale: p.rationale.clone(),
-            evidence_json: serde_json::to_value(&p.evidence)
-                .unwrap_or_else(|_| serde_json::json!([])),
+            evidence_json: report.proposal_evidence_json(p)?,
             body_markdown: p.body_markdown.clone(),
             artifact_sha256: None,
             edit_mode: Some(p.edit_mode.clone()),
@@ -594,11 +679,11 @@ mod tests {
     use ai_memory_core::{
         AgentKind, NewObservation, NewSession, ObservationKind, Sanitized, Sanitizer,
     };
-    use ai_memory_llm::{ChatRequest, ChatResponse, LlmResult};
+    use ai_memory_llm::{ChatRequest, ChatResponse, LlmError, LlmResult};
     use ai_memory_store::Store;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
     struct PanicLlm;
@@ -637,6 +722,754 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_budget_skip_is_staged_once_without_a_provider_retry() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "budget", None)
+            .await
+            .unwrap();
+        initialize_auto_improve_scheduler_scopes(&store.reader, &store.writer)
+            .await
+            .unwrap();
+        let session_id = seed_reviewable_session(&store, ws, proj).await;
+        let llms = LlmProviders {
+            default: Some(Arc::new(PanicLlm)),
+            ..Default::default()
+        };
+        let settings = ScheduledAutoImproveSettings {
+            review: AutoImproveReviewConfig {
+                min_observations: 3,
+                min_session_duration_secs: 0,
+                max_input_tokens: 1_000,
+                ..AutoImproveReviewConfig::default()
+            },
+            require_approval: true,
+            min_session_age_secs: 0,
+            max_sessions_per_tick: 10,
+            experience: None,
+        };
+        let first =
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
+                .await
+                .unwrap();
+        assert_eq!(first.reviewed, 1);
+        assert_eq!(first.errors, 0);
+        let second =
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
+                .await
+                .unwrap();
+        assert_eq!(
+            second.reviewed, 0,
+            "a budget skip advances past the session"
+        );
+        assert_eq!(second.errors, 0);
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (provider, summary, rejected): (String, String, String) = conn
+            .query_row(
+                "SELECT provider, summary, rejected_candidates_json FROM auto_improve_runs \
+             WHERE session_id = ?1",
+                [session_id.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(provider, "none");
+        assert_eq!(summary, "session skipped by input budget");
+        let rejected: serde_json::Value = serde_json::from_str(&rejected).unwrap();
+        assert!(
+            rejected
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|candidate| { candidate["reason"] == "input_budget_too_small" })
+        );
+    }
+
+    /// A provider that rejects the scheduled review with a private body:
+    /// the claim's persisted `last_error` and the tick warnings must carry
+    /// class/status only, never the body.
+    struct SchedulerSentinelLlm {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl LlmProvider for SchedulerSentinelLlm {
+        fn name(&self) -> &'static str {
+            "scheduler-sentinel"
+        }
+
+        fn model(&self) -> &str {
+            "sentinel-model"
+        }
+
+        fn complete<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Err(LlmError::Provider {
+                    status: 400,
+                    body: "SENTINEL_PRIVATE_BODY".into(),
+                    retry_after: None,
+                })
+            })
+        }
+
+        fn complete_structured_raw<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<serde_json::Value>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(LlmError::Provider {
+                    status: 400,
+                    body: "SENTINEL_PRIVATE_BODY".into(),
+                    retry_after: None,
+                })
+            })
+        }
+    }
+
+    /// Cross-session fake that fails the experience review with a private
+    /// body: the experience warnings must carry class/status only.
+    struct ExperienceSentinelLlm;
+
+    impl LlmProvider for ExperienceSentinelLlm {
+        fn name(&self) -> &'static str {
+            "experience-sentinel"
+        }
+
+        fn model(&self) -> &str {
+            "sentinel-model"
+        }
+
+        fn complete<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(ChatResponse {
+                    text: "unused".into(),
+                    usage: None,
+                    model: "sentinel-model".into(),
+                })
+            })
+        }
+
+        fn complete_structured_raw<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<serde_json::Value>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Err(LlmError::Provider {
+                    status: 400,
+                    body: "SENTINEL_PRIVATE_BODY".into(),
+                    retry_after: None,
+                })
+            })
+        }
+    }
+
+    /// Read the persisted claim row directly. A retryable claim is not
+    /// parked, so the typed parked-claims listing never sees it — the only
+    /// way to assert what a single retryable failure persisted.
+    fn claim_row(
+        db_path: &std::path::Path,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        session: SessionId,
+    ) -> (String, u32) {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.query_row(
+            "SELECT last_error, attempts FROM auto_improve_scheduler_claims \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3",
+            rusqlite::params![ws.as_bytes(), proj.as_bytes(), session.as_bytes()],
+            |row| {
+                let last_error: Option<String> = row.get(0)?;
+                Ok((last_error.unwrap(), row.get(1)?))
+            },
+        )
+        .expect("the claim row must exist after a failed review")
+    }
+
+    /// A retryable provider failure must persist only the redacted
+    /// class/status summary to the claim's `last_error` on every attempt,
+    /// keep the existing attempts/park policy, and leave a fresh store
+    /// handle (process restart) unable to find the body in the DB.
+    #[tokio::test]
+    async fn scheduled_retryable_failure_persists_only_class_status_summary() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "retry-sentinel", None)
+            .await
+            .unwrap();
+        initialize_auto_improve_scheduler_scopes(&store.reader, &store.writer)
+            .await
+            .unwrap();
+        let session_id = seed_reviewable_session(&store, ws, project).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let llm: Arc<dyn LlmProvider> = Arc::new(SchedulerSentinelLlm {
+            calls: Arc::clone(&calls),
+        });
+        let llms = LlmProviders {
+            default: Some(Arc::new(PanicLlm)),
+            overrides: [(LlmWorkload::AutoImprove, llm)].into(),
+        };
+        let settings = ScheduledAutoImproveSettings {
+            review: AutoImproveReviewConfig {
+                min_observations: 3,
+                min_session_duration_secs: 0,
+                ..AutoImproveReviewConfig::default()
+            },
+            require_approval: true,
+            min_session_age_secs: 0,
+            max_sessions_per_tick: 10,
+            experience: None,
+        };
+
+        let expected = "auto-improve failed: class=provider status=400";
+
+        // The failure warning is asserted from the typed tick outcome
+        // (`failure_summaries`, pushed in the same arm that logs the
+        // `error_summary` warning) rather than a capturing subscriber: a
+        // callsite's cached `Interest` is computed process-wide by whichever
+        // thread first executes it, and under a single-process harness a
+        // sibling test can register these `warn!` callsites with no
+        // subscriber installed, silencing them for this test.
+
+        // Attempt 1: retryable provider 400 → the claim records the attempt
+        // (not parked). The persisted column carries only class/status.
+        let first =
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
+                .await
+                .unwrap();
+        assert_eq!(first.errors, 1, "the retryable failure must be reported");
+        assert_eq!(
+            first.parked, 0,
+            "a retryable failure must not park the claim"
+        );
+        let (last_error, attempts) = claim_row(store.db_path(), ws, project, session_id);
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            last_error, expected,
+            "the persisted last_error must be the redacted summary"
+        );
+        assert!(!last_error.contains("SENTINEL_PRIVATE_BODY"));
+
+        // Attempt 2: the claim re-arms and each attempt writes only the safe
+        // summary.
+        let second =
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
+                .await
+                .unwrap();
+        assert_eq!(second.errors, 1);
+        assert_eq!(second.parked, 0);
+        let (last_error, attempts) = claim_row(store.db_path(), ws, project, session_id);
+        assert_eq!(attempts, 2);
+        assert_eq!(last_error, expected);
+
+        // Attempt 3 exhausts the budget: the claim parks and stops being a
+        // candidate — the policy is unchanged by the redaction.
+        let third =
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
+                .await
+                .unwrap();
+        assert_eq!(third.errors, 1);
+        assert_eq!(third.parked, 1, "the third attempt must park the claim");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let fourth =
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
+                .await
+                .unwrap();
+        assert_eq!(fourth.errors, 0, "a parked claim must not be retried");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "the parked claim must not call the LLM"
+        );
+
+        // No warning may carry the body; the class/status label must stay
+        // diagnosable. Every failing tick reported exactly one summary.
+        for (tick, outcome) in [(1, &first), (2, &second), (3, &third)] {
+            assert_eq!(
+                outcome.failure_summaries,
+                [expected],
+                "tick {tick} must warn with class/status only"
+            );
+            assert!(
+                !outcome.failure_summaries[0].contains("SENTINEL_PRIVATE_BODY"),
+                "no provider body may reach the scheduler log: {}",
+                outcome.failure_summaries[0]
+            );
+        }
+
+        // Crash contract: a process death right after the write (before the
+        // warning) leaves only the redacted value. A fresh handle on the
+        // same DB file finds class/status, never the body.
+        drop(wiki);
+        drop(store);
+        let restarted = Store::open(tmp.path()).unwrap();
+        let (last_error, attempts) = claim_row(restarted.db_path(), ws, project, session_id);
+        assert_eq!((attempts, last_error.as_str()), (3, expected));
+        let parked = restarted
+            .reader
+            .auto_improve_parked_claims(ws, project)
+            .await
+            .unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].last_error.as_deref(), Some(expected));
+    }
+
+    /// An experience pass failure must warn with the redacted class/status
+    /// and never the provider body. The warning's content is asserted from
+    /// the typed tick outcome (`failure_summaries`, pushed in the same arm
+    /// that logs the `error_summary` warning) rather than a capturing
+    /// subscriber: a callsite's cached `Interest` is computed process-wide by
+    /// whichever thread first executes it, and under a single-process harness
+    /// a sibling test can register the `warn!` callsite with no subscriber
+    /// installed, silencing it for this test.
+    #[tokio::test]
+    async fn experience_pass_failure_warns_class_status_not_body() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "experience-sentinel", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            initialize_auto_improve_scheduler_scopes(&store.reader, &store.writer)
+                .await
+                .unwrap(),
+            (1, 0)
+        );
+
+        // Three completed sessions AFTER init, each with a summary page —
+        // the cadence gate is due (same fixture as the cadence-gating test).
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        for _ in 0..3 {
+            let session_id = SessionId::new();
+            store
+                .writer
+                .begin_session(ai_memory_core::NewSession {
+                    occurred_at: None,
+                    id: session_id,
+                    workspace_id: ws,
+                    project_id: project,
+                    agent_kind: ai_memory_core::AgentKind::OpenCode,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                })
+                .await
+                .unwrap();
+            store.writer.end_session(session_id, None).await.unwrap();
+            wiki.write_page(ai_memory_wiki::WritePageRequest {
+                workspace_id: ws,
+                project_id: project,
+                path: PagePath::new(format!("sessions/{session_id}.md")).unwrap(),
+                frontmatter: serde_json::json!({"title": "session"}),
+                body: "tag main then deploy; restart stack".into(),
+                tier: ai_memory_core::Tier::Episodic,
+                pinned: false,
+                title: None,
+                admission_ctx: None,
+                author_id: None,
+                actor: ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        let settings = ScheduledAutoImproveSettings {
+            review: AutoImproveReviewConfig::default(),
+            require_approval: true,
+            min_session_age_secs: 0,
+            max_sessions_per_tick: 0,
+            experience: Some(crate::ExperienceConfig {
+                sessions: 10,
+                min_new_sessions: 3,
+                ..crate::ExperienceConfig::default()
+            }),
+        };
+        let llms = LlmProviders {
+            default: Some(Arc::new(PanicLlm)),
+            overrides: [(
+                LlmWorkload::Experience,
+                Arc::new(ExperienceSentinelLlm) as Arc<dyn LlmProvider>,
+            )]
+            .into(),
+        };
+
+        let outcome =
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
+                .await
+                .unwrap();
+
+        assert_eq!(outcome.experience_runs, 0, "{outcome:?}");
+        assert_eq!(outcome.scopes_with_candidates, 0, "{outcome:?}");
+        assert_eq!(outcome.reviewed, 0, "{outcome:?}");
+        assert_eq!(
+            outcome.errors, 1,
+            "the experience failure must be reported once: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.failure_summaries,
+            ["auto-improve failed: class=provider status=400"],
+            "the failure warning must carry class/status only"
+        );
+        assert!(
+            !outcome.failure_summaries[0].contains("SENTINEL_PRIVATE_BODY"),
+            "no provider body may reach the experience log: {}",
+            outcome.failure_summaries[0]
+        );
+    }
+
+    /// The scheduler redaction boundary classifies by the typed chain: a
+    /// typed review error reuses the redacted summary, a bare `LlmError`
+    /// keeps the same shape, and an unrecognized cause (including a non-LLM
+    /// one whose `Display` carries the sentinel) gets a generic safe class
+    /// with no free text.
+    #[test]
+    fn redacted_scheduler_error_summary_classifies_the_typed_chain() {
+        let provider_400 = anyhow::Error::new(AutoImproveError::Llm(LlmError::Provider {
+            status: 400,
+            body: "SENTINEL_PRIVATE_BODY".into(),
+            retry_after: None,
+        }));
+        assert_eq!(
+            redacted_scheduler_error_summary(&provider_400),
+            "auto-improve failed: class=provider status=400"
+        );
+
+        // The same failure without the typed wrapper: identical shape.
+        let bare = anyhow::Error::new(LlmError::Provider {
+            status: 400,
+            body: "SENTINEL_PRIVATE_BODY".into(),
+            retry_after: None,
+        });
+        assert_eq!(
+            redacted_scheduler_error_summary(&bare),
+            redacted_scheduler_error_summary(&provider_400)
+        );
+
+        // Non-LLM control: a string-only chain whose `Display` carries the
+        // sentinel must not leak it.
+        let opaque = anyhow::anyhow!("store blip with SENTINEL_PRIVATE_BODY details");
+        assert_eq!(
+            redacted_scheduler_error_summary(&opaque),
+            "auto-improve failed: class=unrecognized status=none"
+        );
+
+        // A non-LLM typed variant keeps its fixed label and `none` status.
+        let missing = anyhow::Error::new(AutoImproveError::SessionNotFound(SessionId::new()));
+        assert_eq!(
+            redacted_scheduler_error_summary(&missing),
+            "auto-improve failed: class=session-not-found status=none"
+        );
+    }
+
+    /// A provider that counts every structured call and answers with a valid
+    /// empty review: the scheduler's observable effect is the call count.
+    struct CountingLlm {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl LlmProvider for CountingLlm {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn model(&self) -> &str {
+            "counting-model"
+        }
+
+        fn complete<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(ChatResponse {
+                    text: "unused".into(),
+                    usage: None,
+                    model: "counting-model".into(),
+                })
+            })
+        }
+
+        fn complete_structured_raw<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<serde_json::Value>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({
+                    "summary": "nothing durable",
+                    "proposals": [],
+                    "rejected_candidates": []
+                }))
+            })
+        }
+    }
+
+    /// The sweep must not queue an LLM review: with one sweep-closed session
+    /// and one normally ended session in the same project, a real tick calls
+    /// the LLM exactly once — for the real `SessionEnd`.
+    #[tokio::test]
+    async fn abandoned_sweep_closed_session_is_not_reviewed_by_the_scheduler_tick() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "sweep-tick", None)
+            .await
+            .unwrap();
+        initialize_auto_improve_scheduler_scopes(&store.reader, &store.writer)
+            .await
+            .unwrap();
+
+        let now = jiff::Timestamp::now().as_microsecond();
+
+        // Stale session the sweep is about to close.
+        let swept = seed_swept_session(&store, ws, project, now).await;
+
+        // Normally ended session, same project.
+        let control = seed_reviewable_session(&store, ws, project).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let llm: Arc<dyn LlmProvider> = Arc::new(CountingLlm {
+            calls: Arc::clone(&calls),
+        });
+        let llms = LlmProviders {
+            default: Some(Arc::new(PanicLlm)),
+            overrides: [(LlmWorkload::AutoImprove, llm)].into(),
+        };
+        let settings = ScheduledAutoImproveSettings {
+            review: AutoImproveReviewConfig {
+                min_observations: 3,
+                min_session_duration_secs: 0,
+                ..AutoImproveReviewConfig::default()
+            },
+            require_approval: true,
+            min_session_age_secs: 0,
+            max_sessions_per_tick: 10,
+            experience: None,
+        };
+
+        let outcome =
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
+                .await
+                .unwrap();
+        assert_eq!(outcome.scopes_with_candidates, 1);
+        assert_eq!(outcome.reviewed, 1, "only the real end was reviewed");
+        assert_eq!(outcome.errors, 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "exactly one LLM call: the real SessionEnd, never the sweep-closed session"
+        );
+
+        // The sweep-closed session stays parked, and its claim carries the
+        // sweep's marker — not a review failure.
+        let (last_error, attempts) = claim_row(store.db_path(), ws, project, swept);
+        assert_eq!(attempts, ai_memory_store::AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS);
+        assert_eq!(
+            last_error,
+            ai_memory_store::ABANDONED_SWEEP_CLAIM_ERROR,
+            "the claim must mark the sweep, not a review failure"
+        );
+
+        // The control session actually got a review.
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let runs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM auto_improve_runs WHERE session_id = ?1",
+                rusqlite::params![control.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runs, 1, "the real end must have a persisted review run");
+    }
+
+    /// Reorg moves a sweep-closed session out of the project that the
+    /// hollow-project sweep is about to delete. The sweep's parked claim is
+    /// keyed to the session's project: left behind, it would cascade away
+    /// with the deleted project and the parked session would become
+    /// reviewable again in its new scope. The claim must move with the
+    /// session and keep the scheduler out of it.
+    #[tokio::test]
+    async fn abandoned_sweep_session_moved_by_reorg_is_not_reviewed() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "sweep-tick", None)
+            .await
+            .unwrap();
+        // The destination must exist before the scheduler scopes are
+        // initialized: the state seed parks its watermark at the newest
+        // already-ended session (none yet), exactly like a scope created at
+        // startup.
+        let destination = store
+            .writer
+            .get_or_create_project(ws, "destination", None)
+            .await
+            .unwrap();
+        initialize_auto_improve_scheduler_scopes(&store.reader, &store.writer)
+            .await
+            .unwrap();
+
+        let now = jiff::Timestamp::now().as_microsecond();
+        // Stale session the sweep is about to close.
+        let swept = seed_swept_session(&store, ws, project, now).await;
+
+        // Age the source past the hollow sweep's minimum, move the session
+        // out and delete the emptied project — the sequence that used to
+        // cascade the parked claim away with the project.
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            conn.execute(
+                "UPDATE projects SET created_at = ?1 WHERE id = ?2",
+                rusqlite::params![now - 10 * 24 * 3_600 * 1_000_000, project.as_bytes()],
+            )
+            .unwrap();
+        }
+        store
+            .writer
+            .reorg_sessions(ws, vec![(swept, destination)])
+            .await
+            .unwrap();
+        let deleted = store.writer.sweep_hollow_projects(7).await.unwrap();
+        assert!(
+            deleted.iter().any(|name| name == "sweep-tick"),
+            "the emptied source project must be deleted"
+        );
+
+        // A normally ended session in the destination: the one real review.
+        let control = seed_reviewable_session(&store, ws, destination).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let llm: Arc<dyn LlmProvider> = Arc::new(CountingLlm {
+            calls: Arc::clone(&calls),
+        });
+        let llms = LlmProviders {
+            default: Some(Arc::new(PanicLlm)),
+            overrides: [(LlmWorkload::AutoImprove, llm)].into(),
+        };
+        let settings = ScheduledAutoImproveSettings {
+            review: AutoImproveReviewConfig {
+                min_observations: 3,
+                min_session_duration_secs: 0,
+                ..AutoImproveReviewConfig::default()
+            },
+            require_approval: true,
+            min_session_age_secs: 0,
+            max_sessions_per_tick: 10,
+            experience: None,
+        };
+
+        let outcome =
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
+                .await
+                .unwrap();
+        assert_eq!(outcome.scopes_with_candidates, 1);
+        assert_eq!(outcome.reviewed, 1, "only the real end was reviewed");
+        assert_eq!(outcome.errors, 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "exactly one LLM call: the real end, never the sweep-closed session the reorg moved"
+        );
+
+        // The moved session's claim followed it to the destination and still
+        // carries the sweep's marker — not a review failure.
+        let (last_error, attempts) = claim_row(store.db_path(), ws, destination, swept);
+        assert_eq!(attempts, ai_memory_store::AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS);
+        assert_eq!(
+            last_error,
+            ai_memory_store::ABANDONED_SWEEP_CLAIM_ERROR,
+            "the claim must mark the sweep, not a review failure"
+        );
+
+        // The control session actually got a review.
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let runs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM auto_improve_runs WHERE session_id = ?1",
+                rusqlite::params![control.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runs, 1, "the real end must have a persisted review run");
+    }
+
+    #[tokio::test]
     async fn auto_improve_scheduler_startup_init_preserves_first_interval_sessions() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -669,6 +1502,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -700,6 +1534,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -714,9 +1549,12 @@ mod tests {
             max_sessions_per_tick: 10,
             experience: None,
         };
-        let llm: Arc<dyn LlmProvider> = Arc::new(PanicLlm);
+        let llms = LlmProviders {
+            default: Some(Arc::new(PanicLlm)),
+            ..Default::default()
+        };
         let outcome =
-            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llm, &settings)
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
                 .await
                 .unwrap();
 
@@ -838,6 +1676,7 @@ mod tests {
                     agent_kind: ai_memory_core::AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -855,6 +1694,7 @@ mod tests {
                 author_id: None,
                 actor: ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -864,8 +1704,7 @@ mod tests {
             review: AutoImproveReviewConfig::default(),
             require_approval: true,
             min_session_age_secs: 0,
-            // Per-session path effectively off: the fake sessions have no
-            // observations, so preflight rejects them anyway.
+            // Only the experience provider is configured.
             max_sessions_per_tick: 10,
             experience: Some(crate::ExperienceConfig {
                 sessions: 10,
@@ -873,12 +1712,64 @@ mod tests {
                 ..crate::ExperienceConfig::default()
             }),
         };
-        let llm: Arc<dyn LlmProvider> = Arc::new(ExperienceLlm);
+        let disabled = run_auto_improve_scheduler_tick(
+            &store.reader,
+            &store.writer,
+            &wiki,
+            &LlmProviders::default(),
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(disabled.experience_runs, 0);
+        assert_eq!(disabled.reviewed, 0);
+
+        let llms = LlmProviders {
+            overrides: [(
+                LlmWorkload::Experience,
+                Arc::new(ExperienceLlm) as Arc<dyn LlmProvider>,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut tiny_budget = settings.clone();
+        tiny_budget.review.max_input_tokens = 128;
+        let skipped = run_auto_improve_scheduler_tick(
+            &store.reader,
+            &store.writer,
+            &wiki,
+            &LlmProviders {
+                overrides: [(
+                    LlmWorkload::Experience,
+                    Arc::new(PanicLlm) as Arc<dyn LlmProvider>,
+                )]
+                .into(),
+                ..Default::default()
+            },
+            &tiny_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(skipped.experience_runs, 0, "{skipped:?}");
+        assert_eq!(skipped.errors, 0, "{skipped:?}");
+        assert!(
+            store
+                .reader
+                .list_auto_improve_proposals(ws, project, None, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an input-budget skip must not stage a run"
+        );
+
+        // Raising the budget retries the same completed sessions: the skipped
+        // pass must not advance the scheduler's cadence anchor.
         let outcome =
-            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llm, &settings)
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
                 .await
                 .unwrap();
         assert_eq!(outcome.experience_runs, 1, "{outcome:?}");
+        assert_eq!(outcome.reviewed, 0, "{outcome:?}");
         assert_eq!(outcome.errors, 0, "{outcome:?}");
 
         // The proposal is staged pending (require_approval), through the
@@ -901,7 +1792,7 @@ mod tests {
 
         // Cadence anchored: an immediate second tick runs nothing.
         let outcome2 =
-            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llm, &settings)
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
                 .await
                 .unwrap();
         assert_eq!(outcome2.experience_runs, 0, "{outcome2:?}");
@@ -965,6 +1856,7 @@ mod tests {
                 agent_kind: ai_memory_core::AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -981,9 +1873,12 @@ mod tests {
                 ..crate::ExperienceConfig::default()
             }),
         };
-        let llm: Arc<dyn LlmProvider> = Arc::new(PanicLlm);
+        let llms = LlmProviders {
+            default: Some(Arc::new(PanicLlm)),
+            ..Default::default()
+        };
         let outcome =
-            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llm, &settings)
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
                 .await
                 .unwrap();
         assert_eq!(outcome.experience_runs, 0, "{outcome:?}");
@@ -1049,28 +1944,65 @@ mod tests {
 
     const COLLIDING_PATH: &str = "procedures/release.md";
 
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-    struct CapturedLogWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
+    /// Open a stale session in `proj` and let the abandoned-session sweep
+    /// close it: the session ends with no page and the sweep's claim parked
+    /// (exhausted attempts, the sweep's marker error). Returns the session.
+    async fn seed_swept_session(
+        store: &Store,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        now: i64,
+    ) -> SessionId {
+        let one_hour_us = 3_600 * 1_000_000;
+        let swept = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: Some(now - 49 * one_hour_us),
+                id: swept,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::Other,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        for i in 0..3 {
+            store
+                .writer
+                .insert_observation(Sanitized::new(
+                    NewObservation {
+                        occurred_at: Some(now - 49 * one_hour_us + i as i64),
+                        session_id: swept,
+                        workspace_id: ws,
+                        project_id: proj,
+                        kind: if i == 0 {
+                            ObservationKind::SessionStart
+                        } else {
+                            ObservationKind::UserPrompt
+                        },
+                        extension: None,
+                        source_event: None,
+                        title: format!("event {i}"),
+                        body: "run the full gate before release".into(),
+                        importance: 5,
+                        file_path: None,
+                        trust_class: None,
+                    },
+                    &Sanitizer::builtin(),
+                ))
+                .await
+                .unwrap();
         }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = CapturedLogWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            CapturedLogWriter(Arc::clone(&self.0))
-        }
+        let closed = store
+            .writer
+            .close_abandoned_sessions(now - 48 * one_hour_us)
+            .await
+            .unwrap();
+        assert_eq!(closed, 1, "the stale session must be closed by the sweep");
+        swept
     }
 
     async fn seed_reviewable_session(store: &Store, ws: WorkspaceId, proj: ProjectId) -> SessionId {
@@ -1085,6 +2017,7 @@ mod tests {
                 agent_kind: AgentKind::Other,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -1107,6 +2040,8 @@ mod tests {
                         title: format!("event {i}"),
                         body: "run the full gate before release".into(),
                         importance: 5,
+                        file_path: None,
+                        trust_class: None,
                     },
                     &Sanitizer::builtin(),
                 ))
@@ -1155,11 +2090,17 @@ mod tests {
     }
 
     /// The unattended path has no response for anyone to read, so a proposal the
-    /// store declines has exactly two places left to surface: the typed tick
-    /// outcome and the warning log. Without both, a run that lost its only
-    /// proposal to a collision is byte-identical to a run that produced nothing.
+    /// store declines must surface in the typed tick outcome (which the warning
+    /// log mirrors). Without it, a run that lost its only proposal to a
+    /// collision is byte-identical to a run that produced nothing. The
+    /// assertion reads `skipped_proposals` — pushed from the same `run.skipped`
+    /// the warning loop logs — rather than a capturing subscriber: a callsite's
+    /// cached `Interest` is computed process-wide by whichever thread first
+    /// executes it, and under a single-process harness a sibling test can
+    /// register the `warn!` callsite with no subscriber installed, silencing it
+    /// for this test.
     #[tokio::test]
-    async fn a_scheduled_run_reports_a_collision_in_its_outcome_and_its_log() {
+    async fn a_scheduled_run_reports_a_collision_in_its_outcome() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
@@ -1190,6 +2131,10 @@ mod tests {
             experience: None,
         };
         let llm: Arc<dyn LlmProvider> = Arc::new(OneProposalLlm);
+        let llms = LlmProviders {
+            default: Some(Arc::clone(&llm)),
+            ..Default::default()
+        };
         let ctx = ScheduledAutoImproveContext {
             reader: &store.reader,
             writer: &store.writer,
@@ -1209,23 +2154,11 @@ mod tests {
         );
         assert_eq!(run.skipped[0].target_path, COLLIDING_PATH);
 
-        // `#[tokio::test]` runs a current-thread runtime, so the thread-local
-        // default subscriber installed here stays in force across the awaits.
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(logs.clone())
-            .without_time()
-            // ANSI escapes would split `skipped=1` across colour codes.
-            .with_ansi(false)
-            .finish();
         let tick_session = seed_reviewable_session(&store, ws, proj).await;
-        let guard = tracing::subscriber::set_default(subscriber);
         let tick =
-            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llm, &settings)
+            run_auto_improve_scheduler_tick(&store.reader, &store.writer, &wiki, &llms, &settings)
                 .await
                 .unwrap();
-        drop(guard);
         assert_eq!(tick.errors, 0);
         assert!(
             tick.reviewed >= 1,
@@ -1234,11 +2167,11 @@ mod tests {
         assert_eq!(tick.skipped, 1, "the tick must count the dropped proposal");
         assert_ne!(tick_session, session_id);
 
-        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            captured.contains("scheduled auto-improve proposal was not staged")
-                && captured.contains(COLLIDING_PATH),
-            "the log must name the dropped target: {captured}"
+        assert_eq!(
+            tick.skipped_proposals.len(),
+            1,
+            "the tick must carry the dropped proposal, not just the count"
         );
+        assert_eq!(tick.skipped_proposals[0].target_path, COLLIDING_PATH);
     }
 }

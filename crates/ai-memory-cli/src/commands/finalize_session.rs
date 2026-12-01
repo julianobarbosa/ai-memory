@@ -1,12 +1,16 @@
 //! `ai-memory finalize-session` — manually synthesize SessionEnd for an agent.
 
+use std::path::Path;
+
 use ai_memory_core::{AgentKind, SessionId};
+use ai_memory_workstream::ManagedHarness;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::show::{terminal_body, terminal_text};
 use crate::cli::FinalizeSessionArgs;
 use crate::config::Config;
-use crate::http_client::{ServerEndpoint, ServerResponseError, get_json};
+use crate::http_client::{ServerEndpoint, ServerResponseError, get_json, http_client};
 
 #[derive(Debug, Serialize)]
 struct SessionEndPayload<'a> {
@@ -23,6 +27,13 @@ struct HookBatchItem<'a> {
 #[derive(Debug, Deserialize)]
 struct HookBatchAck {
     accepted: usize,
+    results: Option<Vec<HookBatchResult>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HookBatchResult {
+    index: usize,
+    outcome: String,
 }
 
 /// Response shape of `GET /admin/open-sessions` on the server.
@@ -49,12 +60,14 @@ struct FinalizeSessionReport {
 /// Run the `finalize-session` subcommand.
 ///
 /// # Errors
-/// Returns an error if the configured server cannot list the scope's open
-/// sessions or rejects a synthetic `session-end` hook.
+/// Returns an error if an explicit scope flag is empty, the configured server
+/// cannot list the scope's open sessions, or the server rejects a synthetic
+/// `session-end` hook.
 pub async fn run(config: &Config, args: FinalizeSessionArgs) -> Result<()> {
+    let i18n = &config.i18n;
     let (workspace, project, finalized) = finalize(config, &args).await?;
     let agent = args.agent;
-    print_report(args, workspace, project, agent, finalized)
+    print_report(i18n, args, workspace, project, agent, finalized)
 }
 
 /// Finalizes the sessions `args` selects (open ones, plus the exact ended
@@ -64,10 +77,12 @@ pub(crate) async fn finalize(
     config: &Config,
     args: &FinalizeSessionArgs,
 ) -> Result<(String, String, Vec<String>)> {
+    super::refuse_empty_explicit(args.workspace.as_deref(), "--workspace")?;
+    super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
     let agent = args.agent;
     let (workspace, project) =
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
-    let endpoint = ServerEndpoint::from_config_resolving_auth(config).await;
+    let endpoint = ServerEndpoint::for_checkout(config).await?;
     let sessions = fetch_open_sessions(
         &endpoint,
         &workspace,
@@ -83,10 +98,22 @@ pub(crate) async fn finalize(
         return Ok((workspace, project, Vec::new()));
     }
 
-    let client = reqwest::Client::new();
+    let client = http_client();
     let fallback_cwd = effective_cwd(config)?;
     let mut finalized = Vec::with_capacity(sessions.len());
     for session in &sessions {
+        if replays_prompts(agent, args.all_owners) {
+            let cwd = session.cwd.as_deref().unwrap_or(fallback_cwd.as_str());
+            replay_prompts(
+                config,
+                &endpoint,
+                &workspace,
+                &project,
+                cwd,
+                &session.session_id,
+            )
+            .await;
+        }
         post_session_end_batch(
             &client,
             &endpoint,
@@ -98,16 +125,85 @@ pub(crate) async fn finalize(
             args.all_owners,
         )
         .await?;
+        // A different session may have started while the server handled this
+        // one. Retire only the fallback for the acknowledged session.
+        super::hook::clear_matching_session_id(&config.data_dir, agent, &session.session_id);
         finalized.push(session.session_id.clone());
     }
 
-    // Agents with hook-maintained session state (ZCode: no SessionEnd event)
-    // keep a stored id in `<data_dir>/hook-state/<agent>-session-id`; once the
-    // session is finalized server-side, the stored id must go too, or the next
-    // agent session would inherit the closed id.
-    super::hook::clear_session_id(&config.data_dir, agent);
-
     Ok((workspace, project, finalized))
+}
+
+/// Antigravity's hooks carry no prompt event. Current native hooks recover
+/// prompts from the conversation's transcript; for a session they did not
+/// (shell hooks, an older install), `agy`'s `history.jsonl` has them. Other
+/// agents capture prompts live. `--all-owners` finalizes sessions owned by
+/// other users, whose prompts this machine's history does not hold.
+fn replays_prompts(agent: AgentKind, all_owners: bool) -> bool {
+    agent == AgentKind::AntigravityCli && !all_owners
+}
+
+/// Send the session's prompts from the local transcript before its
+/// session-end, so the summary page and handoff see them. Best effort: a
+/// checkout outside the capture allowlist sends none, and any failure is a
+/// warning, leaving the session-end exactly as before.
+async fn replay_prompts(
+    config: &Config,
+    endpoint: &ServerEndpoint,
+    workspace: &str,
+    project: &str,
+    cwd: &str,
+    session_id: &str,
+) {
+    let i18n = &config.i18n;
+    if !super::hook::admits_capture_at(&config.data_dir, Path::new(cwd)) {
+        return;
+    }
+    // Current hooks capture each prompt live from the conversation's
+    // transcript; replaying `history.jsonl` too would store them twice.
+    if super::hook::antigravity_transcript_prompts_captured(&config.data_dir, session_id) {
+        return;
+    }
+    let Some(home) = super::run::native_home(config) else {
+        eprintln!(
+            "{}",
+            crate::localization::format(
+                i18n,
+                "cli-finalize-session-ai-memory-no-home-directory-session-is-finalized-without-its-prompts",
+                &[(
+                    "value0",
+                    super::run::display_session_id(session_id).to_string()
+                )]
+            )
+        );
+        return;
+    };
+    if let Err(error) = super::backfill::replay_session_prompts(
+        endpoint,
+        workspace,
+        project,
+        &home,
+        Path::new(cwd),
+        ManagedHarness::Antigravity,
+        session_id,
+    )
+    .await
+    {
+        eprintln!(
+            "{}",
+            crate::localization::format(
+                i18n,
+                "cli-finalize-session-ai-memory-could-not-replay-the-prompts-of-session-error-finalizing-without-t",
+                &[
+                    (
+                        "value0",
+                        super::run::display_session_id(session_id).to_string()
+                    ),
+                    ("value1", format!("{:#}", error))
+                ]
+            )
+        );
+    }
 }
 
 /// List open sessions for the scope + agent via the server. An unknown
@@ -157,6 +253,7 @@ async fn fetch_open_sessions(
 }
 
 fn print_report(
+    i18n: &ai_memory_core::i18n::Localizer,
     args: FinalizeSessionArgs,
     workspace: String,
     project: String,
@@ -173,19 +270,33 @@ fn print_report(
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if report.finalized.is_empty() {
         println!(
-            "No open {} sessions matched {}/{}",
-            report.agent, report.workspace, report.project
+            "{}",
+            crate::localization::format(
+                i18n,
+                "cli-finalize-session-no-open-sessions-matched",
+                &[
+                    ("value0", report.agent.to_string()),
+                    ("value1", report.workspace.to_string()),
+                    ("value2", report.project.to_string())
+                ]
+            )
         );
     } else {
         println!(
-            "Finalized {} {} session(s) for {}/{}",
-            report.finalized.len(),
-            report.agent,
-            report.workspace,
-            report.project
+            "{}",
+            crate::localization::format(
+                i18n,
+                "cli-finalize-session-finalized-session-s-for",
+                &[
+                    ("value0", format!("{}", report.finalized.len())),
+                    ("value1", report.agent.to_string()),
+                    ("value2", report.workspace.to_string()),
+                    ("value3", report.project.to_string())
+                ]
+            )
         );
         for session_id in &report.finalized {
-            println!("  - {session_id}");
+            println!("  - {}", terminal_text(session_id));
         }
     }
     Ok(())
@@ -221,7 +332,7 @@ async fn post_session_end_batch(
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        bail!("server returned {status}: {body}");
+        bail!("server returned {status}: {}", terminal_body(&body));
     }
     let ack: HookBatchAck = response
         .json()
@@ -232,6 +343,22 @@ async fn post_session_end_batch(
             "server accepted {} of 1 synthetic session-end events",
             ack.accepted
         );
+    }
+    // Batch acknowledgements also count terminal drops. Use the reported
+    // outcome when available and keep accepting the count-only legacy reply.
+    if let Some(results) = ack.results {
+        let [HookBatchResult { index: 0, outcome }] = results.as_slice() else {
+            bail!("invalid hook batch result for the synthetic session-end");
+        };
+        if !matches!(
+            outcome.as_str(),
+            "stored" | "replayed" | "resumed" | "ignored_end"
+        ) {
+            bail!(
+                "server refused the synthetic session-end ({})",
+                terminal_text(outcome)
+            );
+        }
     }
     Ok(())
 }
@@ -277,6 +404,21 @@ mod tests {
     use ai_memory_store::Store;
     use tempfile::TempDir;
 
+    #[test]
+    fn only_own_antigravity_sessions_replay_prompts() {
+        assert!(replays_prompts(AgentKind::AntigravityCli, false));
+        assert!(
+            !replays_prompts(AgentKind::AntigravityCli, true),
+            "other owners' prompts are not in this machine's history"
+        );
+        for agent in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::OpenCode] {
+            assert!(
+                !replays_prompts(agent, false),
+                "{agent:?} captures prompts live"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn selects_latest_scoped_session_for_requested_agent_by_default() {
         let tmp = TempDir::new().unwrap();
@@ -316,6 +458,7 @@ mod tests {
                     agent_kind: agent,
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -371,6 +514,7 @@ mod tests {
                     agent_kind: AgentKind::KiroCli,
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -446,6 +590,7 @@ mod tests {
                 actor_user: None,
 
                 occurred_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -545,5 +690,150 @@ mod tests {
                 ("project".to_string(), "project".to_string()),
             ]
         );
+    }
+
+    fn finalize_args(workspace: Option<&str>, project: Option<&str>) -> FinalizeSessionArgs {
+        FinalizeSessionArgs {
+            agent: AgentKind::AntigravityCli,
+            workspace: workspace.map(Into::into),
+            project: project.map(Into::into),
+            all_owners: false,
+            all: false,
+            session_id: None,
+            reopen: false,
+            json: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_retires_only_the_acknowledged_fallback_session() {
+        use std::collections::HashMap;
+        use std::fs;
+
+        use axum::extract::Query;
+        use axum::response::IntoResponse as _;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use serde_json::{Value, json};
+
+        let temp = TempDir::new().unwrap();
+        let fallback = temp.path().join("hook-state/zcode-session-id");
+        let retired = fallback.with_extension("retired");
+        fs::create_dir(fallback.parent().unwrap()).unwrap();
+        let older = SessionId::new();
+        let active = SessionId::new();
+        let refused = SessionId::new();
+        let dropped = SessionId::new();
+
+        let app = Router::new()
+            .route(
+                "/admin/open-sessions",
+                get(
+                    move |Query(query): Query<HashMap<String, String>>| async move {
+                        let sessions = if query["all"] == "true" {
+                            vec![
+                                json!({"session_id": active}),
+                                json!({"session_id": refused}),
+                            ]
+                        } else {
+                            vec![json!({"session_id": query["session_id"]})]
+                        };
+                        Json(json!({"sessions": sessions}))
+                    },
+                ),
+            )
+            .route(
+                "/hook/batch",
+                post(move |Json(items): Json<Vec<Value>>| async move {
+                    let session = &items[0]["body"]["session_id"];
+                    if *session == refused.to_string() {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else if *session == dropped.to_string() {
+                        Json(json!({
+                            "accepted": 1,
+                            "results": [{"index": 0, "outcome": "dropped_policy"}]
+                        }))
+                        .into_response()
+                    } else if *session == active.to_string() {
+                        Json(json!({
+                            "accepted": 1,
+                            "results": [{"index": 0, "outcome": "stored"}]
+                        }))
+                        .into_response()
+                    } else {
+                        Json(json!({"accepted": 1})).into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = Config {
+            data_dir: temp.path().to_path_buf(),
+            server_url,
+            ..Config::default()
+        };
+        let mut args = finalize_args(Some("workspace"), Some("project"));
+        args.agent = AgentKind::Zcode;
+        args.session_id = Some(older);
+
+        fs::write(&fallback, active.to_string()).unwrap();
+        let (_, _, finalized) = finalize(&config, &args).await.unwrap();
+        assert_eq!(finalized, vec![older.to_string()]);
+        assert_eq!(fs::read_to_string(&fallback).unwrap(), active.to_string());
+        assert!(!retired.exists());
+
+        fs::write(&fallback, refused.to_string()).unwrap();
+        args.session_id = Some(refused);
+        let error = finalize(&config, &args).await.unwrap_err();
+        assert!(error.to_string().contains("503"), "{error:#}");
+        assert_eq!(fs::read_to_string(&fallback).unwrap(), refused.to_string());
+        assert!(!retired.exists());
+
+        fs::write(&fallback, dropped.to_string()).unwrap();
+        args.session_id = Some(dropped);
+        let result = finalize(&config, &args).await;
+        assert_eq!(
+            fs::read_to_string(&fallback).expect("a discarded end must keep the fallback ID"),
+            dropped.to_string()
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("dropped_policy"), "{error:#}");
+        assert!(!retired.exists());
+
+        fs::write(&fallback, active.to_string()).unwrap();
+        args.session_id = None;
+        args.all = true;
+        let error = finalize(&config, &args).await.unwrap_err();
+        assert!(error.to_string().contains("503"), "{error:#}");
+        assert_eq!(fs::read_to_string(&retired).unwrap(), active.to_string());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_empty_workspace_is_refused_before_server_or_scope_work() {
+        for empty in ["", " \t "] {
+            let error = finalize(&Config::default(), &finalize_args(Some(empty), None))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("--workspace was passed empty"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_project_is_refused_before_server_or_scope_work() {
+        for empty in ["", " \t "] {
+            let error = finalize(&Config::default(), &finalize_args(None, Some(empty)))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("--project was passed empty"),
+                "unexpected error: {error}"
+            );
+        }
     }
 }

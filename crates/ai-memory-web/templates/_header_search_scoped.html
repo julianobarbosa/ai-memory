@@ -1,0 +1,11 @@
+<form action="search" method="get" class="topbar-search">
+  <input type="hidden" name="workspace" value="{{ workspace }}">
+  <input type="hidden" name="project" value="{{ project }}">
+  <label for="header-search" class="sr-only">{{ i18n.text("web-search-pages-in") }} {{ workspace }}/{{ project }}</label>
+  <input
+    id="header-search"
+    name="q"
+    type="search"
+    placeholder="{{ i18n.two("web-search-value0-value1", workspace, project) }}"
+  ><span aria-hidden="true">{% include "_icon_search.html" %}</span>
+</form>

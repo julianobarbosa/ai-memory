@@ -5,8 +5,8 @@
 //! pieces of state:
 //!
 //! 1. The per-agent lifecycle-hook event lists ai-memory wires up
-//!    (Claude/Grok share `CLAUDE_CODE_EVENTS`; Codex, Cursor, Gemini,
-//!    and Antigravity define their own profiles) — kept in sync between
+//!    (`CLAUDE_CODE_EVENTS`; Grok's own `GROK_EVENTS`; Codex, Cursor,
+//!    Gemini, and Antigravity define their own profiles) — kept in sync between
 //!    hook-bundle generation (setup-agent) and config rendering
 //!    (install-hooks).
 //! 2. The optional `Authorization: Bearer <token>` header used by
@@ -21,6 +21,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use ai_memory_hooks::capture_policy;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
@@ -29,17 +30,32 @@ use crate::commands::path_util::strip_windows_verbatim_prefix;
 /// Claude Code lifecycle events ai-memory hooks. Each pair is
 /// `(event-name-in-Claude-Code-settings, POSIX hook-script-filename)`.
 ///
+/// `PostToolUse` fires only when a tool succeeds; `PostToolUseFailure` fires
+/// when it fails (<https://code.claude.com/docs/en/hooks>). Without the second
+/// entry every failed command, build and test run was invisible. It reuses the
+/// post-tool-use script: the server aliases the event and reads the outcome
+/// from the payload.
+///
+/// `StopFailure` runs instead of `Stop` when an API error (a rate limit, an
+/// exhausted balance, an overloaded server) ends the turn (same page, since
+/// v2.1.78), so without it such a turn had no end in the record. It reuses
+/// the stop script the same way, and the server reads the error from the
+/// payload.
+///
 /// Adding a hook event means updating this list AND adding the matching `.sh`
-/// and `.ps1` files under the agents that use this profile (`claude-code` and
-/// `grok`). Agents with different vocabularies keep their own event arrays
-/// below. The install-hooks parity test fails if a bundle drifts.
-pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 9] = [
+/// and `.ps1` files under `hooks/claude-code/` (a reused script like
+/// post-tool-use needs no new file). Agents with different vocabularies keep
+/// their own event arrays below. The install-hooks parity test fails if a
+/// bundle drifts.
+pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 11] = [
     ("SessionStart", "session-start.sh"),
     ("UserPromptSubmit", "user-prompt-submit.sh"),
     ("PreToolUse", "pre-tool-use.sh"),
     ("PostToolUse", "post-tool-use.sh"),
+    ("PostToolUseFailure", "post-tool-use.sh"),
     ("PreCompact", "pre-compact.sh"),
     ("Stop", "stop.sh"),
+    ("StopFailure", "stop.sh"),
     ("SessionEnd", "session-end.sh"),
     // Subagent boundaries — let the server seed/forget a subagent session id so
     // `drop_subagent_captures` can drop the whole nested session (Claude Code +
@@ -48,12 +64,38 @@ pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 9] = [
     ("SubagentStop", "subagent-stop.sh"),
 ];
 
-/// Kimi Code lifecycle events ai-memory hooks. Claude Code's 9-event
-/// vocabulary (`CLAUDE_CODE_EVENTS`) plus `PostToolUseFailure`: Kimi Code
-/// fires `PostToolUse` on successful calls only and reports failures
-/// separately. The failure entry reuses the post-tool-use script — the
-/// server aliases `PostToolUseFailure` to `PostToolUse` and reads the
-/// outcome from the payload.
+/// Grok Build CLI: Claude Code's JSON shape and the nine events Grok is known
+/// to fire. `PostToolUseFailure` waits until Grok's vocabulary is verified.
+/// Its script bundle is `hooks/grok/`.
+pub(crate) const GROK_EVENTS: [(&str, &str); 9] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+    ("SubagentStart", "subagent-start.sh"),
+    ("SubagentStop", "subagent-stop.sh"),
+];
+
+/// Claude Code otherwise gives SessionEnd hooks a 1.5-second shared budget.
+/// A settings-file timeout raises that budget (up to Claude's 60-second cap),
+/// leaving room for a slow local spool fsync without making other hooks wait.
+pub(crate) const CLAUDE_SESSION_END_TIMEOUT_SECS: u64 = 15;
+
+/// Kimi Code lifecycle events ai-memory hooks: Claude Code's events
+/// (`CLAUDE_CODE_EVENTS`), `PostToolUseFailure` and `StopFailure` included,
+/// plus `Interrupt`. Kimi Code fires `PostToolUse` on successful calls only
+/// and reports failures separately. The failure entry reuses the
+/// post-tool-use script: the server aliases `PostToolUseFailure` to
+/// `PostToolUse` and reads the outcome from the payload.
+///
+/// `StopFailure` (an error ended the turn, `error_type` and `error_message`)
+/// and `Interrupt` (the user cut it short, with a `reason`) fire in place of
+/// `Stop` (<https://github.com/MoonshotAI/kimi-code/blob/6a8493df3e1d796a63f7c7ca0de76c1e690cd943/docs/en/customization/hooks.md#L129-L130>),
+/// so both reuse the stop script and the server reads which it was from the
+/// payload.
 ///
 /// Kimi Code wires hooks as `[[hooks]]` entries in
 /// `$KIMI_CODE_HOME/config.toml` (TOML) instead of a JSON settings file,
@@ -64,7 +106,33 @@ pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 9] = [
 /// `.sh` and `.ps1` files under `hooks/kimi-code/` (a reused script like
 /// post-tool-use needs no new file). The install-hooks parity test fails
 /// if the bundle drifts.
-pub(crate) const KIMI_CODE_EVENTS: [(&str, &str); 10] = [
+pub(crate) const KIMI_CODE_EVENTS: [(&str, &str); 12] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PostToolUseFailure", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("StopFailure", "stop.sh"),
+    ("Interrupt", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+    ("SubagentStart", "subagent-start.sh"),
+    ("SubagentStop", "subagent-stop.sh"),
+];
+
+/// GitHub Copilot CLI's lifecycle events, configured with PascalCase event
+/// names so the payload comes in the Claude Code/VS-Code-compatible shape
+/// (`session_id`, `cwd`, `tool_name`, `tool_input`, `tool_result`) instead of
+/// its native camelCase one — this lets it free-ride on the same key-based
+/// payload extraction as Claude Code/Codex/Zcode (see `tool_observation_metadata`
+/// in `capture_policy.rs`) rather than needing a dedicated parser (#1040).
+/// Same vocabulary as `KIMI_CODE_EVENTS` and `CLAUDE_CODE_EVENTS`, including
+/// `PostToolUseFailure`, which Copilot (per
+/// <https://docs.github.com/en/copilot/reference/hooks-configuration>) fires
+/// instead of `PostToolUse` when a tool call errors — the server already
+/// aliases it to `PostToolUse` (`HookEvent::parse`), so it reuses that script.
+pub(crate) const COPILOT_CLI_EVENTS: [(&str, &str); 10] = [
     ("SessionStart", "session-start.sh"),
     ("UserPromptSubmit", "user-prompt-submit.sh"),
     ("PreToolUse", "pre-tool-use.sh"),
@@ -76,6 +144,168 @@ pub(crate) const KIMI_CODE_EVENTS: [(&str, &str); 10] = [
     ("SubagentStart", "subagent-start.sh"),
     ("SubagentStop", "subagent-stop.sh"),
 ];
+
+/// Factory Droid CLI lifecycle events ai-memory hooks (#1240). Each pair is
+/// `(event-name-in-~/.factory/hooks.json, native hook-event script stem)`;
+/// Droid has no script bundle, so the `.sh` name only carries the event
+/// token the native command is rendered with.
+///
+/// Droid's documented vocabulary is Claude Code's minus `SubagentStart`
+/// (0.240.0). `SubagentStop` is left out with it: without the start
+/// boundary there is no subagent session to forget, and its payload
+/// (`task_name`, `task_result`) is not Claude's. `Notification` carries no
+/// capture. Droid fires a real `SessionEnd`, so no `finalize-session` step is
+/// needed.
+pub(crate) const DROID_EVENTS: [(&str, &str); 7] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+];
+
+/// Meta Muse Code lifecycle events ai-memory hooks. Each pair is
+/// `(event-name-in-settings.json, native hook-event script stem)`; Muse has
+/// no script bundle, so the `.sh` name only carries the event token the
+/// native command is rendered with.
+///
+/// Claude Code's vocabulary plus `PostToolUseFailure`, which Muse fires
+/// instead of `PostToolUse` when a tool fails (the server aliases it to
+/// `post-tool-use` and reads the outcome from `error`). `SubagentStart` and
+/// `SubagentStop` are left out: Muse Code 1.4.7 fires them for its built-in
+/// reminder observers on every turn, each under its own session id, so wiring
+/// them would open several empty sessions per prompt. Muse fires a real
+/// `SessionEnd`, so no `finalize-session` step is needed.
+pub(crate) const MUSE_EVENTS: [(&str, &str); 8] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PostToolUseFailure", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+];
+
+/// Tencent CodeBuddy Code lifecycle events ai-memory hooks (#1299). Each pair
+/// is `(event-name-in-~/.codebuddy/settings.json, native hook-event script
+/// stem)`; CodeBuddy has no script bundle, so the `.sh` name only carries the
+/// event token the native command is rendered with.
+///
+/// The reporter's mapping on v2.164–v2.167: Claude Code's vocabulary minus
+/// the subagent events. `PostToolUseFailure` is not in that mapping.
+/// `SessionEnd` is wired for the interactive exit; headless `codebuddy -p`
+/// is a separate follow-up.
+pub(crate) const CODEBUDDY_EVENTS: [(&str, &str); 7] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+];
+
+/// Tencent WorkBuddy lifecycle events ai-memory hooks. Each pair is
+/// `(event-name-in-~/.workbuddy/settings.json, native hook-event script
+/// stem)`; WorkBuddy has no script bundle, so the `.sh` name only carries the
+/// event token the native command is rendered with.
+///
+/// WorkBuddy takes CodeBuddy's Claude Code-shaped hook contract, but it fires
+/// no `SessionEnd` event, so unlike [`CODEBUDDY_EVENTS`] that event is not
+/// wired and a finished session closes with
+/// `ai-memory finalize-session --agent workbuddy`.
+pub(crate) const WORKBUDDY_EVENTS: [(&str, &str); 6] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+];
+
+/// Qoder CLI/IDE events used for capture and handoff delivery. Qoder exposes
+/// additional policy and notification events that do not carry memory data.
+pub(crate) const QODER_EVENTS: [(&str, &str); 8] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PostToolUseFailure", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+];
+
+/// IBM Bob IDE's common lifecycle vocabulary. Bob Shell also supports these
+/// five events; its additional compaction events are intentionally omitted so
+/// one global settings file remains valid in both products. Bob has no
+/// `SessionEnd`, and `Stop` is an agent-turn boundary rather than a reliable
+/// process-exit boundary.
+pub(crate) const IBM_BOB_EVENTS: [(&str, &str); 5] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("Stop", "stop.sh"),
+];
+
+/// DeepSeek Harness (DSH) lifecycle events ai-memory hooks. Each pair is
+/// `(event-name-in-the-Claude-Code-hooks.json, POSIX hook-script-filename)`.
+///
+/// DSH has no native hook protocol: capture runs through the official
+/// `@deepseek-ai/dsh-hooks-claude-code` bridge, which consumes a Claude Code
+/// `hooks.json` and delivers exactly these seven events — `PreCompact` and
+/// `SessionEnd` are not delivered, and `SessionStart` runs detached, so the
+/// bundle never fetches a handoff and finished sessions close with
+/// `ai-memory finalize-session --agent dsh`. Adding a hook event means
+/// updating this list AND adding the matching `.sh` and `.ps1` files under
+/// `hooks/dsh/`; the install-hooks parity test fails if the bundle drifts.
+pub(crate) const DSH_EVENTS: [(&str, &str); 7] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("Stop", "stop.sh"),
+    ("SubagentStart", "subagent-start.sh"),
+    ("SubagentStop", "subagent-stop.sh"),
+];
+
+/// Qwen Code lifecycle events ai-memory hooks. Each pair is
+/// `(event-name-in-~/.qwen/settings.json, native hook-event script stem)`;
+/// Qwen has no script bundle, so the `.sh` name only carries the event
+/// token the native command is rendered with.
+///
+/// Qwen Code's hook vocabulary is Claude Code's plus `PostToolUseFailure`
+/// (<https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/>).
+/// `PostToolUseFailure` fires instead of `PostToolUse` when a tool throws
+/// and is aliased to `post-tool-use`. `StopFailure` fires instead of `Stop`
+/// when an API error or loop detection ends the turn
+/// (<https://github.com/QwenLM/qwen-code/blob/f35dde84157f992bc324c0a3f59b1119344a683d/docs/users/features/hooks.md#L1020-L1034>)
+/// and runs `stop` the same way. Subagent events are included: Qwen
+/// documents `SubagentStart`/`SubagentStop` for user-spawned agents
+/// (`Bash`, `Explorer`, `Plan`). Qwen fires a real `SessionEnd`, so no
+/// `finalize-session` step is needed.
+pub(crate) const QWEN_CODE_EVENTS: [(&str, &str); 11] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PostToolUseFailure", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("StopFailure", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+    ("SubagentStart", "subagent-start.sh"),
+    ("SubagentStop", "subagent-stop.sh"),
+];
+
+/// Seconds Muse waits for one ai-memory hook. Muse reads `timeout` in
+/// seconds, like the Claude Code plugins it loads. The capture POST is
+/// fire-and-forget; `SessionStart` also fetches a handoff.
+pub(crate) const MUSE_HOOK_TIMEOUT_SECS: u64 = 30;
 
 /// Kiro CLI v2-engine lifecycle events. Each pair is
 /// `(trigger-name-in-agent-config, POSIX hook-script-filename)`.
@@ -155,6 +385,100 @@ pub(crate) fn bearer_header_value(token: Option<&str>) -> Option<String> {
     token.map(|t| format!("Bearer {t}"))
 }
 
+/// The marker a masked secret shows in place of its value.
+pub(crate) const SECRET_MASK: &str = "[REDACTED]";
+
+/// Mask a secret for display: a short recognizable prefix of a long,
+/// high-entropy value, then [`SECRET_MASK`], so a credential printed in a
+/// preview, a fallback snippet, a parse error or a profile listing cannot be
+/// read back out of the terminal scrollback, a CI log or an agent transcript.
+///
+/// The person running the command already holds the value; the preview keeps
+/// its shape (it stays valid JSON/TOML/YAML) but no longer carries the live
+/// token. A short value shows nothing but the marker — there is no safe prefix
+/// of it to reveal.
+#[must_use]
+pub(crate) fn mask_secret(secret: &str) -> String {
+    // 12 is the minimum credential length ai-memory mints or accepts; below it
+    // a 4-character prefix is too much of the whole to reveal.
+    if secret.chars().count() < 12 {
+        SECRET_MASK.to_string()
+    } else {
+        let prefix: String = secret.chars().take(4).collect();
+        format!("{prefix}...{SECRET_MASK}")
+    }
+}
+
+/// Replace a URL's `user:password@` userinfo with [`SECRET_MASK`], so a
+/// credential embedded in a server-profile URL is not printed in a listing or
+/// echoed back in a validation error (GHSA-6pmr-q79m-87vp item 4). Works
+/// lexically — the userinfo is the span between `://` and the `@` that precedes
+/// the host — so it also strips the userinfo from a string that does not parse
+/// as a URL (the raw value an "is not a URL" error quotes). A URL with no
+/// userinfo is returned unchanged.
+#[must_use]
+pub(crate) fn mask_url_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_owned();
+    };
+    let authority_start = scheme_end + "://".len();
+    let rest = &url[authority_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    // Only the last `@` separates userinfo from host; a password may contain
+    // an escaped `@`, but the host never does.
+    match authority.rfind('@') {
+        Some(at) => format!(
+            "{}{SECRET_MASK}@{}",
+            &url[..authority_start],
+            &rest[at + 1..]
+        ),
+        None => url.to_owned(),
+    }
+}
+
+/// Redact credential values a configuration *parse error* echoes back from the
+/// offending source line (GHSA-6pmr-q79m-87vp item 3). A TOML syntax error on a
+/// line that holds `bearer_token = "…"` repeats that whole line, so the secret
+/// lands on the terminal; this keeps the key, the assignment and the error's
+/// shape and masks only the value. Also masks `user:password@` userinfo in any
+/// URL the text echoes (a bad `servers.toml` line, a profile URL).
+///
+/// Deliberately narrow — it only rewrites a known credential key's assignment
+/// or a URL's userinfo, never ordinary error prose — so it is safe to run over
+/// every failure report. Values below the assignment key stay; only the value
+/// to end of line is masked, which matches how a parser quotes the line.
+#[must_use]
+pub(crate) fn redact_config_echo(text: &str) -> String {
+    use std::sync::OnceLock;
+    static SECRET_ASSIGNMENT: OnceLock<regex::Regex> = OnceLock::new();
+    static URL_USERINFO: OnceLock<regex::Regex> = OnceLock::new();
+    let assignment = SECRET_ASSIGNMENT.get_or_init(|| {
+        // A credential key as a whole word (`\b` both sides, so `token_count`
+        // or `secrets_dir` is untouched), then a TOML `=` assignment, or a
+        // `:` assignment whose value opens with a quote (YAML) — the quote is
+        // consumed into `pre` (the `regex` crate has no look-ahead), which
+        // keeps ordinary error prose such as `invalid token: expired` out. The
+        // value runs to end of line, matching how a parser quotes the line.
+        regex::Regex::new(
+            r#"(?im)(?P<pre>\b(?:bearer_token|auth_token|access_token|api_key|apikey|password|passwd|secret|token)\b[ \t]*(?:=[ \t]*|:[ \t]*["']))(?P<val>\S.*)$"#,
+        )
+        .expect("config-echo secret-assignment pattern compiles")
+    });
+    let userinfo = URL_USERINFO.get_or_init(|| {
+        regex::Regex::new(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)(?P<userinfo>[^/@\s]+)@")
+            .expect("config-echo url-userinfo pattern compiles")
+    });
+    let masked = assignment.replace_all(text, |caps: &regex::Captures<'_>| {
+        format!("{}{SECRET_MASK}", &caps["pre"])
+    });
+    userinfo
+        .replace_all(&masked, |caps: &regex::Captures<'_>| {
+            format!("{}{SECRET_MASK}@", &caps["scheme"])
+        })
+        .into_owned()
+}
+
 /// Emit a TypeScript string literal containing `s`. Escapes
 /// backslashes, double quotes, and common control characters. This is
 /// sufficient for URL, auth-token, and path strings embedded into
@@ -214,14 +538,41 @@ const CAPTURE_MAX_PATTERN_CHARS = 1024;
 const CAPTURE_MAX_PATH_CHARS = 4096;
 const CAPTURE_MAX_CANDIDATES = 32;
 const CAPTURE_MAX_WORK = 1000000;
+const CAPTURE_MAX_SHELL_NESTING = 4;
 const CAPTURE_MAX_CALL_ID_CHARS = 128;
+// Generated from `capture_policy.rs` (`FILE_TOOL_NAMES` and its siblings, `MAX_SHELL_COMMAND_CHARS`) so the two front doors cannot drift; never edit them here.
+const CAPTURE_FILE_TOOLS: string[] = __AI_MEMORY_FILE_TOOLS__;
+const CAPTURE_SEARCH_TOOLS: string[] = __AI_MEMORY_SEARCH_TOOLS__;
+const CAPTURE_NON_FILE_TOOLS: string[] = __AI_MEMORY_NON_FILE_TOOLS__;
+const CAPTURE_INLINE_CODE_TOOLS: string[] = __AI_MEMORY_INLINE_CODE_TOOLS__;
+const CAPTURE_OUTPUT_READER_TOOLS: string[] = __AI_MEMORY_OUTPUT_READER_TOOLS__;
+const CAPTURE_OMP_PATH_TOOLS: string[] = __AI_MEMORY_OMP_PATH_TOOLS__;
+const CAPTURE_MAX_COMMAND_CHARS = __AI_MEMORY_MAX_COMMAND_CHARS__;
+// Longest checkout-relative path the file index keeps; generated from `ai_memory_core::FILE_PATH_MAX_CHARS`.
+const CAPTURE_FILE_PATH_MAX_CHARS = __AI_MEMORY_FILE_PATH_MAX_CHARS__;
+// Bounds on the other markers one call may make the policy read; mirror `capture_lookup_locations` and `foreign_capture_decision`.
+const CAPTURE_MAX_LOOKUP_LOCATIONS = 4096;
+const CAPTURE_MAX_FOREIGN_MARKERS = 16;
+const CAPTURE_MAX_GLOB_DIRECTORIES = 256;
+const CAPTURE_MAX_GLOB_ENTRIES = 32768;
+const CAPTURE_MAX_GLOB_MS = 50;
+const CAPTURE_MAX_LOOKUP_PROBES = 16384;
+// The clock the walk and lookup budget reads; a test stands in a slow filesystem with it.
+let captureNow: () => number = Date.now;
+// Readings of one glob whose `..` follows a `**`, and words of one brace expansion; mirror `MAX_GLOBSTAR_READINGS` and `MAX_BRACE_ALTERNATIVES`.
+const CAPTURE_MAX_GLOBSTAR_READINGS = 16;
+const CAPTURE_MAX_BRACE_ALTERNATIVES = 64;
+// macOS's default filesystem ignores case and Unicode composition, so `NOTES/X.md` reads `notes/x.md`; mirrors `fold_case`.
+let captureFoldCase = typeof process !== "undefined" && process.platform === "darwin";
+// A path as a case-folding host compares it: NFC, then the full lowercase mapping; mirrors `fold_path`.
+function captureFold(path: string): string { return captureFoldCase ? path.normalize("NFC").toLowerCase() : path; }
 
 type CaptureDisposition = "keep" | "drop" | "metadata-only";
 type CaptureProtocol = { version: 1; disposition: CaptureDisposition; policy_state: "inactive" | "active" | "invalid"; tool_family: "file" | "search-list" | "non-file" | "unknown"; path_count: number; extraction_state: "not-applicable" | "extracted" | "missing-or-malformed" | "unsupported-schema" };
 
-type CaptureConfig = { state: "inactive" | "active" | "invalid"; patterns: { path: string; windows: boolean; directory?: string; prefix: string }[]; base: string; windowsHost: boolean };
+type CaptureConfig = { state: "inactive" | "active" | "invalid"; patterns: { path: string; windows: boolean; directory?: string; prefix: string }[]; base: string; windowsHost: boolean; root?: string };
 function readFileSync(path: string, encoding?: "utf8"): any { if (encoding) return readMarkerText(path, encoding); const fd = openSync(path, "r"); try { const bytes = Buffer.allocUnsafe(CAPTURE_MARKER_MAX_BYTES + 1); const count = readSync(fd, bytes, 0, bytes.length, 0); if (count > CAPTURE_MARKER_MAX_BYTES) throw new Error("marker too large"); const result = bytes.subarray(0, count); new TextDecoder("utf-8", { fatal: true }).decode(result); return result; } finally { closeSync(fd); } }
-function captureTrimComment(line: string): string { let quote = ""; let escaped = false; for (let i = 0; i < line.length; i++) { const c = line[i]; if (escaped) { escaped = false; continue; } if (c === "\\" && quote === '"') { escaped = true; continue; } if ((c === '"' || c === "'") && (!quote || quote === c)) quote = quote ? "" : c; else if (c === "#" && !quote) { line = line.slice(0, i); break; } } if (line.trimStart().startsWith("[") && !/^\s*\[[^\]]+\]\s*$/.test(line)) throw new Error("invalid table header"); if (quote) throw new Error("unterminated string"); return line; }
+function captureTrimComment(line: string): string { let quote = ""; let escaped = false; for (let i = 0; i < line.length; i++) { const c = line[i]; if (escaped) { escaped = false; continue; } if (c === "\\" && quote === '"') { escaped = true; continue; } if ((c === '"' || c === "'") && (!quote || quote === c)) quote = quote ? "" : c; else if (c === "#" && !quote) { line = line.slice(0, i); break; } } if (quote) throw new Error("unterminated string"); return line; }
 // `windowsHost` is omitted for self-determining callers (the cwd/marker base,
 // and ignore_paths patterns, which are allowed an explicit UNC/drive form
 // regardless of host). It is passed explicitly, from the already-resolved
@@ -230,50 +581,105 @@ function captureTrimComment(line: string): string { let quote = ""; let escaped 
 // root, and must collapse before flavor detection or it escapes every POSIX
 // `ignore_paths` pattern via a flavor mismatch (GHSA-vh98).
 function captureNormalize(path: string, windowsHost?: boolean): { path: string; windows: boolean } | undefined { const raw = windowsHost === false && path.startsWith("//") ? `/${path.replace(/^\/+/, "")}` : path; const p = raw.replace(/\\/g, "/"); let root: string; let tail: string[]; if (p.startsWith("//")) { const x = p.slice(2).split("/").filter(Boolean); if (x.length < 2) return undefined; root = `//${x.shift()}/${x.shift()}`; tail = x; } else if (/^[A-Za-z]:\//.test(p)) { root = `${p[0].toUpperCase()}:/`; tail = p.slice(3).split("/"); } else if (p.startsWith("/")) { root = "/"; tail = p.slice(1).split("/"); } else return undefined; const out: string[] = []; for (const x of tail) { if (!x || x === ".") continue; if (x === "..") out.pop(); else out.push(x); } return { path: root + (out.length ? (root.endsWith("/") ? "" : "/") + out.join("/") : ""), windows: root !== "/" }; }
+// Every reading of a glob whose `..` steps back over a `**`, which matches no directory as well as many: the `..` then steps back from the segment before it, or the `**` stays; a directory segment an older bash can expand to `..` is read as `..` too. Undefined when the path is not usable, false past CAPTURE_MAX_GLOBSTAR_READINGS; mirrors `normalize_readings`.
+function captureReadings(path: string, windowsHost?: boolean): { path: string; windows: boolean }[] | undefined | false { const raw = windowsHost === false && path.startsWith("//") ? `/${path.replace(/^\/+/, "")}` : path; const p = raw.replace(/\\/g, "/"); let root: string; let tail: string[]; if (p.startsWith("//")) { const x = p.slice(2).split("/").filter(Boolean); if (x.length < 2) return undefined; root = `//${x.shift()}/${x.shift()}`; tail = x; } else if (/^[A-Za-z]:\//.test(p)) { root = `${p[0].toUpperCase()}:/`; tail = p.slice(3).split("/"); } else if (p.startsWith("/")) { root = "/"; tail = p.slice(1).split("/"); } else return undefined; let readings: string[][] = [[]]; let overflow = false; const segments = tail.filter((x) => x && x !== "."); segments.forEach((x, index) => { const parent = index + 1 < segments.length && x !== ".." && captureCouldNameParent(x); if (!parent && x !== "..") { for (const parts of readings) parts.push(x); return; } const next: string[][] = []; const push = (parts: string[]) => { if (!next.some((other) => other.length === parts.length && other.every((part, i) => part === parts[i]))) next.push(parts); }; for (const parts of readings) { if (parent) push(parts.slice(0, -1)); if (x !== "..") push([...parts, x]); else if (parts.length && parts[parts.length - 1].includes("**")) { push(parts.slice(0, -2)); push(parts); } else push(parts.slice(0, -1)); } if (next.length > CAPTURE_MAX_GLOBSTAR_READINGS) overflow = true; readings = next; }); if (overflow) return false; return readings.map((out) => ({ path: root + (out.length ? (root.endsWith("/") ? "" : "/") + out.join("/") : ""), windows: root !== "/" })); }
+// Whether a glob segment can match `..` where a leading-dot pattern matches the `.` and `..` entries (bash before 5.2): `.` then `*`, `?`, a class admitting `.` (`[[:punct:]]` too) or an extglob group with an alternative matching `.` (`.@(.)`, `.!(x)`); mirrors `could_name_parent`.
+function captureCouldNameParent(segment: string): boolean { if (!segment.startsWith(".")) return false; const rest = [...segment.slice(1)]; return /[*?\[(]/.test(segment.slice(1)) && captureClassGlob(rest, ["."]); }
+// A one-segment glob over `*`, `?`, `[…]` classes (`!`/`^` negates, ranges, a leading `]` is a member, `[:name:]`, `[=c=]`, `[.c.]`) and extglob groups (`@(…)`, `?(…)`, `*(…)`, `+(…)`, `!(…)`) matched against a short `text`; an unclosed `[` or `(` is literal. Mirrors `class_glob_matches`.
+function captureClassGlob(pattern: string[], text: string[]): boolean { if (!pattern.length) return !text.length; const head = pattern[0]; if ("@?*+!".includes(head) && pattern[1] === "(") { let depth = 0; let close = -1; for (let i = 1; i < pattern.length; i++) { if (pattern[i] === "(") depth++; else if (pattern[i] === ")" && --depth === 0) { close = i; break; } } if (close >= 0) { const alternatives: string[][] = []; let start = 2; depth = 0; for (let i = 2; i < close; i++) { if (pattern[i] === "(") depth++; else if (pattern[i] === ")") depth = Math.max(depth - 1, 0); else if (pattern[i] === "|" && depth === 0) { alternatives.push(pattern.slice(start, i)); start = i + 1; } } alternatives.push(pattern.slice(start, close)); const once = (t: string[]) => alternatives.some((alternative) => captureClassGlob(alternative, t)); const repeated = (t: string[]): boolean => { for (let split = 1; split <= t.length; split++) if (once(t.slice(0, split)) && (split === t.length || repeated(t.slice(split)))) return true; return false; }; const group = (t: string[]) => head === "@" ? once(t) : head === "?" ? !t.length || once(t) : head === "*" ? !t.length || repeated(t) : head === "+" ? repeated(t) : !once(t); for (let split = 0; split <= text.length; split++) if (group(text.slice(0, split)) && captureClassGlob(pattern.slice(close + 1), text.slice(split))) return true; return false; } } if (head === "*") { for (let skip = 0; skip <= text.length; skip++) if (captureClassGlob(pattern.slice(1), text.slice(skip))) return true; return false; } if (head === "?") return text.length > 0 && captureClassGlob(pattern.slice(1), text.slice(1)); if (head === "[") { const negated = pattern[1] === "!" || pattern[1] === "^"; const start = negated ? 2 : 1; const members: ((c: string) => boolean)[] = []; let i = start; if (pattern[i] === "]") { members.push((c) => c === "]"); i++; } let closed = false; while (i < pattern.length) { const c = pattern[i]; if (c === "]") { closed = true; break; } if (c === "[" && (pattern[i + 1] === ":" || pattern[i + 1] === "=" || pattern[i + 1] === ".")) { const kind = pattern[i + 1]; let end = -1; for (let at = i + 2; at + 1 < pattern.length; at++) if (pattern[at] === kind && pattern[at + 1] === "]") { end = at; break; } if (end >= 0) { const name = pattern.slice(i + 2, end).join(""); members.push(kind === ":" ? (x) => captureNamedClass(name, x) : (x) => [...name].length !== 1 || name === x); i = end + 2; continue; } members.push((x) => x === "["); i++; continue; } if (pattern[i + 1] === "-" && pattern[i + 2] !== undefined && pattern[i + 2] !== "]") { const low = c; const high = pattern[i + 2]; members.push((x) => low <= x && x <= high); i += 3; continue; } members.push((x) => x === c); i++; } if (!closed) return text[0] === "[" && captureClassGlob(pattern.slice(1), text.slice(1)); if (!text.length) return false; const found = members.some((member) => member(text[0])); return found !== negated && captureClassGlob(pattern.slice(i + 1), text.slice(1)); } return text[0] === head && captureClassGlob(pattern.slice(1), text.slice(1)); }
+// Whether the POSIX class `[:name:]` admits `c`; an unknown class may admit anything. Mirrors `ClassMember::admits`.
+function captureNamedClass(name: string, c: string): boolean { const code = c.codePointAt(0)!; const ascii = code < 128; switch (name) { case "alnum": return /[\p{L}\p{N}]/u.test(c); case "alpha": return /\p{L}/u.test(c); case "blank": return c === " " || c === "\t"; case "cntrl": return /\p{Cc}/u.test(c); case "digit": return /[0-9]/.test(c); case "lower": return /\p{Ll}/u.test(c); case "space": return /\s/.test(c); case "upper": return /\p{Lu}/u.test(c); case "word": return /[\p{L}\p{N}_]/u.test(c); case "xdigit": return /[0-9A-Fa-f]/.test(c); case "punct": return ascii && /[!-\/:-@\[-`{-~]/.test(c); case "graph": return code > 32 && code < 127; case "print": return code >= 32 && code < 127; case "ascii": return ascii; default: return true; } }
 function captureJoin(base: string, child: string): string { if (/^[^A-Za-z]?:|^[A-Za-z]:[^/\\]/.test(child)) return child; return `${base.replace(/[\\/]+$/, "")}/${child}`; }
+// Under a Windows host, every absolute path Windows can open for `path` from `base`, `/`-separated with its `.` and `..` still in place: the `\\?\`, `\\.\` and `\??\` prefixes and the local administrative share (`\\localhost\C$`) name the drive or share (any other device is no path), Git Bash/MSYS2/Cygwin `/c/x` and `/cygdrive/c/x` are `C:/x`, any other rooted path is on the base's drive or share, and each segment loses an alternate data stream suffix and its trailing dots and spaces. A native tool reads `/c/x` and `/cygdrive/c/x` from the root of the base's drive instead, so those give that path too. Undefined when it is not usable; mirrors `windows_spellings`.
+function captureWindowsSpellings(path: string, base: string): string[] | undefined { if (/^[\x00-\x7f]:/.test(path) && !/^[A-Za-z]:[\\/]/.test(path)) return undefined; const b = captureNormalize(base)?.path ?? ""; let p = path.replace(/\\/g, "/"); let alternate: string | undefined; if (/^(?:\/\/[?.]\/|\/\?\?\/)/.test(p)) { const rest = p.slice(4); if (/^unc\//i.test(rest)) p = `//${rest.slice(4)}`; else if (/^[A-Za-z]:/.test(rest)) p = rest; else return undefined; } if (/^[A-Za-z]:$/.test(p)) p += "/"; if (p.startsWith("//")) { const [server = "", share = "", ...rest] = p.slice(2).split("/"); if ((/^localhost$/i.test(server) || server === "127.0.0.1") && /^[A-Za-z]\$$/.test(share)) p = `${share[0]}:/${rest.join("/")}`; } else if (p.startsWith("/")) { const forward = path.startsWith("/"); const [first, ...after] = p.slice(1).split("/"); const driveRoot = /^[A-Za-z]:/.test(b) ? b.slice(0, 2) : /^\/\/[^/]+\/[^/]+/.exec(b)?.[0]; if (driveRoot === undefined) return undefined; const native = driveRoot + p; if (forward && /^[A-Za-z]$/.test(first)) { p = `${first.toUpperCase()}:/${after.join("/")}`; alternate = native; } else if (forward && first.toLowerCase() === "cygdrive" && /^[A-Za-z]$/.test(after[0] ?? "")) { p = `${after[0].toUpperCase()}:/${after.slice(1).join("/")}`; alternate = native; } else p = native; } else if (!/^[A-Za-z]:\//.test(p)) { if (!b) return undefined; p = `${b.replace(/\/+$/, "")}/${p}`; } const segments = (p: string): string | undefined => { let root: string; let tail: string[]; if (p.startsWith("//")) { const x = p.slice(2).split("/").filter(Boolean); if (x.length < 2) return undefined; root = `//${x.shift()}/${x.shift()}`; tail = x; } else if (/^[A-Za-z]:\//.test(p)) { root = `${p[0].toUpperCase()}:/`; tail = p.slice(3).split("/"); } else return undefined; const parts = tail.map(captureWindowsSegment).filter((x): x is string => x !== undefined); return root + (parts.length ? (root.endsWith("/") ? "" : "/") + parts.join("/") : ""); }; const spellings: string[] = []; for (const reading of alternate === undefined ? [p] : [p, alternate]) { const spelled = segments(reading); if (spelled === undefined) return undefined; spellings.push(spelled); } return spellings; }
+// The first of `captureWindowsSpellings`: Git Bash's reading of `/c/x`; mirrors `windows_spelling`.
+function captureWindowsSpelling(path: string, base: string): string | undefined { return captureWindowsSpellings(path, base)?.[0]; }
+// An absolute directory (cwd, marker directory) or pattern, normalized; a Windows one is read as Windows opens it, so it shares one spelling with every candidate compared with it (`\\?\C:\repo` is `C:/repo`); mirrors `normalize_root`.
+function captureRoot(path: string): { path: string; windows: boolean } | undefined { if (!captureHostWindows(path)) return captureNormalize(path); const spelled = captureWindowsSpelling(path, ""); return spelled === undefined ? undefined : captureNormalize(spelled); }
+// One segment as Windows reads it; undefined when nothing is left. Mirrors `windows_segment`.
+function captureWindowsSegment(segment: string): string | undefined { if (/[*?[\]{}()|]/.test(segment)) return segment; const name = segment.split(":")[0]; const unspaced = name.replace(/ +$/, ""); if (unspaced === "." || unspaced === "..") return unspaced; return name.replace(/[. ]+$/, "") || undefined; }
+// PowerShell opens `FileSystem::C:\x` and `Microsoft.PowerShell.Core\FileSystem::C:\x` (any case) as `C:\x`; read only on a Windows host. Mirrors `strip_powershell_provider`.
+function captureStripProvider(path: string): string { let rest = path; for (;;) { const prefix = /^(?:microsoft\.powershell\.core[\\/])?filesystem::/i.exec(rest); if (!prefix) return rest; rest = rest.slice(prefix[0].length); } }
+// A Windows shell word naming a file the matcher cannot place, so its command proves no miss: a drive-relative path (`C:docs\x`, a bare `C:`) or a device-namespace path naming no drive or share (`\\?\GLOBALROOT\...`, `\\.\HarddiskVolume3\...`). Mirrors `windows_unplaceable`.
+function captureWindowsUnplaceable(word: string, base: string): boolean { const w = captureStripProvider(word); if (/^[A-Za-z]:(?![\\/])/.test(w)) return true; return /^(?:[\\/]{2}[?.][\\/]|[\\/]\?\?[\\/])/.test(w) && captureWindowsSpellings(w, base) === undefined; }
+// Every path a candidate names from `base`, read as Windows reads it on a Windows host.
+function captureResolve(path: string, base: string, windowsHost: boolean): string[] | undefined { if (windowsHost) return captureWindowsSpellings(captureStripProvider(path), base); return [/^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(path) ? path : captureJoin(base, path)]; }
+// Every reading (`captureReadings`) of every path `resolved` holds: undefined when one is unusable, false past CAPTURE_MAX_GLOBSTAR_READINGS in all.
+function captureAllReadings(resolved: string[] | undefined, windowsHost: boolean): { path: string; windows: boolean }[] | undefined | false { if (resolved === undefined) return undefined; const all: { path: string; windows: boolean }[] = []; for (const path of resolved) { const readings = captureReadings(path, windowsHost); if (!readings) return readings; all.push(...readings); if (all.length > CAPTURE_MAX_GLOBSTAR_READINGS) return false; } return all; }
+// Longer than CAPTURE_MAX_COMMAND_CHARS characters summed over its argv elements; mirrors `ShellCommand::oversized`.
+function captureCommandOversized(command: string | string[]): boolean { let total = 0; for (const item of typeof command === "string" ? [command] : command) for (const _c of item) if (++total > CAPTURE_MAX_COMMAND_CHARS) return true; return false; }
+// A TOML key (`a`, `"a"`, `'a'`, dotted `a . "b"`) at the start of `text`: its parts and the index past it and any blanks, or undefined. Enough of the key grammar to see every spelling of `capture`.
+function captureTomlKey(text: string): { parts: string[]; end: number } | undefined { const parts: string[] = []; let i = 0; for (;;) { while (text[i] === " " || text[i] === "\t") i++; if (text[i] === '"') { let j = i + 1; while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1; if (j >= text.length) return undefined; const decoded = captureParseArray(`[${text.slice(i, j + 1)}]`); if (!decoded) return undefined; parts.push(decoded[0]); i = j + 1; } else if (text[i] === "'") { const j = text.indexOf("'", i + 1); if (j < 0) return undefined; parts.push(text.slice(i + 1, j)); i = j + 1; } else { const bare = /^[A-Za-z0-9_-]+/.exec(text.slice(i)); if (!bare) return undefined; parts.push(bare[0]); i += bare[0].length; } while (text[i] === " " || text[i] === "\t") i++; if (text[i] !== ".") return { parts, end: i }; i++; } }
 function captureValidGlob(p: string): boolean { return !!p && [...p].length <= CAPTURE_MAX_PATTERN_CHARS && !/[!{}\[\]()|^$%]/.test(p) && !p.includes("${") && !p.includes("***") && !p.replace(/\\/g, "/").split("/").includes("..") && (!p.startsWith("~") || p.startsWith("~/")) && !/^[^A-Za-z]?:/.test(p) && !/^[A-Za-z]:[^/\\]/.test(p); }
 function captureParseArray(value: string): string[] | undefined { let i = 0; const out: string[] = []; const ws = () => { while (/\s/.test(value[i] ?? "")) i++; }; const basic = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" } as Record<string, string>; ws(); if (value[i++] !== "[") return undefined; for (;;) { ws(); if (value[i] === "]") { i++; ws(); return i === value.length ? out : undefined; } const quote = value[i++]; if (quote !== '"' && quote !== "'") return undefined; let s = ""; for (;;) { if (i >= value.length) return undefined; const c = value[i++]; if (c === quote) break; if (c === "\\" && quote === '"') { const e = value[i++]; if (e in basic) s += basic[e]; else if (e === "u" || e === "U") { const count = e === "u" ? 4 : 8; const hex = value.slice(i, i + count); if (!new RegExp(`^[0-9A-Fa-f]{${count}}$`).test(hex)) return undefined; const n = Number.parseInt(hex, 16); if (n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) return undefined; s += String.fromCodePoint(n); i += count; } else return undefined; } else if (c === "\n" || c === "\r") return undefined; else s += c; } out.push(s); ws(); if (value[i] === ",") { i++; continue; } if (value[i] === "]") continue; return undefined; } }
+// Follows the arrays and inline tables a TOML value leaves open across lines, each open `[` or `{` on `stack`. False when `text` cannot be (part of) a TOML 1.0 value: a close that matches nothing open, a `=` directly inside an array (a key line swallowed by one), text after the outermost close of a `continued` value, or an inline table still open at the end of the line.
+function captureValueScan(text: string, stack: string[], continued: boolean): boolean { let quote = ""; for (let i = 0; i < text.length; i++) { const c = text[i]; if (quote) { if (c === "\\" && quote === '"') i++; else if (c === quote) quote = ""; continue; } if (continued && !stack.length && !/\s/.test(c)) return false; if (c === '"' || c === "'") quote = c; else if (c === "[" || c === "{") stack.push(c); else if (c === "]" || c === "}") { if (stack.pop() !== (c === "]" ? "[" : "{")) return false; } else if (c === "=" && stack[stack.length - 1] === "[") return false; } return stack[stack.length - 1] !== "{"; }
 function captureHostWindows(path: string): boolean { return path.startsWith("\\\\") || path.startsWith("//") || /^[A-Za-z]:/.test(path); }
-function captureConfig(cwd: string | undefined): CaptureConfig {
-  const marker = findMarker(cwd);
-  const candidateBase = captureNormalize(cwd ? resolve(cwd) : "")?.path ?? "";
+function captureConfig(cwd: string | undefined): CaptureConfig { return captureConfigAt(findMarker(cwd), cwd); }
+// The policy one marker declares, for an event reported from `cwd`.
+function captureConfigAt(marker: string | undefined, cwd: string | undefined): CaptureConfig {
   // Host flavor comes from the cwd STRING itself, never from `resolve(cwd)`:
   // `resolve` re-roots a drive/UNC-shaped cwd through the real OS's own path
   // module, which only agrees on the OS that actually owns that path. The
   // cwd the hook reports is already absolute and already names its own host,
-  // exactly like the native hook's pure-string `flavor_of(cwd)`.
+  // exactly like the native hook's pure-string `flavor_of(cwd)`; a Windows
+  // cwd is normalized lexically for the same reason.
   const windowsHost = captureHostWindows(cwd ?? "");
+  const candidateBase = (windowsHost ? captureRoot(cwd ?? "") : captureNormalize(cwd ? resolve(cwd) : ""))?.path ?? "";
   if (!marker) return { state: "inactive", patterns: [], base: candidateBase, windowsHost };
   try {
     const bytes = readFileSync(marker);
-    const markerBase = captureNormalize(dirname(marker))?.path ?? candidateBase;
+    // A Windows marker's directory is cut lexically and spelled like the cwd.
+    const markerBase = (windowsHost ? captureRoot(marker.replace(/[\\/][^\\/]*$/, "")) : captureNormalize(dirname(marker)))?.path ?? candidateBase;
     if (bytes.byteLength > CAPTURE_MARKER_MAX_BYTES) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
-    let section = "";
+    // Every TOML spelling of the capture table the native parser honours
+    // (`[capture]`, `[ "capture" ]`, a top-level dotted `capture.ignore_paths`)
+    // is read; any other shape of a `capture` key (an inline table,
+    // `[[capture]]`, `[capture.x]`, a second definition) is invalid, as
+    // `read_capture_config` finds it.
+    // A value's arrays may span lines (`stack`), and a line inside one,
+    // `["docs"]` among them, is never a table header.
+    let section: "top" | "capture" | "other" = "top";
     let value = "";
     let collecting = false;
+    const stack: string[] = [];
     let seen = false;
+    let defined = false;
     for (const raw of bytes.toString("utf8").split(/\r?\n/)) {
       const line = captureTrimComment(raw).trim();
       if (!line) continue;
-      const table = /^\[([^\]]+)\]$/.exec(line);
-      if (table) {
-        if (collecting) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
-        section = table[1];
+      if (stack.length) {
+        if (!captureValueScan(line, stack, true)) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
+        if (collecting) value += ` ${line}`;
+        collecting &&= stack.length > 0;
         continue;
       }
-      if (section !== "capture") continue;
-      if (!seen) {
-        const kv = /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line);
-        if (!kv || kv[1] !== "ignore_paths") return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
-        seen = true;
-        value = kv[2];
-        collecting = !value.includes("]");
-      } else if (collecting) {
-        value += ` ${line}`;
-        collecting = !value.includes("]");
-      } else return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
+      if (line.startsWith("[")) {
+        const array = line.startsWith("[[");
+        const close = array ? "]]" : "]";
+        const inner = line.slice(array ? 2 : 1, line.length - close.length);
+        const header = line.endsWith(close) ? captureTomlKey(inner) : undefined;
+        if (!header || header.end !== inner.length) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
+        if (header.parts[0] !== "capture") { section = "other"; continue; }
+        if (array || header.parts.length !== 1 || defined) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
+        section = "capture";
+        defined = true;
+        continue;
+      }
+      const key = captureTomlKey(line);
+      const kv = key && line[key.end] === "=" ? key : undefined;
+      // Neither a header nor a key/value line: not TOML, as toml_edit finds it.
+      if (!kv || !captureValueScan(line.slice(kv.end + 1), stack, false)) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
+      if (section === "other") continue;
+      if (section === "top" && kv.parts[0] !== "capture") continue;
+      const path = kv ? (section === "top" ? kv.parts.slice(1) : kv.parts) : [];
+      if (!kv || seen || path.length !== 1 || path[0] !== "ignore_paths") return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
+      seen = true;
+      defined = true;
+      value = line.slice(kv.end + 1).trim();
+      collecting = stack.length > 0;
     }
-    if (collecting) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
+    if (stack.length) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
     if (!seen) return { state: "inactive", patterns: [], base: candidateBase, windowsHost };
     const strings = captureParseArray(value);
     if (!strings || strings.length > CAPTURE_MAX_PATTERNS) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
@@ -285,19 +691,24 @@ function captureConfig(cwd: string | undefined): CaptureConfig {
         : /^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(source)
           ? source
           : captureJoin(markerBase, source);
-      const normalized = captureNormalize(expanded);
-      if (!normalized) return undefined;
+      const parsed = captureRoot(expanded);
+      // A Windows session's candidates are all Windows-flavored, so a POSIX pattern (`/c/repo/x/**`) would match nothing while the policy reports active; it fails closed, as `compile` rejects it.
+      if (!parsed || (windowsHost && !parsed.windows)) return undefined;
+      const normalized = { path: captureFold(parsed.path), windows: parsed.windows };
       return { path: normalized.path, windows: normalized.windows, directory: normalized.path.endsWith("/**") ? (normalized.path.slice(0, -3) || "/") : undefined, prefix: captureLiteralPrefix(normalized.path) };
     });
     if (patterns.some((p) => !p)) return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
     return patterns.length
-      ? { state: "active", patterns: patterns as CaptureConfig["patterns"], base: candidateBase, windowsHost }
+      ? { state: "active", patterns: patterns as CaptureConfig["patterns"], base: candidateBase, windowsHost, root: markerBase }
       : { state: "inactive", patterns: [], base: candidateBase, windowsHost };
   } catch (_e) {
     return { state: "invalid", patterns: [], base: candidateBase, windowsHost };
   }
 }
-function captureGlob(pattern: string, candidate: string, insensitive: boolean, budget: { work: number }): boolean | undefined { const p = [...pattern]; const c = [...candidate]; const previous = new Array<boolean>(p.length + 1).fill(false); previous[0] = true; for (let j = 1; j <= p.length; j++) previous[j] = p[j - 1] === "*" && p[j] !== "*" && previous[j - 1]; for (const ch of c) { const current = new Array<boolean>(p.length + 1).fill(false); for (let j = 1; j <= p.length; j++) { if (++budget.work > CAPTURE_MAX_WORK) return undefined; const x = p[j - 1]; current[j] = x === "*" && p[j] === "*" ? false : x === "*" && j >= 2 && p[j - 2] === "*" ? current[j - 2] || previous[j] : x === "*" ? current[j - 1] || (ch !== "/" && previous[j]) : x === "?" ? ch !== "/" && previous[j - 1] : captureCharEq(x, ch, insensitive) && previous[j - 1]; } for (let j = 0; j <= p.length; j++) previous[j] = current[j]; } return previous[p.length]; }
+function captureGlob(pattern: string, candidate: string, insensitive: boolean, budget: { work: number }): boolean | undefined { const states = captureGlobStates(pattern, candidate, insensitive, budget); return states && states[states.length - 1]; }
+// Whether `pattern` matches some path strictly below `directory`: a prefix still alive after `directory/` can always be completed.
+function captureGlobBelow(pattern: string, directory: string, insensitive: boolean, budget: { work: number }): boolean | undefined { const states = captureGlobStates(pattern, directory.endsWith("/") ? directory : `${directory}/`, insensitive, budget); return states && states.some(Boolean); }
+function captureGlobStates(pattern: string, candidate: string, insensitive: boolean, budget: { work: number }): boolean[] | undefined { const p = [...pattern]; const c = [...candidate]; const previous = new Array<boolean>(p.length + 1).fill(false); previous[0] = true; for (let j = 1; j <= p.length; j++) previous[j] = p[j - 1] === "*" && p[j] !== "*" && previous[j - 1]; for (const ch of c) { const current = new Array<boolean>(p.length + 1).fill(false); for (let j = 1; j <= p.length; j++) { if (++budget.work > CAPTURE_MAX_WORK) return undefined; const x = p[j - 1]; current[j] = x === "*" && p[j] === "*" ? false : x === "*" && j >= 2 && p[j - 2] === "*" ? current[j - 2] || previous[j] : x === "*" ? current[j - 1] || (ch !== "/" && previous[j]) : x === "?" ? ch !== "/" && previous[j - 1] : captureCharEq(x, ch, insensitive) && previous[j - 1]; } for (let j = 0; j <= p.length; j++) previous[j] = current[j]; } return previous; }
 function captureCharEq(a: string, b: string, insensitive: boolean): boolean { return insensitive && a.charCodeAt(0) < 128 && b.charCodeAt(0) < 128 ? a.toLowerCase() === b.toLowerCase() : a === b; }
 function captureLiteralPrefix(path: string): string { const glob = path.search(/[*?]/); if (glob < 0) return path; const slash = path.lastIndexOf("/", glob); if (slash < 0) return ""; const head = path.slice(0, slash + 1); const trimmed = head.slice(0, -1); return trimmed && !trimmed.endsWith(":") ? trimmed : head; }
 function captureStartsWith(path: string, prefix: string, insensitive: boolean): boolean { const p = path[Symbol.iterator](); for (const x of prefix) { const c = p.next(); if (c.done || !captureCharEq(x, c.value, insensitive)) return false; } return true; }
@@ -306,15 +717,126 @@ function captureGlobReaches(glob: string, prefix: string, insensitive: boolean, 
 // (`bash -lc "<script>"`); joining elements would re-split paths with spaces.
 // Elements over 256 chars are scripts, so only their tokens count.
 function captureShellCommand(args: Record<string, unknown> | undefined): string | string[] | undefined { if (!args || typeof args !== "object" || Array.isArray(args)) return undefined; const value = "command" in args ? args.command : ("cmd" in args ? args.cmd : args.CommandLine); if (typeof value === "string") return value; if (Array.isArray(value) && value.every((x) => typeof x === "string")) return value as string[]; return undefined; }
-// Split only when a policy is active: this runs for every tool event.
-function captureShellWordList(command: string | string[]): string[] { if (typeof command === "string") return captureShellWords(command); return command.flatMap((item) => { const tokens = captureShellWords(item); return tokens.length === 1 && tokens[0] === item || [...item].length > 256 ? tokens : [item, ...tokens]; }); }
-function captureShellWords(command: string): string[] { const special = (c: string) => /\s/.test(c) || "|&;<>()".includes(c); const chars = [...command]; const words: string[] = []; let word = ""; let inWord = false; let quote = ""; for (let i = 0; i < chars.length; i++) { const c = chars[i]; const next = chars[i + 1]; if (quote) { if (c === quote) quote = ""; else if (quote === '"' && c === "\\" && (next === '"' || next === "\\")) { word += next; i++; } else word += c; } else if (c === "'" || c === '"') { quote = c; inWord = true; } else if (c === "\\" && next !== undefined && (special(next) || next === "'" || next === '"' || next === "\\")) { word += next; i++; inWord = true; } else if (special(c)) { if (inWord) words.push(word); word = ""; inWord = false; } else { word += c; inWord = true; } } if (inWord) words.push(word); return words; }
-function captureShellArguments(word: string): string[] { const out = word.startsWith("-") ? [] : [word]; const eq = word.indexOf("="); if (eq >= 0) out.push(word.slice(eq + 1)); return out.filter((argument) => argument.trim() !== ""); }
+// Split only when a policy is active: this runs for every tool event. Every
+// word, and again every word inside a word that holds more than one
+// (`bash -c 'cat x'`, `"$(cat x)"`), down to CAPTURE_MAX_SHELL_NESTING levels;
+// a script nested deeper is opaque. Mirrors `ShellCommand::split`.
+// `windows` also reads the command without PowerShell backquote and cmd caret
+// escapes. A `~-`, `~N` or `~name` prefix names a directory only the running
+// shell knows, which makes the command unprovable. Each word carries whether a
+// `~` in it was outside quotes: a quoted tilde, or one in an argv element or a
+// quoted message, is literal, except under PowerShell, which reads `~` itself.
+// `expanded` holds the words of each script with such syntax as the shell expands them where that changes the directory a path names (a zsh glob group kept in its word, ANSI-C numeric escapes decoded), for the marker lookup only; mirrors `ShellWords::expanded`.
+// `literal` says, per word, whether its groups and braces are text (quoted, or in an element no shell reads); mirrors `ShellWords`.
+type CaptureSplit = { words: [string, boolean][]; literal: Map<string, [boolean, boolean]>; opaque: boolean; expanded: [string, boolean][] };
+function captureShellSplit(command: string | string[], windows = false): CaptureSplit { const split: CaptureSplit = { words: [], literal: new Map(), opaque: false, expanded: [] }; const readings = (text: string): [string, boolean][] => { const texts = [text]; const plain = windows ? captureWithoutWindowsEscapes(text) : undefined; if (plain !== undefined) texts.push(plain); const out: [string, boolean][] = []; for (const t of texts) { out.push([t, false]); if (windows && t.includes("\\")) out.push([t, true]); } return out; }; if (typeof command === "string") { split.opaque = captureUnevaluatedExpansion(command); if (split.opaque) split.expanded.push(...captureExpandedWords(command)); for (const [text, literal] of readings(command)) captureNestedWords(captureMarkedWords(text, false, literal), CAPTURE_MAX_SHELL_NESTING, split, literal); } else { split.opaque = command.some((item) => captureUnevaluatedExpansion(item)) || captureInlineCode(command); for (const item of command) if (captureUnevaluatedExpansion(item)) split.expanded.push(...captureExpandedWords(item)); command.forEach((item, index) => { const script = captureShellScript(command, index); for (const [text, literal] of readings(item)) captureArgvItem(text, script, split, literal); }); } if (windows) for (const word of split.words) word[1] = true; if (split.words.some(([word, tilde]) => tilde && captureShellArguments(word).some(([argument]) => captureUnknownDirectory(argument)))) split.opaque = true; return split; }
+function captureArgvItem(item: string, script: boolean, split: CaptureSplit, literal = false): void { const tokens = captureMarkedWords(item, false, literal); if (tokens.length === 1 && tokens[0][0] === item) { capturePushWord(item, false, script && tokens[0][2], split); return; } if ([...item].length <= 256) captureAddWord(item, false, !script, !script, split); captureNestedWords(captureLiteralMarks(tokens, script), CAPTURE_MAX_SHELL_NESTING - 1, split, literal); }
+// Only a script a shell runs expands a tilde or a brace; mirrors `literal_marks`.
+function captureLiteralMarks(tokens: [string, boolean, boolean][], script: boolean): [string, boolean, boolean][] { return script ? tokens : tokens.map(([token]) => [token, false, false] as [string, boolean, boolean]); }
+// The words of a script with syntax the matcher does not evaluate, as the shell expands them; mirrors `expanded_words`.
+function captureExpandedWords(script: string): [string, boolean][] { return captureMarkedWords(script, true).map(([word, tilde]) => [word, tilde] as [string, boolean]); }
+// PowerShell's backquote and cmd's caret each stand for the next character; mirrors `without_windows_escapes`.
+function captureWithoutWindowsEscapes(command: string): string | undefined { if (!/[`^]/.test(command)) return undefined; const chars = [...command]; let plain = ""; for (let i = 0; i < chars.length; i++) { if (chars[i] === "`" || chars[i] === "^") { i++; if (i < chars.length) plain += chars[i]; } else plain += chars[i]; } return plain; }
+function captureUnknownDirectory(argument: string): boolean { if (!argument.startsWith("~")) return false; const prefix = argument.slice(1).split(/[\/\\]/)[0]; return prefix !== "" && prefix !== "+"; }
+// Only a script a shell runs expands braces, classes and tildes; a quoted message or pattern does not.
+function captureNestedWords(words: [string, boolean, boolean][], depth: number, split: CaptureSplit, literal = false): void { const texts = words.map(([word]) => word); if (captureInlineCode(texts)) split.opaque = true; words.forEach(([word, tilde, bare], index) => { capturePushWord(word, tilde, bare, split); const tokens = captureMarkedWords(word, false, literal); if (tokens.length === 1 && tokens[0][0] === word) return; if (depth === 0) { split.opaque = true; return; } const script = word.includes("$(") || word.includes("`") || captureShellScript(texts, index); if (script && captureUnevaluatedExpansion(word)) { split.opaque = true; split.expanded.push(...captureExpandedWords(word)); } captureNestedWords(captureLiteralMarks(tokens, script), depth - 1, split, literal); }); }
+// Also adds the POSIX reading of a word with `\o` escapes, which the shell reads as `o`, and the reading of each with every parameter default (`${X:-docs/x.md}`) replaced by its operand; a default nested deeper than the matcher reads makes the command unprovable.
+function capturePushWord(word: string, tilde: boolean, bare: boolean, split: CaptureSplit): void { capturePushReading(word, tilde, bare, split); if (!word.includes("\\")) return; const chars = [...word]; let plain = ""; for (let i = 0; i < chars.length; i++) { if (chars[i] === "\\") { i++; if (i < chars.length) plain += chars[i]; } else plain += chars[i]; } if (plain !== word) capturePushReading(plain, tilde, bare, split); }
+// An unquoted `(` ends a word, so one inside a word is text; a brace is text unless it was outside quotes; mirrors `push_word_reading`.
+function capturePushReading(word: string, tilde: boolean, bare: boolean, split: CaptureSplit): void { captureAddWord(word, tilde, true, !bare, split); const operands = captureParameterOperands(word); if (operands === undefined) return; captureAddWord(operands[0], tilde, true, !bare, split); if (operands[1]) split.opaque = true; }
+// Every reading of a word must agree that its groups or braces are text; mirrors `add_word`.
+function captureAddWord(word: string, tilde: boolean, parens: boolean, braces: boolean, split: CaptureSplit): void { const seen = split.literal.get(word); split.literal.set(word, seen ? [seen[0] && parens, seen[1] && braces] : [parens, braces]); split.words.push([word, tilde]); }
+// Mirrors `parameter_operands`: `${NAME:-w}`, `${NAME:=w}`, `${NAME:+w}` (or without `:`) become `w`, nested down to CAPTURE_MAX_SHELL_NESTING levels; the flag is set when one is nested deeper still.
+function captureParameterOperands(word: string): [string, boolean] | undefined { let current = captureReplaceOperands(word); if (current === undefined) return undefined; for (let i = 1; i < CAPTURE_MAX_SHELL_NESTING; i++) { const next = captureReplaceOperands(current); if (next === undefined) return [current, false]; current = next; } return [current, captureReplaceOperands(current) !== undefined]; }
+function captureReplaceOperands(word: string): string | undefined { let output = ""; let rest = word; let changed = false; for (;;) { const start = rest.indexOf("${"); if (start < 0) break; output += rest.slice(0, start); const body = rest.slice(start + 2); const name = (/^[A-Za-z0-9_]*/.exec(body) ?? [""])[0].length; const after = body.slice(name); const operator = /^:[-=+]/.test(after) ? 2 : /^[-=+]/.test(after) ? 1 : 0; const operand = after.slice(operator); let depth = 0; let end = -1; for (let i = 0; i < operand.length; i++) { const c = operand[i]; if (c === "{") depth++; else if (c === "}") { if (depth === 0) { end = i; break; } depth--; } } if (end >= 0 && name > 0 && operator > 0) { output += operand.slice(0, end); changed = true; rest = operand.slice(end + 1); } else { output += "${"; rest = body; } } output += rest; return changed ? output : undefined; }
+function captureCommandName(word: string): string { const name = word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1).replace(/[A-Z]/g, (c) => c.toLowerCase()); return name.endsWith(".exe") ? name.slice(0, -4) : name; }
+// Skips options and their values (`bash -o pipefail -c`); mirrors `is_shell_script`/`takes_shell_value`.
+function captureShellScript(words: string[], index: number): boolean { let flagged = false; for (let i = index - 1; i >= 0; i--) { const word = words[i]; if (word.startsWith("-")) { flagged ||= !word.startsWith("--") && word.slice(1).includes("c"); continue; } if (word.length > 1 && word.startsWith("+")) continue; if (i > 0 && captureShellValueOption(words[i - 1])) continue; const name = captureCommandName(word); return (flagged && ["sh","bash","zsh","dash","ksh","mksh","ash","yash","fish","su","script"].includes(name)) || (i + 1 === index && name === "eval"); } return false; }
+function captureShellValueOption(flag: string): boolean { return ["--rcfile","--init-file","--init-command","-C"].includes(flag) || (flag.length > 1 && (flag.startsWith("+") || (flag.startsWith("-") && !flag.startsWith("--"))) && /[oO]$/.test(flag)); }
+// Inline interpreter code (`python3 -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`, `lua -e`, `Rscript -e`, `osascript -e`, `deno eval`) builds paths at run time; mirrors `runs_inline_code`.
+function captureInlineCode(words: string[]): boolean { return words.some((word, index) => { const name = captureCommandName(word); const versioned = (prefix: string) => name.startsWith(prefix) && /^[0-9.]*$/.test(name.slice(prefix.length)); if (name === "deno") return words[index + 1] === "eval"; const spec: [string, string[]] | undefined = versioned("python") || versioned("pypy") || name === "py" ? ["c", ["-W","-X","--check-hash-based-pycs"]] : versioned("perl") ? ["eE", ["-I","-M","-m"]] : versioned("ruby") ? ["e", ["-I","-r","-C","-E"]] : ["node","nodejs","bun"].includes(name) ? ["ep", ["-r","--require","--import","--loader","--experimental-loader","-C","--conditions","--input-type","--title","--env-file"]] : versioned("php") ? ["r", ["-d","-c","-z"]] : ["lua","luajit","rscript","osascript"].includes(name) ? ["e", ["-l"]] : undefined; if (!spec) return false; const [letters, values] = spec; for (let i = index + 1; i < words.length; i++) { const flag = words[i]; if (!flag.startsWith("-")) return false; if (["--eval","--print"].includes(flag) || flag.startsWith("--eval=") || flag.startsWith("--print=") || (!flag.startsWith("--") && [...flag.slice(1)].some((c) => letters.includes(c)))) return true; if (values.includes(flag)) i++; } return false; }); }
+// Each word with whether it holds a `~` outside quotes and not after a backslash; mirrors `marked_shell_words`. With `expand`, a zsh glob group stays in its word and ANSI-C numeric and control escapes are decoded; mirrors `shell_tokens`. With `literal`, every backslash is an ordinary character, as PowerShell and cmd read it; mirrors `literal_shell_words`.
+function captureMarkedWords(command: string, expand = false, literal = false): [string, boolean, boolean][] { const special = (c: string) => /\s/.test(c) || "|&;<>()`".includes(c); const chars = [...command]; const words: [string, boolean, boolean][] = []; let word = ""; let tilde = false; let bare = false; let inWord = false; let quote = ""; for (let i = 0; i < chars.length; i++) { const c = chars[i]; const next = chars[i + 1]; if (quote === "$") { if (c === "'") quote = ""; else if (c === "\\" && next !== undefined && !literal) { const plain = captureAnsiEscape(next); const numeric = plain === undefined && expand ? captureAnsiNumeric(chars, i + 1) : undefined; if (plain !== undefined) { word += plain; i++; } else if (numeric) { word += numeric[0]; i = numeric[1]; } else { word += c + next; i++; } } else word += c; } else if (quote) { if (c === quote) quote = ""; else if (!literal && quote === '"' && c === "\\" && next === "\n") i++; else if (!literal && quote === '"' && c === "\\" && (next === '"' || next === "\\" || next === "$" || next === "`")) { word += next; i++; } else word += c; } else if (c === "'" || c === '"') { quote = c; inWord = true; } else if (c === "$" && (next === "'" || next === '"')) { quote = next === "'" ? "$" : '"'; i++; inWord = true; } else if (!literal && c === "\\" && next === "\n") { i++; } else if (!literal && c === "\\" && next !== undefined && (special(next) || next === "'" || next === '"' || next === "\\")) { word += next; i++; inWord = true; } else if (c === "(" && expand && (!inWord || !/[$=]$/.test(word)) && captureGlobGroup(chars, i, inWord) !== undefined) { const end = captureGlobGroup(chars, i, inWord)!; word += chars.slice(i, end + 1).join(""); i = end; inWord = true; } else if (special(c)) { if (inWord) words.push([word, tilde, bare]); word = ""; tilde = false; bare = false; inWord = false; } else { if (c === "~" && !word.endsWith("\\")) tilde = true; if (c === "{" || c === "}") bare = true; word += c; inWord = true; } } if (inWord) words.push([word, tilde, bare]); return words; }
+// The index of the `)` closing the zsh glob group `(` opens at `open`: inside a word, or at a word's start when a word character follows; undefined for a subshell or when whitespace, a quote, an escape or another operator comes first. Mirrors `glob_group`.
+function captureGlobGroup(chars: string[], open: number, inWord: boolean): number | undefined { let depth = 0; for (let i = open; i < chars.length; i++) { const c = chars[i]; if (/\s/.test(c) || "'\"\\;&<>`".includes(c)) return undefined; if (c === "(") depth++; else if (c === ")" && --depth === 0) { const next = chars[i + 1]; return inWord || (next !== undefined && !/\s/.test(next) && !"|&;<>()`".includes(next)) ? i : undefined; } } return undefined; }
+// A numeric or control ANSI-C escape whose letter or first digit is at `at` (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\NNN`, `\cX`): the character and the index of its last source character, or undefined. Mirrors `ansi_c_numeric_escape`.
+function captureAnsiNumeric(chars: string[], at: number): [string, number] | undefined { const escape = chars[at]; if (escape === "c") { const control = chars[at + 1]; return control !== undefined && control.charCodeAt(0) < 128 ? [String.fromCharCode(control.charCodeAt(0) & 0x1f), at + 1] : undefined; } const shape = escape === "x" ? [16, 2] : escape === "u" ? [16, 4] : escape === "U" ? [16, 8] : /^[0-7]$/.test(escape ?? "") ? [8, 2] : undefined; if (!shape) return undefined; const [radix, most] = shape; const digit = radix === 16 ? /^[0-9A-Fa-f]$/ : /^[0-7]$/; let value = radix === 8 ? Number(escape) : 0; let end = at; for (let n = 0; n < most && digit.test(chars[end + 1] ?? ""); n++) { end++; value = value * radix + parseInt(chars[end], radix); } if (radix === 16 && end === at) return undefined; return value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff) ? [String.fromCodePoint(value), end] : undefined; }
+// `$'…'` escapes; numeric and control escapes stay as written. Mirrors `ansi_c_escape`.
+function captureAnsiEscape(escape: string): string | undefined { const decoded: Record<string, string> = { a: "\u0007", b: "\b", e: "\u001b", E: "\u001b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" }; return Object.prototype.hasOwnProperty.call(decoded, escape) ? decoded[escape] : undefined; }
+// Whether an unquoted word holds syntax lexical matching does not evaluate: a brace expansion (`{a,b}`, `{1..3}`), a bracket class (`[ab]`, `[]a]`), a zsh glob group or extglob (`docs/(a|b)`, `(a|b)/x`), or an ANSI-C numeric/control escape; mirrors `has_unevaluated_expansion`.
+function captureUnevaluatedExpansion(command: string): boolean { const operator = (c: string) => "|&;<>()`".includes(c); const isWord = (c: string | undefined) => c !== undefined && !/\s/.test(c) && !operator(c); const chars = [...command]; let quote = ""; let previous = ""; let inWord = false; let parameter = false; let brace: boolean | undefined; let klass: number | undefined; const groups: boolean[] = []; for (let i = 0; i < chars.length; i++) { const c = chars[i]; if (quote) { if (((quote === "$" || quote === "'") && c === "'") || (quote === '"' && c === '"')) quote = ""; else if (quote === "$" && c === "\\") { const escape = chars[++i]; if (escape !== undefined && /^[xuUc0-7]$/.test(escape)) return true; } else if (quote === '"' && c === "\\") i++; if (klass !== undefined) klass++; previous = ""; inWord = true; continue; } if (c === "'" && previous === "$") quote = "$"; else if (c === "'" || c === '"') quote = c; else if (c === "\\") { i++; if (klass !== undefined) klass++; previous = ""; inWord = true; continue; } else if (c === "(") { if (inWord && previous !== "$" && previous !== "=") return true; groups.push(!inWord && previous !== "<" && previous !== ">"); parameter = false; brace = undefined; klass = undefined; inWord = false; } else if (c === ")") { if (groups.pop() === true && isWord(chars[i + 1])) return true; parameter = false; brace = undefined; klass = undefined; inWord = false; } else if (c === "|" && groups[groups.length - 1] === true && inWord && isWord(chars[i + 1])) return true; else if (/\s/.test(c) || operator(c)) { parameter = false; brace = undefined; klass = undefined; inWord = false; } else if (c === "{" && previous === "$") parameter = true; else if (c === "}" && parameter) parameter = false; else if (parameter) { /* parameter expansion */ } else if (c === "{") brace = false; else if (c === "," && brace !== undefined) brace = true; else if (c === "." && brace !== undefined && previous === ".") brace = true; else if (c === "}" && brace !== undefined) { if (brace) return true; brace = undefined; } else if (c === "[" && klass === undefined) klass = 0; else if (c === "]" && klass === 0) klass = 1; else if (c === "]" && klass !== undefined) return true; else if (klass !== undefined) klass++; if (!/\s/.test(c) && !operator(c)) inWord = true; previous = c; } return false; }
+// Also a value glued to a short flag (`-fFILE`), the path of a git `REV:path` object name, flagged because git resolves it from the repository root, and the path of any of these that is a `file:` URL; mirrors `shell_arguments`.
+function captureShellArguments(word: string): [string, boolean][] { const flag = word.startsWith("-"); const out: [string, boolean][] = flag ? [] : [[word, false]]; const eq = word.indexOf("="); const colon = flag && eq < 0 ? word.indexOf(":") : -1; if (eq >= 0) out.push([word.slice(eq + 1), false]); else if (colon >= 0) out.push([word.slice(colon + 1), false]); if (flag && !word.startsWith("--")) { const glued = [...word.slice(1)].slice(1).join(""); if (glued) out.push([glued, false]); } const object = captureGitObjectPath(word); if (object !== undefined) out.push([object, true]); for (const [argument] of [...out]) { const url = captureFileUrlPath(argument); if (url !== undefined) out.push([url, false]); } return out.filter(([argument]) => argument.trim() !== ""); }
+// The local path of a `file:` URL in any case, cut at its query or fragment and then ASCII percent-escapes decoded; mirrors `file_url_path`.
+function captureFileUrlPath(argument: string): string | undefined { if (argument.slice(0, 5).toLowerCase() !== "file:") return undefined; const rest = argument.slice(5).split(/[?#]/)[0]; let path = rest; if (rest.startsWith("//")) { const slash = rest.indexOf("/", 2); if (slash < 0) return undefined; path = rest.slice(slash); } if (/^\/[A-Za-z]:/.test(path)) path = path.slice(1); return path.replace(/%([0-7][0-9A-Fa-f])/g, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))); }
+function captureGitObjectPath(word: string): string | undefined { if (word.startsWith("-")) return undefined; const colon = word.indexOf(":"); if (colon < 0) return undefined; const revision = word.slice(0, colon); let path = word.slice(colon + 1); if (!revision && /^[0-3]:/.test(path)) path = path.slice(2); return !/^[A-Za-z]$/.test(revision) && /^[A-Za-z0-9._\/~^@{}-]*$/.test(revision) && !path.startsWith("//") ? path : undefined; }
 // Lexical only, like the native hook: nothing is expanded or executed, so
 // variables, command substitution, and `cd` state are not followed. A tool's
-// own `workdir` replaces the event cwd for relative arguments.
-function captureMatchCommand(command: string | string[], config: CaptureConfig, workdir?: string): boolean | undefined { const budget = { work: 0 }; const home = homedir(); const base = workdir === undefined ? config.base : /^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(workdir) ? workdir : config.base && captureJoin(config.base, workdir); for (const word of captureShellWordList(command)) for (const argument of captureShellArguments(word)) { const expanded = argument.startsWith("~/") ? captureJoin(home, argument.slice(2)) : argument; if ([...expanded].length > CAPTURE_MAX_PATH_CHARS) continue; const absolute = /^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(expanded); if (!absolute && !base) continue; const candidate = captureNormalize(absolute ? expanded : captureJoin(base, expanded), config.windowsHost); if (!candidate) continue; const glob = /[*?]/.test(candidate.path); for (const pattern of config.patterns) { if (candidate.windows !== pattern.windows) continue; const under = captureStartsWith(candidate.path, pattern.prefix, pattern.windows); if (!under && !glob) continue; if (under) { const directory = pattern.directory ? captureGlob(pattern.directory, candidate.path, pattern.windows, budget) : false; if (directory !== false) return directory; const match = captureGlob(pattern.path, candidate.path, pattern.windows, budget); if (match !== false) return match; } if (glob) { const reaches = captureGlobReaches(candidate.path, pattern.prefix, pattern.windows, budget); if (reaches !== false) return reaches; } } } return false; }
-function captureTool(payload: Record<string, unknown>): { family: CaptureProtocol["tool_family"]; paths?: string[]; extraction: CaptureProtocol["extraction_state"]; callID?: string; command?: string | string[]; shell?: boolean; workdir?: string } { const name = typeof payload.tool === "string" ? payload.tool.toLowerCase() : ""; const args = payload.args as Record<string, unknown> | undefined; const call = ["tool_use_id","toolUseId","tool_call_id","toolCallId","call_id","callId","callID"].map((k) => payload[k]).find((v): v is string => typeof v === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(v)); if (["search","grep","glob","find","list","ls","list_files","read_dir","list_dir","grep_search","search_files","find_by_name"].includes(name)) return { family: "search-list", extraction: "not-applicable", callID: call }; if (["bash","shell","shell_command","exec","execute","run_command","web_search","search_web","manage_task","manage_subagents","terminal","execute_bash","execute_cmd"].includes(name)) return { family: "non-file", extraction: "extracted", callID: call, command: captureShellCommand(args), shell: name !== "web_search", workdir: typeof args?.workdir === "string" && args.workdir.trim() ? args.workdir : undefined }; if (!["read","write","edit","apply_patch","notebookedit","notebook_edit","create_file","delete_file","rename_file","move_file","multi_edit","multiedit","replace","replace_all"].includes(name)) return { family: "unknown", extraction: "extracted", callID: call }; const direct = (o: any): string[] | undefined => { if (!o || typeof o !== "object") return undefined; const r: string[] = []; for (const k of ["file_path","filePath","path","absolute_path","AbsolutePath","notebook_path","TargetFile"]) if (k in o) { if (typeof o[k] !== "string") return undefined; r.push(o[k]); } if ("paths" in o) { if (!Array.isArray(o.paths) || o.paths.some((x: unknown) => typeof x !== "string")) return undefined; r.push(...o.paths); } return r.length && r.length <= CAPTURE_MAX_CANDIDATES ? r : undefined; }; let paths = direct(args); if (["multi_edit","multiedit","replace_all"].includes(name)) { const entries = args?.edits ?? args?.replacements; if (!Array.isArray(entries) || !entries.length || entries.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else { paths = paths ?? []; for (const entry of entries) { const more = direct(entry); if (!more || paths.length + more.length > CAPTURE_MAX_CANDIDATES) { paths = undefined; break; } paths.push(...more); } } } if (!paths || paths.some((p) => !p.trim() || [...p].length > CAPTURE_MAX_PATH_CHARS)) return { family: "file", extraction: "missing-or-malformed", callID: call }; return { family: "file", paths, extraction: "extracted", callID: call }; }
+// own `workdir` replaces the event cwd for relative arguments. On a Windows host
+// a word the matcher cannot place (`captureWindowsUnplaceable`) proves no miss,
+// unless it is only a POSIX shell's reading of a placeable native path
+// (`C:\repo\x` read as `C:repox`); mirrors `match_command`.
+function captureMatchCommand(words: [string, boolean][], config: CaptureConfig, workdir?: string): { match: boolean | undefined; spool: boolean } { const budget = { work: 0 }; const home = homedir(); const base = captureBase(config, workdir); let spool = false; const driveRelative: string[] = []; const placed = new Set<string>(); for (const [word, tilde] of words) for (const [argument, fromRoot] of captureShellArguments(word)) { const expanded = captureExpandTilde(argument, tilde, home, base); if (config.windowsHost) { if (!captureWindowsUnplaceable(expanded, base)) { if (expanded.includes("\\")) placed.add(expanded.replace(/\\(.?)/gs, "$1")); } else if (/^[A-Za-z]:/.test(captureStripProvider(expanded))) driveRelative.push(expanded); else spool = true; } if ([...expanded].length > CAPTURE_MAX_PATH_CHARS) continue; const absolute = /^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(expanded); for (const root of fromRoot && !absolute && config.root ? [base, config.root] : [base]) { if (!absolute && !root) continue; const readings = captureAllReadings(captureResolve(expanded, root, config.windowsHost), config.windowsHost); if (readings === false) return { match: undefined, spool }; if (!readings) continue; for (const candidate of readings) { const spooled = captureOutputSpool(candidate.path, budget); if (spooled === undefined) return { match: undefined, spool }; if (spooled) spool = true; const match = captureMatchCandidate(candidate, false, config, budget); if (match !== false) return { match, spool }; } } } if (driveRelative.some((word) => !placed.has(word))) spool = true; return { match: false, spool }; }
+// The directory a shell tool's relative arguments resolve from; mirrors `command_base`.
+function captureBase(config: CaptureConfig, workdir?: string): string { const spelled = workdir !== undefined && config.windowsHost && config.base ? captureWindowsSpelling(captureStripProvider(workdir), config.base) : undefined; if (spelled !== undefined) return spelled; return workdir === undefined ? config.base : /^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(workdir) ? workdir : config.base && captureJoin(config.base, workdir); }
+// A leading unquoted `~/` (PowerShell `~\`) is home and `~+` the working directory; mirrors `expand_tilde`.
+function captureExpandTilde(argument: string, tilde: boolean, home: string, base: string): string { return !tilde ? argument : /^~[\/\\]/.test(argument) ? captureJoin(home, argument.slice(2)) : argument === "~+" ? base : argument.startsWith("~+/") && base ? captureJoin(base, argument.slice(3)) : argument; }
+// A harness's saved copy of an earlier tool's output, read back like `BashOutput`: Claude Code `~/.claude/projects/<project>/<session>/tool-results/<id>.txt` and `<tmp>/claude-<uid>/<project>/<session>/tasks/<id>.output`, OpenCode `<data>/opencode/tool-output/tool_<id>`, Pi `<tmp>/pi-bash-<id>.log`. A glob segment fits a named one when the two share a match, and at least one fitting segment must spell literal text. Each segment is fitted to each shape once and the work is charged to `budget`; undefined past CAPTURE_MAX_WORK. Mirrors `output_spool`.
+function captureOutputSpool(path: string, budget: { work: number }): boolean | undefined { const segments = path.split("/").filter(Boolean).map((segment) => [...segment.replace(/[A-Z]/g, (c) => c.toLowerCase())]); const file = segments.pop(); if (file === undefined) return false; const fits = (segment: string[], shape: string): boolean | undefined => { budget.work += (segment.length + 1) * ([...shape].length + 1); return budget.work > CAPTURE_MAX_WORK ? undefined : captureGlobsIntersect(segment, [...shape]); }; const spells = (segment: string[], word: string) => captureSpells(segment.join(""), word); const count = segments.length; let after: [boolean, boolean][] | undefined; let claudeResults = false; for (let index = 1; index < count; index++) { const claude = segments[index - 1]; const projects = segments[index]; const c = fits(claude, "*claude*"); if (c === undefined) return undefined; if (!c) continue; const p = fits(projects, "projects"); if (p === undefined) return undefined; if (!p) continue; if (!after) { after = new Array<[boolean, boolean]>(count); let seen: [boolean, boolean] = [false, false]; for (let at = count - 1; at >= 0; at--) { after[at] = seen; const results = fits(segments[at], "tool-results"); if (results === undefined) return undefined; if (results) seen = [true, seen[1] || spells(segments[at], "tool-results")]; } } const [fitting, spelled] = after[index]; if (spelled || (fitting && (spells(claude, "claude") || spells(projects, "projects")))) { claudeResults = true; break; } } let claudeTask = false; if (count > 0) { const parent = segments[count - 1]; const tasks = fits(parent, "tasks"); if (tasks === undefined) return undefined; if (tasks) { const output = fits(file, "*.output"); if (output === undefined) return undefined; if (output) { const named = spells(parent, "tasks") || spells(file, ".output"); for (const claude of segments) { const c = fits(claude, "claude*"); if (c === undefined) return undefined; if (c && (named || spells(claude, "claude"))) { claudeTask = true; break; } } } } } let opencode = false; if (count >= 2) { const data = fits(segments[count - 2], "opencode"); if (data === undefined) return undefined; if (data) { const output = fits(segments[count - 1], "tool-output"); if (output === undefined) return undefined; opencode = output && (spells(segments[count - 2], "opencode") || spells(segments[count - 1], "tool-output")); } } const pi = fits(file, "pi-bash-*.log"); if (pi === undefined) return undefined; return claudeResults || claudeTask || opencode || (pi && spells(file, "pi-bash-")); }
+// Whether a one-segment glob spells part of `word` in literal text: a run between wildcards sharing three characters in a row with it; mirrors `spells`.
+function captureSpells(segment: string, word: string): boolean { const needed = Math.min([...word].length, 3); return segment.split(/[*?]/).some((run) => { const chars = [...run]; for (let i = 0; i + needed <= chars.length; i++) if (word.includes(chars.slice(i, i + needed).join(""))) return true; return false; }); }
+// Whether two one-segment globs over `*` and `?` match a common string; mirrors `globs_intersect`.
+function captureGlobsIntersect(left: string[], right: string[]): boolean { const common = Array.from({ length: left.length + 1 }, () => new Array<boolean>(right.length + 1).fill(false)); common[left.length][right.length] = true; for (let i = left.length; i >= 0; i--) for (let j = right.length; j >= 0; j--) { if (i === left.length && j === right.length) continue; common[i][j] = left[i] === "*" ? common[i + 1][j] || (j < right.length && common[i][j + 1]) : right[j] === "*" ? common[i][j + 1] || (i < left.length && common[i + 1][j]) : i < left.length && j < right.length ? (left[i] === "?" || right[j] === "?" || left[i] === right[j]) && common[i + 1][j + 1] : false; } return common[0][0]; }
+// Gemini CLI `read_many_files` globs expand case-insensitively with `**`
+// recursing to any depth: a literal path matches like a file tool's, a glob
+// drops when it could expand into an ignored path, and glob syntax the matcher
+// cannot evaluate (classes, braces, extglobs, negation) fails closed.
+function captureMatchGlobs(paths: string[], config: CaptureConfig): boolean | undefined { const budget = { work: 0 }; for (const path of paths) { if (/[\[\]{}()!]/.test(path)) return undefined; const readings = captureAllReadings(captureResolve(path, config.base, config.windowsHost), config.windowsHost); if (!readings) return undefined; for (const candidate of readings) { const match = captureMatchCandidate(candidate, true, config, budget); if (match !== false) return match; } } return false; }
+function captureMatchCandidate(raw: { path: string; windows: boolean }, toolGlob: boolean, config: CaptureConfig, budget: { work: number }): boolean | undefined { const candidate = { path: captureFold(raw.path), windows: raw.windows }; const glob = /[*?]/.test(candidate.path); const directory = toolGlob && !glob; for (const pattern of config.patterns) { if (candidate.windows !== pattern.windows) continue; const insensitive = toolGlob || pattern.windows || captureFoldCase; const under = captureStartsWith(candidate.path, pattern.prefix, insensitive); if (!under && !glob && !directory) continue; if (under) { const directory = pattern.directory ? captureGlob(pattern.directory, candidate.path, insensitive, budget) : false; if (directory !== false) return directory; const match = captureGlob(pattern.path, candidate.path, insensitive, budget); if (match !== false) return match; } if (glob) { const reaches = captureGlobstarReaches(candidate.path, pattern.prefix, insensitive, budget); if (reaches !== false) return reaches; } if (directory) { const below = captureGlobBelow(pattern.path, candidate.path, insensitive, budget); if (below !== false) return below; } } return false; }
+function captureGlobstarReaches(glob: string, prefix: string, insensitive: boolean, budget: { work: number }): boolean | undefined { const star = glob.indexOf("**"); if (star < 0) return captureGlobReaches(glob, prefix, insensitive, budget); const slash = glob.lastIndexOf("/", star); const head = slash < 0 ? "" : glob.slice(0, slash); const depth = head.split("/").filter(Boolean).length; let seen = 0; let offset = 0; for (const part of prefix.split("/")) { if (seen === depth) break; offset += part.length; if (part) seen++; if (seen < depth) offset++; } if (seen < depth) return captureGlobReaches(glob, prefix, insensitive, budget); return captureGlob(head, prefix.slice(0, offset), insensitive, budget); }
+function captureTool(payload: Record<string, unknown>): { family: CaptureProtocol["tool_family"]; paths?: string[]; extraction: CaptureProtocol["extraction_state"]; callID?: string; command?: string | string[]; shell?: boolean; powershell?: boolean; inline?: boolean; workdir?: string; globs?: boolean; reader?: boolean; search?: { roots: string[]; patterns: string[] }; patch?: string[]; readings?: string[] } { const name = typeof payload.tool === "string" ? payload.tool.toLowerCase() : ""; const args = payload.args as Record<string, unknown> | undefined; const call = ["tool_use_id","toolUseId","tool_call_id","toolCallId","call_id","callId","callID"].map((k) => payload[k]).find((v): v is string => typeof v === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(v)); if (CAPTURE_SEARCH_TOOLS.includes(name)) return { family: "search-list", extraction: "not-applicable", callID: call, search: captureSearchScope(name, args) }; if (CAPTURE_NON_FILE_TOOLS.includes(name)) { const workdir = ["workdir","dir_path","directory"].map((k) => args?.[k]).find((v) => v !== undefined); return { family: "non-file", extraction: "extracted", callID: call, command: captureShellCommand(args), shell: name !== "web_search", powershell: name === "powershell", inline: CAPTURE_INLINE_CODE_TOOLS.includes(name), workdir: typeof workdir === "string" && workdir.trim() ? workdir : undefined }; } if (!CAPTURE_FILE_TOOLS.includes(name)) return { family: "unknown", extraction: "extracted", callID: call, reader: CAPTURE_OUTPUT_READER_TOOLS.includes(name) }; const direct = (o: any): string[] | undefined => { if (!o || typeof o !== "object") return undefined; const r: string[] = []; for (const k of ["file_path","filePath","path","Path","absolute_path","AbsolutePath","notebook_path","TargetFile"]) if (k in o) { if (typeof o[k] !== "string") return undefined; r.push(o[k]); } if ("paths" in o) { if (!Array.isArray(o.paths) || o.paths.some((x: unknown) => typeof x !== "string")) return undefined; r.push(...o.paths); } return r.length && r.length <= CAPTURE_MAX_CANDIDATES ? r : undefined; }; let paths = direct(args); if (["multi_edit","multiedit","replace_all"].includes(name)) { const entries = args?.edits ?? args?.replacements; if (!Array.isArray(entries) || !entries.length || entries.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else { paths = paths ?? []; for (const entry of entries) { const more = direct(entry); if (!more || paths.length + more.length > CAPTURE_MAX_CANDIDATES) { paths = undefined; break; } paths.push(...more); } } } if (name === "read_many_files" && args && "include" in args) { const include = args.include; if (!Array.isArray(include) || include.some((x: unknown) => typeof x !== "string") || (paths?.length ?? 0) + include.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else paths = [...(paths ?? []), ...(include as string[])]; } if ((name === "read" || name === "fs_read") && args && "operations" in args) { const entries = args.operations; if (!Array.isArray(entries) || !entries.length || entries.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else { paths = paths ?? []; for (const entry of entries) { const more = direct(entry); if (!more || paths.length + more.length > CAPTURE_MAX_CANDIDATES) { paths = undefined; break; } paths.push(...more); } } } if (!paths || !paths.length || paths.some((p) => !p.trim() || [...p].length > CAPTURE_MAX_PATH_CHARS)) return { family: "file", extraction: "missing-or-malformed", callID: call, patch: capturePatchPaths(name, payload.args) }; const agent = typeof AGENT === "string" ? AGENT : ""; const readings = agent === "omp" ? captureOmpReadings(paths, CAPTURE_OMP_PATH_TOOLS.includes(name)) : agent === "pi" ? paths.map(capturePiExpand).filter((p): p is string => p !== undefined) : []; if (!readings) return { family: "file", extraction: "missing-or-malformed", callID: call }; return { family: "file", paths, readings, extraction: "extracted", callID: call, globs: name === "read_many_files" }; }
+// Where a search/list tool reads, for the cross-checkout lookup: its directory and file arguments, a glob tool's `pattern`, and a content search's file filters (a grep `pattern` is a regular expression). Undefined when one is not a string; mirrors `search_scope`.
+function captureSearchScope(name: string, args: unknown): { roots: string[]; patterns: string[] } | undefined { if (args === undefined || args === null) return { roots: [], patterns: [] }; if (typeof args !== "object" || Array.isArray(args)) return undefined; const o = args as Record<string, unknown>; const roots: string[] = []; const patterns: string[] = []; for (const k of ["file_path","filePath","path","Path","absolute_path","AbsolutePath","notebook_path","TargetFile","dir_path","directory","DirectoryPath","SearchDirectory","SearchPath"]) if (k in o) { if (typeof o[k] !== "string") return undefined; roots.push(o[k] as string); } if ("paths" in o) { if (!Array.isArray(o.paths) || o.paths.some((x: unknown) => typeof x !== "string")) return undefined; roots.push(...(o.paths as string[])); } for (const k of [...(["glob","find","find_by_name"].includes(name) ? ["pattern","Pattern"] : []), "glob","include","file_pattern","file_glob","Includes"]) { if (!(k in o)) continue; const v = o[k]; if (typeof v === "string") patterns.push(v); else if (Array.isArray(v) && v.every((x) => typeof x === "string")) patterns.push(...(v as string[])); else return undefined; } return roots.length + patterns.length <= CAPTURE_MAX_CANDIDATES && [...roots, ...patterns].every((p) => p.trim() && [...p].length <= CAPTURE_MAX_PATH_CHARS) ? { roots, patterns } : undefined; }
+// The files an `apply_patch` patch names in its Add/Update/Delete File and Move to headers, for the cross-checkout lookup only; mirrors `patch_paths`.
+function capturePatchPaths(name: string, args: unknown): string[] | undefined { if (name !== "apply_patch" && name !== "patch") return undefined; const o = args as Record<string, unknown> | undefined; const text = typeof args === "string" ? args : o && typeof o === "object" ? ["command","patch","patchText","input"].map((k) => o[k]).find((v): v is string => typeof v === "string") : undefined; if (text === undefined) return undefined; const paths: string[] = []; for (const line of text.split(/\r?\n/)) { const trimmed = line.trimStart(); const header = ["*** Add File:","*** Update File:","*** Delete File:","*** Move to:"].find((h) => trimmed.startsWith(h)); if (!header) continue; const path = trimmed.slice(header.length).trim(); if (!path || [...path].length > CAPTURE_MAX_PATH_CHARS || paths.length === CAPTURE_MAX_CANDIDATES) return undefined; paths.push(path); } return paths.length ? paths : undefined; }
+// The other files an OMP `read` or `write` path can name: every part of it before a `:` or `?`, since OMP reads `secrets.env:1-20` as `secrets.env`, `archive.zip:dir/file` as the archive, `app.db:users:42` as the database and `data.json?q=.x` as the file whenever no file has the full name; a Windows root prefix's `?` and `:` (`\\?\`, `\\.\`, `C:`) end no part, and past the candidate bound it proves nothing (undefined). Mirrors `omp_path_readings`.
+function captureOmpReadings(paths: string[], suffixes: boolean): string[] | undefined { const readings: string[] = []; const add = (reading: string): boolean => { if (readings.length === CAPTURE_MAX_CANDIDATES) return false; readings.push(reading); return true; }; for (const path of paths) { const device = /^[\\/]{2}[?.][\\/]/.test(path) ? 4 : 0; const root = Math.max(1, /^[A-Za-z]:/.test(path.slice(device)) ? device + 2 : device); for (let i = root; suffixes && i < path.length; i++) { if (path[i] !== ":" && path[i] !== "?") continue; const part = path.slice(0, i); if (!add(part)) return undefined; const expanded = captureOmpExpand(part); if (expanded !== undefined && !add(expanded)) return undefined; } const expanded = captureOmpExpand(path); if (expanded !== undefined && !add(expanded)) return undefined; } return readings; }
+// The path OMP opens when its `expandPath` rewrites one: a stray leading `:` before a path shape, then a leading `@` before an absolute path or `~`, then a `file://` URL read as its path; `~` itself is not expanded. Undefined when nothing changes; mirrors `omp_expand_path`.
+function captureOmpExpand(path: string): string | undefined { let expanded = /^:(?=[\\/~]|\.\.?[\\/]|[A-Za-z]:)/.test(path) ? path.slice(1) : path; if (/^@(?=[\\/]|~(?:\/|$)|[A-Za-z]:[\\/])/.test(expanded)) expanded = expanded.slice(1); if (expanded.slice(0, 7).toLowerCase() === "file://") expanded = captureFileUrlPath(expanded) ?? expanded; return expanded !== path ? expanded : undefined; }
+// The path Pi opens for a `read`, `write` or `edit` path when its `normalizePath` rewrites one: any leading `@` dropped, then a `file://` URL read as its path. Undefined when nothing changes; mirrors `pi_expand_path`.
+function capturePiExpand(path: string): string | undefined { let expanded = path.startsWith("@") ? path.slice(1) : path; if (expanded.slice(0, 7).toLowerCase() === "file://") expanded = captureFileUrlPath(expanded) ?? expanded; return expanded !== path ? expanded : undefined; }
+// A quoted brace that lists alternatives is text to the shell, but a program that globs its own argument expands it, so each alternative is looked up too; past the alternatives bound it reads as syntax again. Mirrors `quoted_brace_readings`.
+function captureQuotedBraceReadings(text: string, literal: [boolean, boolean]): [string, [boolean, boolean]][] { if (!literal[1] || !text.includes("{")) return [[text, literal]]; const alternatives = captureBraceAlternatives(text); if (alternatives === undefined) return [[text, [literal[0], false]]]; return alternatives.length > 1 ? [text, ...alternatives].map((reading) => [reading, literal] as [string, [boolean, boolean]]) : [[text, literal]]; }
+// How to follow a lookup location with glob syntax: null when it has none (a parameter expansion's braces are not syntax; the shell split also reads each default in its place), undefined when a brace or group spans a separator or an alternative of `..` or `~…` leaves the root (one a brace expansion builds included), else its literal root and one step per remaining segment ("*" any child directory, "?<glob>" a child the `*`/`?` glob names without regard to ASCII case, "**" any depth, ending the walk; anything else that child); a group or brace `literal` marks as quoted text is not syntax; mirrors `glob_walk_with`.
+function captureGlobWalk(location: string, literal: [boolean, boolean] = [false, false]): { root: string; steps: string[] } | null | undefined { const [parens, braces] = literal; const syntax = (segment: string) => /[*?\[]/.test(segment) || (!braces && segment.includes("{")) || (!parens && segment.includes("(")); if (location.includes("${") || !syntax(location)) return null; const parsed = captureNormalize(location); if (!parsed) return null; const p = parsed.path; let root: string; let tail: string; if (p.startsWith("//")) { const parts = p.slice(2).split("/"); root = `//${parts[0]}/${parts[1]}`; tail = parts.slice(2).join("/"); } else if (/^[A-Za-z]:\//.test(p)) { root = p.slice(0, 3); tail = p.slice(3); } else { root = "/"; tail = p.slice(1); } const segments = tail.split("/").filter(Boolean); const first = segments.findIndex(syntax); if (first < 0) return null; const steps: string[] = []; for (let index = first; index < segments.length; index++) { const segment = segments[index]; if (!syntax(segment)) { steps.push(segment); continue; } const count = (c: string) => segment.split(c).length - 1; const leaves = (text: string) => text.split(/[{},()|@!+]/).some((piece) => piece === ".." || piece.startsWith("~")); const alternatives = !braces && segment.includes("{") ? captureBraceAlternatives(segment) : []; if (leaves(segment) || (alternatives === undefined ? captureBraceOverflowLeaves(segment) : alternatives.some((alternative) => /[\/\\]/.test(alternative) || leaves(alternative) || (index < segments.length - 1 && captureCouldNameParent(alternative)))) || (!braces && count("{") !== count("}")) || (!parens && count("(") !== count(")"))) return undefined; if (segment.includes("**")) { steps.push("**"); break; } steps.push(/[\[{(]/.test(segment) ? "*" : `?${segment}`); } for (const segment of segments.slice(0, first)) root += `${root.endsWith("/") ? "" : "/"}${segment}`; return { root: parsed.windows ? root.replace(/\//g, "\\") : root, steps }; }
+// Every word a brace expansion makes of `text` (a comma list or an integer or single-character sequence, nested and repeated); any other `{…}` stays. Undefined past CAPTURE_MAX_BRACE_ALTERNATIVES; mirrors `brace_alternatives`.
+function captureBraceAlternatives(text: string): string[] | undefined { if (text.split("{").length - 1 > CAPTURE_MAX_BRACE_ALTERNATIVES) return undefined; const words: string[] = []; const sequence = (body: string): string[] | null | undefined => { const parts = body.split(".."); if (parts.length < 2 || parts.length > 3) return null; let step = 1; if (parts.length === 3) { if (!/^[+-]?\d+$/.test(parts[2])) return null; step = Math.max(Math.abs(Number(parts[2])), 1); } const integer = (part: string) => /^[+-]?\d+$/.test(part); let from: number; let to: number; let numeric: boolean; if (integer(parts[0]) && integer(parts[1])) { from = Number(parts[0]); to = Number(parts[1]); numeric = true; } else { const a = [...parts[0]]; const b = [...parts[1]]; if (a.length !== 1 || b.length !== 1) return null; from = a[0].codePointAt(0)!; to = b[0].codePointAt(0)!; numeric = false; } const count = Math.floor(Math.abs(to - from) / step) + 1; if (count > CAPTURE_MAX_BRACE_ALTERNATIVES) return undefined; const out: string[] = []; for (let i = 0, value = from; i < count; i++, value += from <= to ? step : -step) out.push(numeric ? String(value) : String.fromCodePoint(value)); return out; }; const expand = (chars: string[]): boolean => { for (let open = 0; open < chars.length; open++) { if (chars[open] !== "{") continue; let depth = 0; let close = -1; const commas: number[] = []; for (let i = open; i < chars.length; i++) { if (chars[i] === "{") depth++; else if (chars[i] === "}") { depth--; if (depth === 0) { close = i; break; } } else if (chars[i] === "," && depth === 1) commas.push(i); } if (close < 0) continue; let pieces: string[][]; if (!commas.length) { const words = sequence(chars.slice(open + 1, close).join("")); if (words === undefined) return false; if (words === null) continue; pieces = words.map((word) => [...word]); } else { pieces = []; let start = open + 1; for (const end of [...commas, close]) { pieces.push(chars.slice(start, end)); start = end + 1; } } for (const piece of pieces) if (!expand([...chars.slice(0, open), ...piece, ...chars.slice(close + 1)])) return false; return true; } if (words.length === CAPTURE_MAX_BRACE_ALTERNATIVES) return false; words.push(chars.join("")); return true; }; return expand([...text]) ? words : undefined; }
+// The bounds of a brace sequence body (`1..3`, `a..e`, `x..y..n`): first and last value and whether they are integers (else code points); undefined when it is not one. Mirrors `brace_sequence_bounds`.
+function captureBraceSequenceBounds(body: string): [number, number, boolean] | undefined { const parts = body.split(".."); if (parts.length < 2 || parts.length > 3) return undefined; if (parts.length === 3 && !/^[+-]?\d+$/.test(parts[2])) return undefined; const integer = (part: string) => /^[+-]?\d+$/.test(part); if (integer(parts[0]) && integer(parts[1])) return [Number(parts[0]), Number(parts[1]), true]; const a = [...parts[0]]; const b = [...parts[1]]; if (a.length !== 1 || b.length !== 1) return undefined; return [a[0].codePointAt(0)!, b[0].codePointAt(0)!, false]; }
+// Whether a segment whose brace expansion is too large to list could still build a word that leaves the root (a separator, `~`, a group, `..` or a dot-glob an older bash expands to it): integer and letter sequences cannot, nor a `.` where every word also holds another literal character; a character sequence over a range with `.`, a separator, `~` or a group character can. Mirrors `brace_overflow_could_leave`.
+function captureBraceOverflowLeaves(segment: string): boolean { if (/[\/\\~()|]/.test(segment)) return true; const chars = [...segment]; const close: (number | undefined)[] = []; const comma: boolean[] = []; const open: number[] = []; chars.forEach((c, index) => { if (c === "{") open.push(index); else if (c === "}") { const start = open.pop(); if (start !== undefined) close[start] = index; } else if (c === "," && open.length) comma[open[open.length - 1]] = true; }); const glob = ".*?[]"; let dot = false; let anchor = false; const ends: number[] = []; for (let index = 0; index < chars.length;) { const c = chars[index]; if (ends.length && ends[ends.length - 1] === index) { ends.pop(); index++; continue; } const end = c === "{" ? close[index] : undefined; if (end !== undefined) { if (comma[index]) { ends.push(end); index++; continue; } const bounds = captureBraceSequenceBounds(chars.slice(index + 1, end).join("")); if (bounds) { const [from, to, numeric] = bounds; const holds = (set: string) => [...set].some((x) => { const code = x.codePointAt(0)!; return Math.min(from, to) <= code && code <= Math.max(from, to); }); if (!numeric && holds("./\\~()|")) return true; if (!ends.length && (numeric || !holds(glob))) anchor = true; index = end + 1; continue; } } if (c === "," && ends.length) { index++; continue; } if (c === ".") dot = true; if (!ends.length && !glob.includes(c)) anchor = true; index++; } return dot && !anchor; }
+// The marker files of every directory `steps` reach below `root` (root excluded), never following a symlink; nothing when `root` lies inside `checkout`, and a "**" lists nothing inside it. Each directory is read one entry at a time, so a huge one costs no more than the entry bound. Undefined past the directory or entry bounds (a "**" counts directories as it lists them) or the time budget; mirrors `GlobBudget::markers_below`.
+type CaptureGlobBudget = { dirs: number; entries: number; deadline: number; now: () => number; probes?: number };
+function captureMarkersBelow(root: string, steps: string[], checkout: string | undefined, budget: CaptureGlobBudget): string[] | undefined { const inside = (dir: string) => checkout !== undefined && dir.startsWith(checkout) && (dir.length === checkout.length || /[\\/]/.test(dir[checkout.length]) || /[\\/]$/.test(checkout)); if (inside(root)) return []; const children = (dir: string): string[] | undefined => { if (budget.now() > budget.deadline) return undefined; let handle: { readSync(): { name: string; isDirectory(): boolean } | null; closeSync(): void }; try { handle = opendirSync(dir); } catch (_e) { return []; } const out: string[] = []; try { for (let entry = handle.readSync(); entry; entry = handle.readSync()) { if (++budget.entries > CAPTURE_MAX_GLOB_ENTRIES) return undefined; if (entry.isDirectory()) out.push(join(dir, entry.name)); } } catch (_e) { /* the rest of an unreadable directory lists nothing */ } finally { handle.closeSync(); } return out; }; const found: string[] = []; let current = [root]; for (const step of steps) { const next: string[] = []; for (const dir of current) { if (step === "*" || step.startsWith("?")) { const more = children(dir); if (!more) return undefined; next.push(...(step === "*" ? more : more.filter((child) => captureGlob(step.slice(1), basename(child), true, { work: 0 }) !== false))); } else if (step === "**") { if (inside(dir)) continue; const listed = children(dir); if (!listed) return undefined; const pending = listed.filter((child) => !inside(child)); while (pending.length) { const below = pending.pop()!; if (++budget.dirs > CAPTURE_MAX_GLOB_DIRECTORIES) return undefined; const more = children(below); if (!more) return undefined; pending.push(...more.filter((child) => !inside(child))); next.push(below); } } else { const child = join(dir, step); try { if (statSync(child).isDirectory()) next.push(child); } catch (_e) { /* the glob matches nothing there */ } } } for (const dir of next) { if (step !== "**" && ++budget.dirs > CAPTURE_MAX_GLOB_DIRECTORIES) return undefined; const marker = join(dir, ".ai-memory.toml"); try { if (statSync(marker).isFile()) found.push(marker); } catch (_e) { /* no marker here */ } } if (!next.length) break; current = next; } return found; }
+// Whether a checkout root counts as the event's own for the no-walk rule and the lookup order: not the filesystem root, and not at or above the home directory (a dotfiles repository); mirrors `own_checkout`.
+function captureOwnCheckout(root: string): boolean { const home = homedir(); const above = !!home && (resolve(home) === root || resolve(home).startsWith(join(root, "x").slice(0, -1))); return dirname(root) !== root && !above; }
+// A missing path answers without an exception, which a deep tree's many misses would pay for.
+function captureExists(path: string): boolean { try { return statSync(path, { throwIfNoEntry: false }) !== undefined; } catch (_e) { return false; } }
+// `name` inside the resolved directory `dir`, without `join`'s normalizing pass over a long path.
+const captureSep = join("a", "b").charAt(1);
+function captureChild(dir: string, name: string): string { return dir.endsWith(captureSep) ? dir + name : dir + captureSep + name; }
+// Counts one filesystem probe of the marker lookup against the walk's budget; false past CAPTURE_MAX_LOOKUP_PROBES or the deadline. Mirrors `GlobBudget::probe`.
+function captureProbe(budget: CaptureGlobBudget): boolean { budget.probes = (budget.probes ?? 0) + 1; return budget.probes <= CAPTURE_MAX_LOOKUP_PROBES && budget.now() <= budget.deadline; }
+// `findMarker` for the many directories one call names: every directory a lookup passes keeps its answer and its checkout root, so a deep tree costs one probe per directory; each probe is counted. Null when there is none, undefined past the budget. Mirrors `MarkerMemo`.
+type CaptureMarkerMemo = { governing: Map<string, string | null>; checkouts: Map<string, string | null>; known?: Set<string> };
+// Records that `dir` exists, and with it every ancestor; mirrors `MarkerMemo::note_directory`.
+function captureMemoNote(dir: string, memo: CaptureMarkerMemo): void { memo.known ??= new Set(); for (let current = resolve(dir); !memo.known.has(current); current = dirname(current)) { memo.known.add(current); if (dirname(current) === current) break; } }
+function captureMemoCheckout(dir: string, memo: CaptureMarkerMemo, budget: CaptureGlobBudget): string | null | undefined { const chain: string[] = []; let current = dir; let found: string | null; for (;;) { const known = memo.checkouts.get(current); if (known !== undefined) { found = known; break; } if (dirname(current) === current) { found = null; break; } if (!captureProbe(budget)) return undefined; chain.push(current); if (captureExists(captureChild(current, ".git"))) { found = current; break; } current = dirname(current); } for (const d of chain) memo.checkouts.set(d, found); return found; }
+// Records the marker an earlier `findMarker` found from `dir` for every directory that walk passed: up to the marker's directory, or to its boundary when it found none (home inside it, else the checkout root, else `dir` alone). Mirrors `MarkerMemo::remember`.
+function captureMemoRemember(dir: string, marker: string | undefined, memo: CaptureMarkerMemo): void { const home = homedir(); const start = resolve(dir); const within = (d: string, stop: string) => d === stop || d.startsWith(join(stop, "x").slice(0, -1)); let stop: string | null; if (marker) stop = dirname(marker); else if (!home) stop = null; else if (within(start, home)) stop = home; else stop = memo.checkouts.get(start) ?? start; if (stop !== null && !within(start, stop)) stop = start; for (let current = start; ; current = dirname(current)) { memo.governing.set(current, marker ?? null); if (current === stop || dirname(current) === current) break; } }
+function captureMemoMarker(start: string, memo: CaptureMarkerMemo, budget: CaptureGlobBudget): string | null | undefined { const home = homedir(); const homePrefix = home ? join(home, "x").slice(0, -1) : ""; const chain: string[] = []; let current = resolve(start); let found: string | null; for (;;) { const known = memo.governing.get(current); if (known !== undefined) { found = known; break; } if (dirname(current) === current) { found = null; break; } if (!captureProbe(budget)) return undefined; chain.push(current); const marker = captureChild(current, ".ai-memory.toml"); if (captureExists(marker)) { found = marker; break; } let boundary = false; if (home && (current === home || current.startsWith(homePrefix))) boundary = current === home; else if (home) { if (memo.checkouts.get(dirname(current)) === null) boundary = true; else { const root = captureMemoCheckout(current, memo, budget); if (root === undefined) return undefined; boundary = root === null || root === current; } } if (boundary) { found = null; break; } current = dirname(current); } for (const d of chain) memo.governing.set(d, found); return found; }
+// The nearest existing directory at or above `path`, probing only what is not known already: null when there is none, undefined past the budget; mirrors `MarkerMemo::existing_dir`.
+function captureExistingDirWithin(path: string, memo: CaptureMarkerMemo, budget: CaptureGlobBudget): string | null | undefined { let probe = path; for (;;) { if (memo.known?.has(probe)) return probe; if (!captureProbe(budget)) return undefined; try { if (statSync(probe, { throwIfNoEntry: false })?.isDirectory()) { captureMemoNote(probe, memo); return probe; } } catch (_e) { /* not there yet */ } const parent = dirname(probe); if (parent === probe || parent === ".") return null; probe = parent; } }
 // An external lifecycle owner (`AI_MEMORY_CAPTURE_OWNER`, any value that is
 // non-empty after trimming) takes over capture for this process: the gate runs
 // before the capture-policy marker scan, so no disposition work, no marker read
@@ -324,15 +846,76 @@ function captureTool(payload: Record<string, unknown>): { family: CaptureProtoco
 // path that stays live.
 function captureOwnedExternally(): boolean { const owner = typeof process === "undefined" ? undefined : process.env?.AI_MEMORY_CAPTURE_OWNER; return typeof owner === "string" && owner.trim() !== ""; }
 // Server profiles (`server = "<name>"`, #992) are routed only by the native
-// hook. Any marker up the tree that selects one makes this integration emit
-// nothing rather than deliver that repository's capture to the install default.
-// Mirrors the native walk: no payload cwd falls back to the process cwd; inside
-// home the walk stops at home, outside it continues past the checkout root to an
-// organisation-level marker; an unreadable marker counts as a selection.
-function captureServerRouted(cwd: string | undefined): boolean { let dir = resolve(cwd ?? process.cwd()); const home = homedir(); let boundary: string | undefined; for (let probe = dir; ; probe = dirname(probe)) { if (probe === home) { boundary = home; break; } if (probe === dirname(probe)) break; } for (;;) { try { if (/^\s*server\s*=/m.test(readFileSync(join(dir, ".ai-memory.toml"), "utf8"))) return true; } catch (e) { if (!["ENOENT", "ENOTDIR", "EISDIR"].includes((e as { code?: string })?.code ?? "")) return true; } if (dir === boundary || dir === dirname(dir)) return false; dir = dirname(dir); } }
-function capturePolicy(payload: Record<string, unknown>, cwd: string | undefined): { disposition: CaptureDisposition; protocol?: CaptureProtocol; payload: Record<string, unknown> } { if (captureOwnedExternally()) return { disposition: "drop", payload }; if (captureServerRouted(cwd)) return { disposition: "drop", payload }; const markerPresent = !!findMarker(cwd); if (CAPTURE_MODE === "allowlist" && !markerPresent) return { disposition: "drop", payload }; const config = captureConfig(cwd); const tool = captureTool(payload); let disposition: CaptureDisposition = "keep"; if (config.state === "invalid" && (tool.family === "file" || tool.shell)) disposition = "metadata-only"; else if (config.state === "active" && tool.family === "search-list") disposition = "drop"; else if (config.state === "active" && tool.family === "file") { if (!tool.paths) disposition = "metadata-only"; else { const candidates = tool.paths.map((p) => captureNormalize(/^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(p) ? p : captureJoin(config.base, p), config.windowsHost)); if (candidates.some((p) => !p)) disposition = "metadata-only"; else { const budget = { work: 0 }; captureMatch: for (const candidate of candidates as { path: string; windows: boolean }[]) for (const pattern of config.patterns) { if (candidate.windows !== pattern.windows) continue; if (pattern.directory && captureGlob(pattern.directory, candidate.path, pattern.windows, budget)) { disposition = "drop"; break captureMatch; } const match = captureGlob(pattern.path, candidate.path, pattern.windows, budget); if (match === undefined) { disposition = "metadata-only"; break; } if (match) { disposition = "drop"; break captureMatch; } } } } } else if (config.state === "active" && tool.family === "non-file" && tool.command !== undefined && captureMatchCommand(tool.command, config, tool.workdir) !== false) disposition = "drop"; if (config.state === "inactive") return { disposition, payload }; const protocol: CaptureProtocol = { version: CAPTURE_POLICY_V1, disposition, policy_state: config.state, tool_family: tool.family, path_count: tool.paths?.length ?? 0, extraction_state: tool.extraction }; if (disposition === "metadata-only") { const session = payload.sessionID ?? payload.sessionId ?? payload.session_id; const routing = typeof payload.cwd === "string" ? payload.cwd : cwd; return { disposition, protocol, payload: { ...(typeof session === "string" ? { session_id: session } : {}), ...(typeof routing === "string" ? { cwd: routing } : {}), tool_family: tool.family, tool_name: tool.family, ...(tool.callID ? { tool_call_id: tool.callID } : {}), _ai_memory_capture: protocol } }; } if (disposition === "keep") return { disposition, protocol, payload: { ...payload, _ai_memory_capture: protocol } }; return { disposition, protocol, payload }; }
+// hook. A marker up the tree that selects one makes this integration drop the
+// event rather than deliver that repository's capture to the install default,
+// and reports the selected profile name (`{ profile }`) so a caller able to
+// route natively (the OpenCode spawn, #2122) knows which profile to demand. An
+// unreadable marker or an unquoted value is still a selection, but with no name
+// to recover (`{}`); no selection at all is `undefined`. Mirrors the native
+// walk: no payload cwd falls back to the process cwd; inside home the walk stops
+// at home, outside it continues past the checkout root to an organisation-level
+// marker.
+function captureServerRouted(cwd: string | undefined): { profile?: string } | undefined { let dir = resolve(cwd ?? process.cwd()); const home = homedir(); let boundary: string | undefined; for (let probe = dir; ; probe = dirname(probe)) { if (probe === home) { boundary = home; break; } if (probe === dirname(probe)) break; } for (;;) { try { const text = readFileSync(join(dir, ".ai-memory.toml"), "utf8"); if (/^\s*server\s*=/m.test(text)) { const named = /^\s*server\s*=\s*["']([^"'\r\n]+)["']/m.exec(text); return named ? { profile: named[1] } : {}; } } catch (e) { if (!["ENOENT", "ENOTDIR", "EISDIR"].includes((e as { code?: string })?.code ?? "")) return {}; } if (dir === boundary || dir === dirname(dir)) return undefined; dir = dirname(dir); } }
+type CaptureTool = ReturnType<typeof captureTool>;
+// One policy's disposition for one call, shared by the event's own marker and every other marker it reaches.
+function captureDecide(tool: CaptureTool, config: CaptureConfig): CaptureDisposition { if (config.state === "invalid" && (tool.family === "file" || tool.family === "search-list" || tool.shell || tool.reader)) return "metadata-only"; if (config.state !== "active") return "keep"; if (tool.reader) return "metadata-only"; if (tool.family === "search-list") return "drop"; if (tool.family === "file") { if (!tool.paths) return "metadata-only"; const parsed = [...tool.paths, ...(tool.readings ?? [])].map((p) => { const resolved = captureResolve(p, config.base, config.windowsHost); const normalized = resolved?.map((path) => captureNormalize(path, config.windowsHost)); return normalized?.every(Boolean) ? normalized as { path: string; windows: boolean }[] : undefined; }); if (parsed.some((p) => !p)) return "metadata-only"; const candidates = (parsed as { path: string; windows: boolean }[][]).flat(); const spoolBudget = { work: 0 }; if (tool.globs) { const match = captureMatchGlobs(tool.paths, config); if (match !== false) return match ? "drop" : "metadata-only"; for (const p of tool.paths) { const readings = captureAllReadings(captureResolve(p, config.base, config.windowsHost), config.windowsHost); if (!readings) continue; for (const candidate of readings) if (captureOutputSpool(candidate.path, spoolBudget) !== false) return "metadata-only"; } return "keep"; } const budget = { work: 0 }; for (const raw of candidates) { const candidate = { path: captureFold(raw.path), windows: raw.windows }; for (const pattern of config.patterns) { if (candidate.windows !== pattern.windows) continue; if (pattern.directory && captureGlob(pattern.directory, candidate.path, pattern.windows || captureFoldCase, budget)) return "drop"; const match = captureGlob(pattern.path, candidate.path, pattern.windows || captureFoldCase, budget); if (match === undefined) return "metadata-only"; if (match) return "drop"; } } for (const candidate of candidates) if (captureOutputSpool(candidate.path, spoolBudget) !== false) return "metadata-only"; return "keep"; } if (tool.family === "non-file" && (tool.inline || (tool.command !== undefined && captureCommandOversized(tool.command)))) return "metadata-only"; if (tool.family === "non-file" && tool.command !== undefined) { const split = captureShellSplit(tool.command, tool.powershell || config.windowsHost); const matched = captureMatchCommand(split.words, config, tool.workdir); if (matched.match !== false) return "drop"; if (split.opaque || matched.spool || (config.windowsHost && tool.workdir !== undefined && captureWindowsUnplaceable(tool.workdir, config.base))) return "metadata-only"; } return "keep"; }
+const captureRank: Record<CaptureDisposition, number> = { keep: 0, "metadata-only": 1, drop: 2 };
+// Every other marker governing a path the call names (a file-tool target or the files an `apply_patch` names, a search/list directory, file or path-like glob argument, or a shell argument with a separator resolved from its workdir, plus that directory) inspects it too, so a checkout's `ignore_paths` hold for a call made from elsewhere. Lexical; each directory is looked up once and remembered for every lookup that passes it; a glob location is looked up from its literal root (before the walk, whose one listing may spend the time budget) and, when that root lies outside the event's own checkout, every directory it could pass through is checked for a marker of its own; a glob whose `..` follows a `**` is looked up in every reading. Locations outside the own checkout come first: there unreadable targets, glob syntax the walk cannot follow, and anything past the bounds are unprovable, while running out of budget inside the own checkout ends the lookup. Mirrors `capture_lookup_locations` and `foreign_capture_decision`.
+function captureForeignConfigs(tool: CaptureTool, config: CaptureConfig, cwd: string | undefined, own: string | undefined): CaptureConfig[] { const invalid: CaptureConfig[] = [{ state: "invalid", patterns: [], base: config.base, windowsHost: config.windowsHost }]; const locations = new Map<string, [boolean, boolean]>(); let overflow = false; const add = (path: string, base: string, literal: [boolean, boolean] = [false, false]): string[] | undefined => { const absolute = /^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(path); if (!absolute && !base) return undefined; const readings = captureAllReadings(captureResolve(path, base, config.windowsHost), config.windowsHost); if (readings === false) { overflow = true; return undefined; } if (!readings) return undefined; return readings.map((candidate) => { const location = candidate.windows ? candidate.path.replace(/\//g, "\\") : candidate.path; const seen = locations.get(location); locations.set(location, seen ? [seen[0] && literal[0], seen[1] && literal[1]] : literal); return location; }); }; if (tool.family === "file") { const paths = tool.paths ?? tool.patch; if (!paths) return invalid; for (const path of paths) if (add(path, config.base) === undefined) return invalid; } else if (tool.family === "search-list") { if (!tool.search) return invalid; const roots: string[] = []; for (const root of tool.search.roots) { const found = add(root, config.base); if (found === undefined) return invalid; roots.push(...found); } if (!roots.length) roots.push(config.base); for (const pattern of tool.search.patterns.filter((p) => /[\/\\]/.test(p))) for (const root of roots) if (add(pattern, root) === undefined) return invalid; } else if (tool.family === "non-file" && tool.command !== undefined) { if (captureCommandOversized(tool.command)) return invalid; const base = captureBase(config, tool.workdir); if (base) add(base, base); const home = homedir(); const split = captureShellSplit(tool.command, tool.powershell || config.windowsHost); const words: [string, boolean, [boolean, boolean]][] = [...split.words.map(([word, tilde]) => [word, tilde, split.literal.get(word) ?? [false, false]] as [string, boolean, [boolean, boolean]]), ...split.expanded.map(([word, tilde]) => [word, tilde, [false, false]] as [string, boolean, [boolean, boolean]])]; for (const [word, tilde, literal] of words) for (const [argument] of captureShellArguments(word)) { const expanded = captureExpandTilde(argument, tilde, home, base); for (const [text, reading] of captureQuotedBraceReadings(expanded, literal)) if (/[\/\\]/.test(text)) add(text, base, reading); } } if (overflow || locations.size > CAPTURE_MAX_LOOKUP_LOCATIONS) return invalid; const markers: string[] = []; const memo: CaptureMarkerMemo = { governing: new Map(), checkouts: new Map() }; let checkout: string | undefined; if (cwd) { const root = captureMemoCheckout(resolve(cwd), memo, { dirs: 0, entries: 0, deadline: Infinity, now: Date.now, probes: -Infinity }); checkout = root && captureOwnCheckout(root) ? root : undefined; captureMemoRemember(cwd, own, memo); if (statSync(resolve(cwd), { throwIfNoEntry: false })?.isDirectory()) captureMemoNote(cwd, memo); } const budget: CaptureGlobBudget = { dirs: 0, entries: 0, deadline: captureNow() + CAPTURE_MAX_GLOB_MS, now: captureNow, probes: 0 }; const remember = (marker: string | undefined): boolean => { if (!marker || marker === own || markers.includes(marker)) return true; if (markers.length === CAPTURE_MAX_FOREIGN_MARKERS) return false; markers.push(marker); return true; }; const insideOwn = (location: string) => checkout !== undefined && (location === checkout || location.startsWith(join(checkout, "x").slice(0, -1))); const ordered = [...locations.keys()].filter((location) => !insideOwn(location)); const insideFrom = ordered.length; ordered.push(...[...locations.keys()].filter(insideOwn).sort((a, b) => a.split(/[\\/]/).length - b.split(/[\\/]/).length)); for (let index = 0; index < ordered.length; index++) { const location = ordered[index]; const walk = captureGlobWalk(location, locations.get(location)); if (walk === undefined) return invalid; const lookup = walk ? walk.root : location; const dir = captureExistingDirWithin(lookup, memo, budget); if (dir === undefined) { if (index >= insideFrom) break; return invalid; } const marker = dir === null ? null : captureMemoMarker(dir, memo, budget); if (marker === undefined) { if (index >= insideFrom) break; return invalid; } if (!remember(marker ?? undefined)) return invalid; if (walk) { const found = captureMarkersBelow(walk.root, walk.steps, checkout, budget); if (!found) return invalid; for (const marker of found) if (!remember(marker)) return invalid; } } return markers.map((marker) => captureConfigAt(marker, cwd)); }
+// Whether `key` is a file index key: non-empty, at most CAPTURE_FILE_PATH_MAX_CHARS, not rooted (`/`, `\` or a drive letter) and with no `..` segment; mirrors `valid_file_path_key`.
+function captureFileKey(key: string): boolean { return !!key && [...key].length <= CAPTURE_FILE_PATH_MAX_CHARS && !/^[\/\\]/.test(key) && !/^[A-Za-z]:/.test(key) && !key.split(/[\/\\]/).includes(".."); }
+// The nearest directory at or above `dir` holding `.git` (a worktree's `.git` file counts), the filesystem root included; mirrors `marker::checkout_root`.
+function captureCheckoutRoot(dir: string): string | undefined { for (let current = dir; ; current = dirname(current)) { if (captureExists(captureChild(current, ".git"))) return current; if (dirname(current) === current) return undefined; } }
+// A path's prefix (a Windows drive, `//server/share`, or a verbatim `\\?\` one), whether it is rooted, and its segments with `.` and `..` folded lexically, as Rust's `Path` reads it on that host: on Windows `\` and `/` both separate, except after a verbatim prefix, where only `\` does; elsewhere `\` is a filename character, which the policy's `captureNormalize` folds and the index must not.
+function captureFileParts(path: string, windowsHost: boolean): { prefix: string; rooted: boolean; segments: string[] } { const verbatim = windowsHost ? /^\\{2}\?\\(?:UNC\\[^\\]+\\[^\\]+|[A-Za-z]:(?=\\|$)|[^\\]+)/.exec(path) : null; const unc = windowsHost && !verbatim ? /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)/.exec(path) : null; const drive = windowsHost && !verbatim && !unc ? /^[A-Za-z]:/.exec(path) : null; const prefix = verbatim ? (/^\\{2}\?\\[A-Za-z]:$/.test(verbatim[0]) ? verbatim[0].toUpperCase() : verbatim[0]) : unc ? `//${unc[1]}/${unc[2]}` : drive ? drive[0].toUpperCase() : ""; const rest = path.slice((verbatim ?? unc ?? drive)?.[0].length ?? 0); const rooted = !!verbatim || !!unc || (windowsHost ? /^[\\/]/ : /^\//).test(rest); return { prefix, rooted, segments: captureFoldSegments(rest.split(verbatim ? "\\" : windowsHost ? /[\\/]/ : "/"), rooted) }; }
+// Path segments with empty and `.` ones dropped and `..` folded, as `lexically_normalize` does: a `..` above the root is dropped, one leading a relative path is kept.
+function captureFoldSegments(parts: string[], rooted: boolean): string[] { const segments: string[] = []; for (const x of parts) { if (!x || x === ".") continue; if (x === ".." && segments.length && segments[segments.length - 1] !== "..") segments.pop(); else if (x !== ".." || !rooted) segments.push(x); } return segments; }
+// `target` read from the lexical cwd `base` the way `Path::join` reads it, component by component (a rooted target keeps only the base's drive or share, a drive-relative one replaces the base, and a relative one is appended, so its `/` separates even under a verbatim base), made relative to `checkout` and `/`-separated, or why it cannot be; mirrors the path steps of `file_path_field`. The Windows rules are std's: https://doc.rust-lang.org/std/path/struct.PathBuf.html#method.push and https://doc.rust-lang.org/std/path/enum.Prefix.html.
+function captureFileRelative(target: string, base: string, checkout: string, windowsHost: boolean): { path: string } | { skipped: string } { const own = captureFileParts(target, windowsHost); const from = captureFileParts(base, windowsHost); const joined = own.prefix ? own : { prefix: from.prefix, rooted: own.rooted || from.rooted, segments: own.rooted ? own.segments : captureFoldSegments([...from.segments, ...own.segments], from.rooted) }; const root = captureFileParts(checkout, windowsHost); if (joined.prefix !== root.prefix || joined.rooted !== root.rooted || root.segments.some((segment, index) => joined.segments[index] !== segment)) return { skipped: "outside_checkout" }; const key = joined.segments.slice(root.segments.length).join("/"); return captureFileKey(key) ? { path: key } : { skipped: "refused" }; }
+// The file an OMP `read` or `write` path names (`captureOmpReadings`), as OMP resolves it: the full name when a file has it, else the longest part before a `:` or `?` that names one (`src/app.ts:5-9` is `src/app.ts`, `vault.zip:notes/a.md` the archive), else the full name; any other path is itself.
+function captureOmpTarget(path: string, readings: string[] | undefined, base: string): string { if (!readings?.length || captureExists(resolve(base, path))) return path; for (let i = readings.length - 1; i >= 0; i--) if (captureExists(resolve(base, readings[i]))) return readings[i]; return path; }
+// The reserved `_ai_memory_file` field of a kept file-tool post (#1843): the one file the call names, relative to the checkout root of the lexical cwd, or why it has none; undefined when the call names no single file. An event without a cwd has no checkout to key the path to, so it is `no_checkout` rather than an absent field, which the server would count as an older client. The key is relative to the event's own checkout: these integrations do not reroute a tool event into the checkout an absolute target names, as the native `tool_location_routing_cwd` does, so such a target is `outside_checkout` here. Lexical like the policy, so a symlinked cwd is not resolved, and relative to the nearest `.git` rather than the marker, so two worktrees produce the same key. The path rules follow the OS the plugin runs on, as the native client's `Path` does, not the cwd's spelling (a POSIX `//home/u` is no share), and the base is the cwd as spelled, not the policy's Windows respelling (`\\?\C:\repo` stays verbatim); mirrors `file_path_field`.
+function captureFileField(tool: CaptureTool, cwd: string | undefined): { version: 1; path?: string; skipped?: string } | undefined { const targets = tool.paths ?? tool.patch; if (tool.family !== "file" || targets?.length !== 1 || tool.globs) return undefined; const base = cwd && resolve(cwd); const root = base ? captureCheckoutRoot(base) : undefined; return { version: 1, ...(root === undefined ? { skipped: "no_checkout" } : captureFileRelative(captureOmpTarget(targets[0], tool.readings, base), base, root, typeof process !== "undefined" && process.platform === "win32")) }; }
+function capturePolicy(payload: Record<string, unknown>, cwd: string | undefined, event?: string): { disposition: CaptureDisposition; protocol?: CaptureProtocol; serverRoutedProfile?: string; payload: Record<string, unknown> } { if (captureOwnedExternally()) return { disposition: "drop", payload }; const serverRoute = captureServerRouted(cwd); if (serverRoute) return { disposition: "drop", ...(serverRoute.profile ? { serverRoutedProfile: serverRoute.profile } : {}), payload }; const markerPresent = !!findMarker(cwd); if (CAPTURE_MODE === "allowlist" && !markerPresent) return { disposition: "drop", payload }; const own = findMarker(cwd); let config = captureConfigAt(own, cwd); const tool = captureTool(payload); let disposition = captureDecide(tool, config); if (disposition !== "drop" && tool.family !== "unknown") for (const other of captureForeignConfigs(tool, config, cwd, own)) { const decided = captureDecide(tool, other); if (captureRank[decided] > captureRank[disposition]) { disposition = decided; config = other; } } const file = event === "post-tool-use" && disposition === "keep" ? captureFileField(tool, cwd) : undefined; if (config.state === "inactive") return { disposition, payload: file ? { ...payload, _ai_memory_file: file } : payload }; const extraction = config.state === "active" && tool.family === "search-list" ? "not-applicable" : tool.extraction === "not-applicable" ? "extracted" : tool.extraction; const protocol: CaptureProtocol = { version: CAPTURE_POLICY_V1, disposition, policy_state: config.state, tool_family: tool.family, path_count: tool.paths?.length ?? 0, extraction_state: extraction }; if (disposition === "metadata-only") { const session = payload.sessionID ?? payload.sessionId ?? payload.session_id; const routing = typeof payload.cwd === "string" ? payload.cwd : cwd; return { disposition, protocol, payload: { ...(typeof session === "string" ? { session_id: session } : {}), ...(typeof routing === "string" ? { cwd: routing } : {}), tool_family: tool.family, tool_name: tool.family, ...(tool.callID ? { tool_call_id: tool.callID } : {}), _ai_memory_capture: protocol } }; } if (disposition === "keep") return { disposition, protocol, payload: { ...payload, _ai_memory_capture: protocol, ...(file ? { _ai_memory_file: file } : {}) } }; return { disposition, protocol, payload }; }
 "##;
-    TEMPLATE.replace("__AI_MEMORY_CAPTURE_MODE__", capture_mode)
+    let names = |names: &[&str]| {
+        let quoted: Vec<String> = names.iter().map(|name| ts_string_literal(name)).collect();
+        format!("[{}]", quoted.join(", "))
+    };
+    TEMPLATE
+        .replace("__AI_MEMORY_CAPTURE_MODE__", capture_mode)
+        .replace(
+            "__AI_MEMORY_FILE_TOOLS__",
+            &names(capture_policy::FILE_TOOL_NAMES),
+        )
+        .replace(
+            "__AI_MEMORY_SEARCH_TOOLS__",
+            &names(capture_policy::SEARCH_LIST_TOOL_NAMES),
+        )
+        .replace(
+            "__AI_MEMORY_NON_FILE_TOOLS__",
+            &names(capture_policy::NON_FILE_TOOL_NAMES),
+        )
+        .replace(
+            "__AI_MEMORY_INLINE_CODE_TOOLS__",
+            &names(capture_policy::INLINE_CODE_TOOL_NAMES),
+        )
+        .replace(
+            "__AI_MEMORY_OUTPUT_READER_TOOLS__",
+            &names(capture_policy::OUTPUT_READER_TOOL_NAMES),
+        )
+        .replace(
+            "__AI_MEMORY_OMP_PATH_TOOLS__",
+            &names(capture_policy::OMP_PATH_TOOL_NAMES),
+        )
+        .replace(
+            "__AI_MEMORY_MAX_COMMAND_CHARS__",
+            &capture_policy::MAX_SHELL_COMMAND_CHARS.to_string(),
+        )
+        .replace(
+            "__AI_MEMORY_FILE_PATH_MAX_CHARS__",
+            &ai_memory_core::FILE_PATH_MAX_CHARS.to_string(),
+        )
 }
 
 /// Build the Claude Code `settings.json` fragment that wires the
@@ -358,7 +941,7 @@ pub(crate) fn build_claude_code_payload(
     server_url: &str,
     auth_token: Option<&str>,
 ) -> serde_json::Value {
-    build_hook_payload_for_platform(
+    with_claude_session_end_timeout(build_hook_payload_for_platform(
         &CLAUDE_CODE_EVENTS,
         emit_root,
         server_url,
@@ -370,7 +953,7 @@ pub(crate) fn build_claude_code_payload(
             None,
             None,
         ),
-    )
+    ))
 }
 
 pub(crate) fn build_claude_code_payload_with_data_dir(
@@ -380,6 +963,7 @@ pub(crate) fn build_claude_code_payload_with_data_dir(
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
     capture_assistant: bool,
+    absolute_paths: bool,
 ) -> serde_json::Value {
     build_claude_code_payload_with_data_dir_for_platform(
         emit_root,
@@ -388,6 +972,7 @@ pub(crate) fn build_claude_code_payload_with_data_dir(
         data_dir,
         project_strategy,
         capture_assistant,
+        absolute_paths,
         HookCommandPlatform::for_bash_runner(),
     )
 }
@@ -400,6 +985,7 @@ pub(crate) fn build_claude_code_script_payload_for_test(
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
     capture_assistant: bool,
+    absolute_paths: bool,
 ) -> serde_json::Value {
     build_claude_code_payload_with_data_dir_for_platform(
         emit_root,
@@ -408,10 +994,12 @@ pub(crate) fn build_claude_code_script_payload_for_test(
         data_dir,
         project_strategy,
         capture_assistant,
+        absolute_paths,
         HookCommandPlatform::Posix,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_claude_code_payload_with_data_dir_for_platform(
     emit_root: &Path,
     server_url: &str,
@@ -419,9 +1007,10 @@ fn build_claude_code_payload_with_data_dir_for_platform(
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
     capture_assistant: bool,
+    absolute_paths: bool,
     platform: HookCommandPlatform,
 ) -> serde_json::Value {
-    build_hook_payload_for_platform(
+    with_claude_session_end_timeout(build_hook_payload_for_platform(
         &CLAUDE_CODE_EVENTS,
         emit_root,
         server_url,
@@ -429,12 +1018,26 @@ fn build_claude_code_payload_with_data_dir_for_platform(
         HookShape::Nested,
         HookCommandContext::new(platform, "claude-code", data_dir, project_strategy)
             .allow_claude_windows_exec()
-            .with_capture_assistant(capture_assistant),
-    )
+            .with_capture_assistant(capture_assistant)
+            .with_absolute_paths(absolute_paths),
+    ))
+}
+
+fn with_claude_session_end_timeout(mut payload: Value) -> Value {
+    if let Some(handler) = payload
+        .pointer_mut("/hooks/SessionEnd/0/hooks/0")
+        .and_then(Value::as_object_mut)
+    {
+        handler.insert(
+            "timeout".into(),
+            Value::from(CLAUDE_SESSION_END_TIMEOUT_SECS),
+        );
+    }
+    payload
 }
 
 /// Grok Build CLI hook payload for docker/setup-agent script snippets.
-/// Grok shares Claude Code's JSON shape and event vocabulary, but uses
+/// Grok shares Claude Code's JSON shape (`GROK_EVENTS`), but uses
 /// its own script bundle so script fallback keeps `agent=grok` and never
 /// destructively fetches handoffs on SessionStart.
 #[must_use]
@@ -444,7 +1047,7 @@ pub(crate) fn build_grok_payload(
     auth_token: Option<&str>,
 ) -> serde_json::Value {
     build_hook_payload_for_platform(
-        &CLAUDE_CODE_EVENTS,
+        &GROK_EVENTS,
         emit_root,
         server_url,
         auth_token,
@@ -455,6 +1058,38 @@ pub(crate) fn build_grok_payload(
             None,
             None,
         ),
+    )
+}
+
+/// DeepSeek Harness (DSH) hook payload: a Claude Code `hooks.json` document
+/// the official `@deepseek-ai/dsh-hooks-claude-code` bridge consumes via its
+/// `configPath` setting. Commands are rendered for the current platform
+/// (native `ai-memory hook --event … --agent dsh` commands by default, so
+/// capture gets the local spool and capture-policy v1 enforcement; script
+/// commands under an `AI_MEMORY_HOOK_PLATFORM` override). The payload only
+/// covers [`DSH_EVENTS`] — no `PreCompact` or `SessionEnd`.
+#[must_use]
+pub(crate) fn build_dsh_hooks_payload(
+    emit_root: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+    absolute_paths: bool,
+) -> serde_json::Value {
+    build_hook_payload_for_platform(
+        &DSH_EVENTS,
+        emit_root,
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::current(),
+            "dsh",
+            data_dir,
+            project_strategy,
+        )
+        .with_absolute_paths(absolute_paths),
     )
 }
 
@@ -628,28 +1263,64 @@ pub(crate) const ZCODE_HOOK_TIMEOUT_MS: u64 = 10_000;
 /// (same reasoning as Kiro v2's `max_output_size`).
 pub(crate) const ZCODE_HOOK_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-/// Hermes Agent lifecycle events ai-memory hooks. Each pair is
-/// `(event-name-in-~/.hermes/config.yaml, native `hook --event` value)`.
+/// Hermes Agent tool events ai-memory hooks. Each pair is
+/// `(event-name-in-the-Hermes-config.yaml, native `hook --event` value)`.
 ///
-/// Verified against Hermes v0.21.4 (`agent/shell_hooks.py`): a configured
+/// Verified against Hermes v0.22.2 (`agent/shell_hooks.py`): a configured
 /// `command` is split into argv by `shlex.split` and executed **without a
 /// shell**, with the event JSON on stdin — so the generated block invokes the
 /// native `hook` subcommand, the same shape Zero and ZCode use, and no
-/// `.sh`/`.ps1` bundle is staged. Only the two tool events are wired: their
-/// payload carries `tool_name` / `tool_input`, the envelope the router already
-/// maps for `agent=hermes`. Session lifecycle stays with the memory-provider
-/// plugin (`on_session_end`), so a hook-driven `session-end` cannot
-/// double-close a Hermes session.
-pub(crate) const HERMES_EVENTS: [(&str, &str); 2] = [
+/// `.sh`/`.ps1` bundle is staged. Hermes fires a shell hook for every event it
+/// defines, with one stdin envelope (`hook_event_name`, `tool_name`,
+/// `tool_input`, `session_id`, `cwd`, `extra`).
+pub(crate) const HERMES_TOOL_EVENTS: [(&str, &str); 2] = [
     ("pre_tool_call", "pre-tool-use"),
     ("post_tool_call", "post-tool-use"),
 ];
 
+/// Hermes session lifecycle events, mapped by meaning rather than name:
+///
+/// - `on_session_start` fires on a new session's first turn. Hermes ignores
+///   its stdout, so it only records the start; the handoff is never fetched
+///   there, because that fetch claims it.
+/// - `pre_llm_call` fires before every turn with the prompt in
+///   `extra.user_message`. Its `{"context": ...}` stdout carries any pending
+///   handoff into the turn, including after a native Hermes session resumes.
+/// - `on_session_end` fires at the end of **every turn**, not of the session,
+///   so it is a turn boundary (`stop`).
+/// - `on_session_finalize` is the real end: CLI exit, `/new`, gateway
+///   shutdown. A gateway session that expires idle is never finalized, which
+///   `ai-memory finalize-session --agent hermes` covers.
+///
+/// `post_llm_call` (assistant text) and `subagent_*` are not wired: assistant
+/// capture is native-only, and a delegated child is not a session of its own.
+pub(crate) const HERMES_LIFECYCLE_EVENTS: [(&str, &str); 4] = [
+    ("on_session_start", "session-start"),
+    ("pre_llm_call", "user-prompt-submit"),
+    ("on_session_end", "stop"),
+    ("on_session_finalize", "session-end"),
+];
+
+/// Which Hermes events the generated `hooks:` block wires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HermesHookSet {
+    /// Tool and lifecycle events: ai-memory owns the whole Hermes session.
+    Full,
+    /// Tool events only. The community ai-memory memory-provider plugin
+    /// already posts prompts and session ends and claims the handoff, so a
+    /// second lifecycle path would capture each prompt twice and race it for
+    /// the handoff.
+    ToolsOnly,
+}
+
 /// Wall-clock bound written into each Hermes hook entry. Capture POSTs are
-/// fire-and-forget, so this only bounds a hung `hook` invocation.
+/// fire-and-forget and the prompt-time handoff fetch has its own short
+/// timeout, so this only bounds a hung `hook` invocation. Hermes bounds a
+/// blocking hook's callback at 30 s by default, and `pre_llm_call` holds
+/// the turn while it runs, so the entry stays well under that.
 pub(crate) const HERMES_HOOK_TIMEOUT_SECONDS: u64 = 20;
 
-/// The ready-to-paste `hooks:` block for `~/.hermes/config.yaml`.
+/// The ready-to-paste `hooks:` block for the Hermes home's `config.yaml`.
 ///
 /// `command:` must be a bare argv line — Hermes splits it itself, so the
 /// `KEY=value script` prefix every shell-run harness gets would be parsed as
@@ -664,6 +1335,7 @@ pub(crate) fn build_hermes_hooks_yaml(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    hook_set: HermesHookSet,
 ) -> String {
     build_hermes_hooks_yaml_for_platform(
         server_url,
@@ -674,7 +1346,18 @@ pub(crate) fn build_hermes_hooks_yaml(
             data_dir,
             project_strategy,
         ),
+        hook_set,
     )
+}
+
+/// The events [`build_hermes_hooks_yaml`] wires for `hook_set`, tool events
+/// first.
+pub(crate) fn hermes_events(hook_set: HermesHookSet) -> Vec<(&'static str, &'static str)> {
+    let mut events = HERMES_TOOL_EVENTS.to_vec();
+    if hook_set == HermesHookSet::Full {
+        events.extend(HERMES_LIFECYCLE_EVENTS);
+    }
+    events
 }
 
 /// Platform-forced variant, so a test can pin POSIX/Windows instead of
@@ -683,9 +1366,10 @@ fn build_hermes_hooks_yaml_for_platform(
     server_url: &str,
     auth_token: Option<&str>,
     context: HookCommandContext<'_>,
+    hook_set: HermesHookSet,
 ) -> String {
     let mut out = String::from("hooks:\n");
-    for (hermes_event, our_event) in HERMES_EVENTS {
+    for (hermes_event, our_event) in hermes_events(hook_set) {
         // The native platforms derive the event token from the script stem, so
         // the synthetic filename carries the ai-memory event name.
         let command = hook_command(
@@ -734,9 +1418,10 @@ pub(crate) fn build_grok_payload_with_data_dir(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> serde_json::Value {
     build_hook_payload_for_platform(
-        &CLAUDE_CODE_EVENTS,
+        &GROK_EVENTS,
         emit_root,
         server_url,
         auth_token,
@@ -746,7 +1431,8 @@ pub(crate) fn build_grok_payload_with_data_dir(
             "grok",
             data_dir,
             project_strategy,
-        ),
+        )
+        .with_absolute_paths(absolute_paths),
     )
 }
 
@@ -761,6 +1447,7 @@ pub(crate) fn build_devin_payload_with_data_dir(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> serde_json::Value {
     build_hook_payload_for_platform(
         &DEVIN_EVENTS,
@@ -771,6 +1458,213 @@ pub(crate) fn build_devin_payload_with_data_dir(
         HookCommandContext::new(
             HookCommandPlatform::for_bash_runner(),
             "devin",
+            data_dir,
+            project_strategy,
+        )
+        .with_absolute_paths(absolute_paths),
+    )
+}
+
+/// `{"hooks": <event map>}` for Factory Droid (#1240). `~/.factory/hooks.json`
+/// holds the event map itself, with no wrapper key, in Claude Code's nested
+/// shape (`"Event": [{"matcher": "", "hooks": [{"type": "command",
+/// "command": …}]}]`). Droid runs each `command` through
+/// a shell with the Claude Code-shaped event JSON on stdin, so every entry
+/// invokes the native `ai-memory hook` command; there is no script bundle to
+/// fall back to, so the platform is always a native one, whatever
+/// `AI_MEMORY_HOOK_PLATFORM` asks for. An empty matcher fires on every tool
+/// and every SessionStart source.
+pub(crate) fn build_droid_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+) -> Value {
+    build_hook_payload_for_platform(
+        &DROID_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "droid",
+            data_dir,
+            project_strategy,
+        ),
+    )
+}
+
+/// `{"hooks": <event map>}` for Meta Muse Code: the `hooks` key of
+/// `${XDG_CONFIG_HOME:-~/.config}/muse/settings.json`, in Claude Code's nested
+/// shape with an empty matcher (every tool, every `SessionStart` source).
+/// Muse runs each `command` through a shell with a cleared environment and
+/// the Claude Code-shaped event JSON on stdin, so every entry invokes the
+/// native `ai-memory hook` command with its server, data dir and agent baked
+/// in; there is no script bundle, whatever `AI_MEMORY_HOOK_PLATFORM` asks
+/// for. Each handler carries [`MUSE_HOOK_TIMEOUT_SECS`].
+pub(crate) fn build_muse_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+) -> Value {
+    let mut payload = build_hook_payload_for_platform(
+        &MUSE_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "muse",
+            data_dir,
+            project_strategy,
+        ),
+    );
+    if let Some(events) = payload.get_mut("hooks").and_then(Value::as_object_mut) {
+        for groups in events.values_mut().filter_map(Value::as_array_mut) {
+            for handler in groups
+                .iter_mut()
+                .filter_map(|group| group.get_mut("hooks").and_then(Value::as_array_mut))
+                .flatten()
+                .filter_map(Value::as_object_mut)
+            {
+                handler.insert("timeout".into(), Value::from(MUSE_HOOK_TIMEOUT_SECS));
+            }
+        }
+    }
+    payload
+}
+
+/// `{"hooks": <event map>}` for Tencent CodeBuddy Code (#1299). The `hooks`
+/// key of `~/.codebuddy/settings.json` holds Claude Code's nested shape
+/// (`"Event": [{"matcher": "", "hooks": [{"type": "command", "command": …}]}]`).
+/// CodeBuddy runs each `command` with the Claude Code-shaped event JSON on
+/// stdin, so every entry invokes the native `ai-memory hook` command; there
+/// is no script bundle, whatever `AI_MEMORY_HOOK_PLATFORM` asks for. An empty
+/// matcher fires on every tool and every SessionStart source.
+pub(crate) fn build_codebuddy_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+) -> Value {
+    build_hook_payload_for_platform(
+        &CODEBUDDY_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "codebuddy",
+            data_dir,
+            project_strategy,
+        ),
+    )
+}
+
+/// `{"hooks": <event map>}` for Tencent WorkBuddy. The `hooks` key of
+/// `~/.workbuddy/settings.json` holds Claude Code's nested shape
+/// (`"Event": [{"matcher": "", "hooks": [{"type": "command", "command": …}]}]`).
+/// WorkBuddy runs each `command` with CodeBuddy's Claude Code-shaped event
+/// JSON on stdin, so every entry invokes the native `ai-memory hook` command;
+/// there is no script bundle. No `SessionEnd` is wired because WorkBuddy never
+/// fires one.
+pub(crate) fn build_workbuddy_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+) -> Value {
+    build_hook_payload_for_platform(
+        &WORKBUDDY_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "workbuddy",
+            data_dir,
+            project_strategy,
+        ),
+    )
+}
+
+/// `{"hooks": <event map>}` for Qoder's `~/.qoder/settings.json`.
+pub(crate) fn build_qoder_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+) -> Value {
+    build_hook_payload_for_platform(
+        &QODER_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "qoder",
+            data_dir,
+            project_strategy,
+        ),
+    )
+}
+
+/// `{"hooks": <event map>}` for IBM Bob's
+/// `~/.bob/settings/settings.json`. Bob's outer event groups have the same
+/// nested shape as Claude Code, but `matcher` is valid only on tool events;
+/// omitting it matches every tool and keeps lifecycle entries schema-valid.
+/// Bob runs the command through the platform shell with the event JSON on
+/// stdin, so each entry invokes ai-memory's native hook command directly.
+pub(crate) fn build_ibm_bob_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+) -> Value {
+    build_hook_payload_for_platform(
+        &IBM_BOB_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::NestedWithoutMatcher,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "ibm-bob",
+            data_dir,
+            project_strategy,
+        ),
+    )
+}
+
+/// `{"hooks": <event map>}` for Qwen Code's `~/.qwen/settings.json`. The
+/// `hooks` key holds Claude Code's nested shape (`"Event": [{"matcher": "",
+/// "hooks": [{"type": "command", "command": …}]}]`). Qwen runs each
+/// `command` with the Claude Code-shaped event JSON on stdin
+/// (<https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/>),
+/// so every entry invokes the native `ai-memory hook` command; there is no
+/// script bundle. An empty matcher fires on every tool and every
+/// SessionStart source.
+pub(crate) fn build_qwen_code_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+) -> Value {
+    build_hook_payload_for_platform(
+        &QWEN_CODE_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "qwen-code",
             data_dir,
             project_strategy,
         ),
@@ -793,6 +1687,7 @@ pub(crate) fn build_pool_settings_yaml_with_data_dir(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> String {
     build_pool_settings_yaml_for_platform(
         emit_root,
@@ -803,7 +1698,8 @@ pub(crate) fn build_pool_settings_yaml_with_data_dir(
             "pool",
             data_dir,
             project_strategy,
-        ),
+        )
+        .with_absolute_paths(absolute_paths),
     )
 }
 
@@ -852,7 +1748,7 @@ fn build_pool_settings_yaml_for_platform(
 /// Emit a YAML single-quoted scalar: wrap in `'…'`, doubling any embedded
 /// `'`. Single-quote style is the only YAML form in which the POSIX shell
 /// quoting inside the hook command survives byte-for-byte.
-fn yaml_single_quote(s: &str) -> String {
+pub(crate) fn yaml_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -875,6 +1771,14 @@ pub(crate) enum HookShape {
     /// `hooks.json` also requires a sibling `version: 1` key at
     /// the top level — handled by the caller's apply path.
     Flat,
+    /// GitHub Copilot CLI: `"E": [ { "type":"command", "command":"..." } ]`.
+    /// Entries sit directly in the event array like Cursor's, but with no
+    /// `matcher`: Copilot rejects it on `sessionStart`/`sessionEnd`/
+    /// `userPromptSubmitted`/`agentStop`/`subagentStop`/`errorOccurred` and
+    /// treats it as an optional filter elsewhere, so omitting it everywhere
+    /// means "fire on every invocation". The file's top-level `version: 1` is
+    /// handled by the caller's apply path, as for Cursor.
+    FlatWithoutMatcher,
 }
 
 /// One hook profile = (event vocabulary, JSON shape). Each agent
@@ -900,13 +1804,20 @@ pub(crate) struct HookProfile {
 /// root-session-only event that runs synchronously during thread
 /// teardown. Codex still has no `SubagentStart`/`SubagentStop` in a
 /// first-party-supported form here, so those stay Claude-Code-only.
-pub(crate) const CODEX_EVENTS: [(&str, &str); 7] = [
+///
+/// `Interrupt` runs instead of `Stop` when the user interrupts the turn, with
+/// the common fields only (`codex-rs/hooks/src/schema.rs`,
+/// `InterruptCommandInput`, rust-v0.169.0; already accepted by the hooks
+/// file in rust-v0.154.0, whose event map ignores names it does not know).
+/// It reuses the stop script and the server reads it from the payload.
+pub(crate) const CODEX_EVENTS: [(&str, &str); 8] = [
     ("SessionStart", "session-start.sh"),
     ("UserPromptSubmit", "user-prompt-submit.sh"),
     ("PreToolUse", "pre-tool-use.sh"),
     ("PostToolUse", "post-tool-use.sh"),
     ("PreCompact", "pre-compact.sh"),
     ("Stop", "stop.sh"),
+    ("Interrupt", "stop.sh"),
     ("SessionEnd", "session-end.sh"),
 ];
 
@@ -941,11 +1852,17 @@ pub(crate) const CURSOR_EVENTS: [(&str, &str); 8] = [
 /// PascalCase. The vocab DIFFERS from Claude Code's:
 ///   - `BeforeTool` / `AfterTool` instead of `PreToolUse` / `PostToolUse`
 ///   - `PreCompress` instead of `PreCompact`
-///   - No `UserPromptSubmit` equivalent (skipped)
-///   - No `Stop` event (SessionEnd covers it)
-pub(crate) const GEMINI_EVENTS: [(&str, &str); 5] = [
+///   - `BeforeAgent` instead of `UserPromptSubmit`: it fires once per user
+///     prompt, whose `prompt` also carries every `@`-referenced file that
+///     `ai_memory_hooks::strip_gemini_prompt_expansion` cuts
+///   - `AfterAgent` instead of `Stop`: it fires once per turn, after the
+///     final reply, which it carries as `prompt_response` and the
+///     assistant-message strip removes
+pub(crate) const GEMINI_EVENTS: [(&str, &str); 7] = [
     ("SessionStart", "session-start.sh"),
     ("SessionEnd", "session-end.sh"),
+    ("BeforeAgent", "user-prompt-submit.sh"),
+    ("AfterAgent", "stop.sh"),
     ("BeforeTool", "pre-tool-use.sh"),
     ("AfterTool", "post-tool-use.sh"),
     ("PreCompress", "pre-compact.sh"),
@@ -961,6 +1878,13 @@ pub(crate) const CODEX_PROFILE: HookProfile = HookProfile {
 pub(crate) const COMMAND_CODE_PROFILE: HookProfile = HookProfile {
     events: &COMMAND_CODE_EVENTS,
     shape: HookShape::NestedWithoutMatcher,
+};
+/// Copilot keeps its flat entry shape even with PascalCase event names — only
+/// the payload sent to the script switches to snake_case — so this is
+/// `FlatWithoutMatcher`, not Claude's `Nested` (see the variant's doc).
+pub(crate) const COPILOT_CLI_PROFILE: HookProfile = HookProfile {
+    events: &COPILOT_CLI_EVENTS,
+    shape: HookShape::FlatWithoutMatcher,
 };
 pub(crate) const CURSOR_PROFILE: HookProfile = HookProfile {
     events: &CURSOR_EVENTS,
@@ -981,8 +1905,16 @@ pub(crate) const ANTIGRAVITY_TOOL_EVENTS: [(&str, &str); 2] = [
     ("PostToolUse", "post-tool-use.sh"),
 ];
 
-pub(crate) const ANTIGRAVITY_LIFECYCLE_EVENTS: [(&str, &str); 2] =
-    [("PreInvocation", "session-start.sh"), ("Stop", "stop.sh")];
+/// `SessionStart` starts a conversation and delivers the handoff.
+/// `PreInvocation` fires before every model call; its invocation zero starts
+/// a user turn, where the native hook recovers the turn's prompts from the
+/// transcript, and stands in for `SessionStart` on builds that have none.
+/// `Stop` ends one execution loop; a finished, idle one is a turn checkpoint.
+pub(crate) const ANTIGRAVITY_LIFECYCLE_EVENTS: [(&str, &str); 3] = [
+    ("SessionStart", "session-start.sh"),
+    ("PreInvocation", "pre-invocation.sh"),
+    ("Stop", "stop.sh"),
+];
 
 /// Build the Antigravity CLI (`agy`) `hooks.json` payload.
 ///
@@ -990,8 +1922,8 @@ pub(crate) const ANTIGRAVITY_LIFECYCLE_EVENTS: [(&str, &str); 2] =
 /// maps hook-group names to their event configurations. Each group
 /// can contain any subset of the supported events. Tool events
 /// (`PreToolUse`, `PostToolUse`) use the nested shape with matcher;
-/// lifecycle events (`PreInvocation`, `Stop`) use a flat handler
-/// list where matcher is ignored.
+/// lifecycle events (`SessionStart`, `PreInvocation`, `Stop`) use a flat
+/// handler list where matcher is ignored.
 ///
 /// The output is `{ "ai-memory": { <events> } }`.
 pub(crate) fn build_antigravity_payload_with_data_dir(
@@ -1000,6 +1932,7 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> serde_json::Value {
     build_antigravity_payload_for_platform(
         emit_root,
@@ -1009,9 +1942,11 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
         "antigravity-cli",
         data_dir,
         project_strategy,
+        absolute_paths,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_antigravity_payload_for_platform(
     emit_root: &Path,
     server_url: &str,
@@ -1020,6 +1955,7 @@ fn build_antigravity_payload_for_platform(
     agent: &str,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> serde_json::Value {
     let mut group = serde_json::Map::new();
 
@@ -1031,7 +1967,8 @@ fn build_antigravity_payload_for_platform(
             &abs,
             server_url,
             auth_token,
-            HookCommandContext::new(platform, agent, data_dir, project_strategy),
+            HookCommandContext::new(platform, agent, data_dir, project_strategy)
+                .with_absolute_paths(absolute_paths),
             HookShape::Nested,
         ));
         group.insert(
@@ -1051,7 +1988,8 @@ fn build_antigravity_payload_for_platform(
             &abs,
             server_url,
             auth_token,
-            HookCommandContext::new(platform, agent, data_dir, project_strategy),
+            HookCommandContext::new(platform, agent, data_dir, project_strategy)
+                .with_absolute_paths(absolute_paths),
             HookShape::Flat,
         ));
         group.insert((*event).to_string(), Value::Array(vec![handler]));
@@ -1080,6 +2018,7 @@ pub(crate) fn build_profile_payload(
         None,
         None,
         false,
+        false,
     )
 }
 
@@ -1096,6 +2035,7 @@ pub(crate) fn build_profile_payload_for_agent(
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
     capture_assistant: bool,
+    absolute_paths: bool,
 ) -> serde_json::Value {
     build_hook_payload(
         profile.events,
@@ -1109,11 +2049,13 @@ pub(crate) fn build_profile_payload_for_agent(
             data_dir,
             project_strategy,
         )
-        .with_capture_assistant(capture_assistant),
+        .with_capture_assistant(capture_assistant)
+        .with_absolute_paths(absolute_paths),
     )
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_profile_script_payload_for_test(
     profile: &HookProfile,
     emit_root: &Path,
@@ -1122,6 +2064,7 @@ pub(crate) fn build_profile_script_payload_for_test(
     agent: &str,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> serde_json::Value {
     build_hook_payload(
         profile.events,
@@ -1134,7 +2077,8 @@ pub(crate) fn build_profile_script_payload_for_test(
             agent,
             data_dir,
             project_strategy,
-        ),
+        )
+        .with_absolute_paths(absolute_paths),
     )
 }
 
@@ -1164,6 +2108,7 @@ pub(crate) fn kimi_code_hook_commands(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> Vec<(&'static str, String)> {
     kimi_code_hook_commands_for_platform(
         emit_root,
@@ -1172,6 +2117,7 @@ pub(crate) fn kimi_code_hook_commands(
         HookCommandPlatform::current(),
         data_dir,
         project_strategy,
+        absolute_paths,
     )
 }
 
@@ -1182,6 +2128,7 @@ fn kimi_code_hook_commands_for_platform(
     platform: HookCommandPlatform,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> Vec<(&'static str, String)> {
     KIMI_CODE_EVENTS
         .iter()
@@ -1192,7 +2139,8 @@ fn kimi_code_hook_commands_for_platform(
                 &abs,
                 server_url,
                 auth_token,
-                HookCommandContext::new(platform, "kimi-code", data_dir, project_strategy),
+                HookCommandContext::new(platform, "kimi-code", data_dir, project_strategy)
+                    .with_absolute_paths(absolute_paths),
             );
             (*event, command)
         })
@@ -1219,6 +2167,7 @@ pub(crate) fn build_kiro_cli_v2_hooks_value(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> serde_json::Map<String, Value> {
     build_kiro_cli_v2_hooks_value_for_platform(
         emit_root,
@@ -1227,6 +2176,7 @@ pub(crate) fn build_kiro_cli_v2_hooks_value(
         HookCommandPlatform::current(),
         data_dir,
         project_strategy,
+        absolute_paths,
     )
 }
 
@@ -1242,6 +2192,7 @@ fn build_kiro_cli_v2_hooks_value_for_platform(
     platform: HookCommandPlatform,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> serde_json::Map<String, Value> {
     let mut hooks = serde_json::Map::new();
     for (event, script) in KIRO_CLI_V2_EVENTS {
@@ -1251,7 +2202,8 @@ fn build_kiro_cli_v2_hooks_value_for_platform(
             &abs,
             server_url,
             auth_token,
-            HookCommandContext::new(platform, "kiro-cli", data_dir, project_strategy),
+            HookCommandContext::new(platform, "kiro-cli", data_dir, project_strategy)
+                .with_absolute_paths(absolute_paths),
         );
         let mut entry = serde_json::Map::new();
         entry.insert("command".to_string(), Value::String(command));
@@ -1275,6 +2227,7 @@ pub(crate) fn build_kiro_cli_v3_hooks_value(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> Value {
     let platform = HookCommandPlatform::current();
     let hooks = KIRO_CLI_V3_EVENTS
@@ -1285,7 +2238,8 @@ pub(crate) fn build_kiro_cli_v3_hooks_value(
                 &emit_root.join(platform_script.as_ref()),
                 server_url,
                 auth_token,
-                HookCommandContext::new(platform, "kiro-cli", data_dir, project_strategy),
+                HookCommandContext::new(platform, "kiro-cli", data_dir, project_strategy)
+                    .with_absolute_paths(absolute_paths),
             );
             let name = script.strip_suffix(".sh").map_or_else(
                 || format!("ai-memory-{script}"),
@@ -1350,6 +2304,9 @@ struct HookCommandContext<'a> {
     /// Bake `--capture-assistant` onto the native `stop` command only (#196).
     /// Set exclusively by `install-hooks --agent claude-code --capture-assistant`.
     capture_assistant: bool,
+    /// Render native hook paths as absolute instead of `"$HOME/..."`
+    /// (`install-hooks --absolute-paths`). Default `false` = portable.
+    absolute_paths: bool,
 }
 
 impl<'a> HookCommandContext<'a> {
@@ -1366,6 +2323,7 @@ impl<'a> HookCommandContext<'a> {
             project_strategy,
             claude_windows_exec_allowed: false,
             capture_assistant: false,
+            absolute_paths: false,
         }
     }
 
@@ -1376,6 +2334,11 @@ impl<'a> HookCommandContext<'a> {
 
     const fn with_capture_assistant(mut self, on: bool) -> Self {
         self.capture_assistant = on;
+        self
+    }
+
+    const fn with_absolute_paths(mut self, on: bool) -> Self {
+        self.absolute_paths = on;
         self
     }
 }
@@ -1432,6 +2395,17 @@ impl HookCommandPlatform {
         } else {
             Self::PosixNative
         })
+    }
+
+    /// The native binary command for this OS, ignoring any override: for an
+    /// agent with no script bundle a script platform would name files that
+    /// were never staged.
+    const fn native() -> Self {
+        if cfg!(windows) {
+            Self::WindowsNative
+        } else {
+            Self::PosixNative
+        }
     }
 
     /// Script fallback for setup-agent / docker-host snippets. Respects an
@@ -1500,6 +2474,7 @@ fn build_hook_payload_for_platform(
                 "hooks": [handler],
             }]),
             HookShape::Flat => Value::Array(vec![hook_handler_with_matcher(handler)]),
+            HookShape::FlatWithoutMatcher => Value::Array(vec![handler]),
         };
         hooks_block.insert((*event).to_string(), entry);
     }
@@ -1610,19 +2585,48 @@ fn strip_deleted_suffix(exe: PathBuf) -> PathBuf {
 /// binary. A missing file or a failed resolution falls back to
 /// [`FALLBACK_HOOK_EXE`] instead of baking a dead absolute path into every
 /// hook command.
+///
+/// A binary inside the Nix store also falls back to the bare command: the
+/// store path names one immutable package version, which `nix-collect-garbage`
+/// deletes after the next profile switch, while the profile's `bin/` on PATH
+/// keeps pointing at the current build.
+///
+/// A binary in a Scoop version directory (`apps\<app>\<version>\`) is
+/// embedded through the app's `current` junction when it exists: `scoop
+/// update` installs the next version beside it and `scoop cleanup` deletes
+/// the old one, while `current` follows the active version.
 fn embedded_exe_from(raw: Option<PathBuf>) -> PathBuf {
+    embedded_exe_with(raw, Path::is_file)
+}
+
+/// [`embedded_exe_from`] with the existence probe injected, so the store-path
+/// fallback is testable on hosts without a `/nix/store`.
+fn embedded_exe_with(raw: Option<PathBuf>, is_file: impl Fn(&Path) -> bool) -> PathBuf {
     let Some(exe) = raw else {
         return PathBuf::from(FALLBACK_HOOK_EXE);
     };
-    if exe.is_file() {
+    if is_nix_store_path(&exe) {
+        return PathBuf::from(FALLBACK_HOOK_EXE);
+    }
+    if let Some(current) = crate::install_layout::scoop_current_links(&exe)
+        .into_iter()
+        .find(|link| is_file(link))
+    {
+        return current;
+    }
+    if is_file(&exe) {
         return exe;
     }
     let stripped = strip_deleted_suffix(exe);
-    if stripped.is_file() {
+    if is_file(&stripped) {
         stripped
     } else {
         PathBuf::from(FALLBACK_HOOK_EXE)
     }
+}
+
+fn is_nix_store_path(path: &Path) -> bool {
+    path.starts_with("/nix/store")
 }
 
 /// [`embedded_exe_from`] over this process's own executable.
@@ -1699,73 +2703,184 @@ fn hook_command(
             // out; double quotes + the native Windows path work in cmd.exe and
             // Git Bash. The event name is a fixed slug with no shell
             // metacharacters, so it is left unquoted.
-            let exe = hook_embedded_exe_path().to_string_lossy().into_owned();
-            let event = script
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            // Antigravity's executor wraps the whole command in `cmd /c "…"`
-            // and does not strip inner quotes, so it needs the bare form
-            // (#611); every other Windows agent keeps the double-quoted form.
-            let bare = windows_hook_command_is_bare(context.agent);
-            let quote = if bare {
-                NativeQuote::WindowsBare
-            } else {
-                NativeQuote::Windows
-            };
-            let quote_field = |s: &str| {
-                if bare {
-                    s.to_string()
-                } else {
-                    win_double_quote(s)
-                }
-            };
-            let mut cmd = format!(
-                "{}{}{} hook --event {event} --agent {agent} --server-url {}",
-                powershell_call_operator(context.agent),
-                quote_field(&exe),
-                native_data_dir_arg(context.data_dir, quote),
-                quote_field(server_url),
-                agent = context.agent,
-            );
-            if let Some(t) = auth_token {
-                cmd.push_str(&format!(" --auth-token {}", quote_field(t)));
-            }
-            cmd.push_str(&native_project_strategy_arg(
-                context.project_strategy,
-                quote,
-            ));
-            cmd.push_str(native_capture_assistant_arg(context, event));
-            cmd
+            let exe = hook_embedded_exe_path();
+            windows_native_hook_command_with_exe(&exe, script, server_url, auth_token, context)
         }
         HookCommandPlatform::PosixNative => {
             // Native POSIX (opt-in): invoke the binary directly so the hook
             // gets the local spool + OIDC fallback, instead of the `.sh` script
             // that POSTs via curl. Mirrors `WindowsNative` but with POSIX
             // single-quote quoting. The event name is the script stem.
-            let exe = hook_embedded_exe_path().to_string_lossy().into_owned();
-            let event = script
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            let mut cmd = format!(
-                "{}{} hook --event {event} --agent {agent} --server-url {}",
-                shell_quote(&exe),
-                native_data_dir_arg(context.data_dir, NativeQuote::Posix),
-                shell_quote(server_url),
-                agent = context.agent,
-            );
-            if let Some(t) = auth_token {
-                cmd.push_str(&format!(" --auth-token {}", shell_quote(t)));
-            }
-            cmd.push_str(&native_project_strategy_arg(
-                context.project_strategy,
-                NativeQuote::Posix,
-            ));
-            cmd.push_str(native_capture_assistant_arg(context, event));
-            cmd
+            let exe = hook_embedded_exe_path();
+            let home = portable_hook_home(context.agent, context.absolute_paths);
+            posix_native_hook_command_with(
+                &exe,
+                home.as_deref(),
+                script,
+                server_url,
+                auth_token,
+                context,
+            )
         }
     }
+}
+
+/// The POSIX native command with the exe and home injected. `home` is the
+/// directory written as `"$HOME"`; `None` keeps every path absolute.
+fn posix_native_hook_command_with(
+    exe: &Path,
+    home: Option<&Path>,
+    script: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    context: HookCommandContext<'_>,
+) -> String {
+    let event = script
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let mut cmd = format!(
+        "{}{} hook --event {event} --agent {agent} --server-url {}",
+        posix_path_arg(exe, home),
+        native_data_dir_posix_arg(context.data_dir, home),
+        shell_quote(server_url),
+        agent = context.agent,
+    );
+    if let Some(t) = auth_token {
+        cmd.push_str(&format!(" --auth-token {}", shell_quote(t)));
+    }
+    cmd.push_str(&native_project_strategy_arg(
+        context.project_strategy,
+        NativeQuote::Posix,
+    ));
+    cmd.push_str(native_capture_assistant_arg(context, event));
+    cmd
+}
+
+/// The home that native POSIX hook commands write as `"$HOME"`, read from the
+/// environment and the per-context opt-out. See [`portable_hook_home_from`].
+pub(crate) fn portable_hook_home(agent: &str, absolute: bool) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = test_home_override() {
+        return portable_hook_home_from(agent, home.map(std::ffi::OsString::from), absolute, None);
+    }
+    portable_hook_home_from(
+        agent,
+        std::env::var_os("HOME"),
+        absolute,
+        std::env::var_os("AI_MEMORY_HOOK_ABSOLUTE_PATHS"),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only stand-in for `HOME`: `Some(Some(dir))` renders `dir` as home,
+    /// `Some(None)` simulates an unset `HOME`, `None` reads the real environment.
+    static TEST_HOME_OVERRIDE: std::cell::RefCell<Option<Option<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_home_override() -> Option<Option<PathBuf>> {
+    TEST_HOME_OVERRIDE.with(|home| home.borrow().clone())
+}
+
+/// Test-only guard that makes [`portable_hook_home`] render `home` as `"$HOME"`
+/// for the duration of its lifetime, restoring the real environment on drop.
+/// Lets sibling modules exercise recognition of home-relative hook commands.
+#[cfg(all(test, unix))]
+pub(crate) struct TestHookHome;
+
+#[cfg(all(test, unix))]
+impl TestHookHome {
+    pub(crate) fn set(home: Option<PathBuf>) -> Self {
+        TEST_HOME_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(home));
+        Self
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for TestHookHome {
+    fn drop(&mut self) {
+        TEST_HOME_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// The home to substitute as `"$HOME"`, or `None` for absolute paths.
+///
+/// `None` when the user opted out (`--absolute-paths` or the env var `1` or
+/// `true`), when the agent runs its hook command as argv with no shell
+/// (`hermes`, `pool`), or when `HOME` is unset, empty, relative or `/`.
+fn portable_hook_home_from(
+    agent: &str,
+    home_env: Option<std::ffi::OsString>,
+    absolute_requested: bool,
+    env_opt_out: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if absolute_requested || env_opt_out.as_deref().is_some_and(absolute_env_opt_out) {
+        return None;
+    }
+    if matches!(agent, "hermes" | "pool") {
+        return None;
+    }
+    let home = PathBuf::from(home_env?);
+    let usable = home.is_absolute() && home.parent().is_some();
+    usable.then_some(home)
+}
+
+fn absolute_env_opt_out(value: &std::ffi::OsStr) -> bool {
+    value
+        .to_str()
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Render a path for a POSIX shell. Under `home` it becomes `"$HOME/<rest>"`
+/// (exactly `"$HOME"` for `home` itself), so the shell expands the home of the
+/// machine that runs the hook. Anything outside `home`, or whose remainder
+/// holds a character that is special inside double quotes, keeps the
+/// [`shell_quote`] form.
+pub(crate) fn posix_path_arg(path: &Path, home: Option<&Path>) -> String {
+    if let Some(rest) = home.and_then(|home| path.strip_prefix(home).ok()) {
+        let rest = rest.to_string_lossy();
+        if rest.is_empty() {
+            return "\"$HOME\"".to_string();
+        }
+        if rest
+            .chars()
+            .all(|c| !matches!(c, '"' | '$' | '`' | '\\') && !c.is_control())
+        {
+            return format!("\"$HOME/{rest}\"");
+        }
+    }
+    shell_quote(&path.to_string_lossy())
+}
+
+/// Whether `raw` is the portable `"$HOME"` / `"$HOME/<rest>"` form that
+/// [`posix_path_arg`] emits for a path under the home directory. The upgrade
+/// hook recognizer accepts this as an installer-generated word so a
+/// home-relative install (#2035) is still recognized for a refresh.
+pub(crate) fn is_portable_home_arg(raw: &str) -> bool {
+    if raw == "\"$HOME\"" {
+        return true;
+    }
+    raw.strip_prefix("\"$HOME/")
+        .and_then(|rest| rest.strip_suffix('"'))
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| !matches!(c, '"' | '$' | '`' | '\\') && !c.is_control())
+        })
+}
+
+fn native_data_dir_posix_arg(data_dir: Option<&Path>, home: Option<&Path>) -> String {
+    let Some(data_dir) = data_dir else {
+        return String::new();
+    };
+    let lossy = data_dir.to_string_lossy();
+    let path = strip_windows_verbatim_prefix(&lossy);
+    format!(" --data-dir {}", posix_path_arg(Path::new(&*path), home))
 }
 
 fn powershell_encoded_command(program: &str) -> String {
@@ -1774,6 +2889,50 @@ fn powershell_encoded_command(program: &str) -> String {
         .flat_map(u16::to_le_bytes)
         .collect::<Vec<_>>();
     base64::engine::general_purpose::STANDARD.encode(utf16_le)
+}
+
+fn windows_native_hook_command_with_exe(
+    exe: &Path,
+    script: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    context: HookCommandContext<'_>,
+) -> String {
+    let exe = exe.to_string_lossy();
+    let event = script
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    // Antigravity's executor wraps the whole command in `cmd /c "…"` and
+    // does not strip inner quotes, so it needs the bare form (#611). A
+    // PowerShell runner expands `$name` and backtick escapes inside double
+    // quotes, so it gets single-quoted literals. Every other Windows agent
+    // keeps the double-quoted form.
+    let quote = if windows_hook_command_is_bare(context.agent) {
+        NativeQuote::WindowsBare
+    } else if powershell_call_operator(context.agent).is_empty() {
+        NativeQuote::Windows
+    } else {
+        NativeQuote::PowerShell
+    };
+    let quote_field = |s: &str| quote.field(s);
+    let mut cmd = format!(
+        "{}{}{} hook --event {event} --agent {agent} --server-url {}",
+        powershell_call_operator(context.agent),
+        quote.path(&exe),
+        native_data_dir_arg(context.data_dir, quote),
+        quote_field(server_url),
+        agent = context.agent,
+    );
+    if let Some(t) = auth_token {
+        cmd.push_str(&format!(" --auth-token {}", quote_field(t)));
+    }
+    cmd.push_str(&native_project_strategy_arg(
+        context.project_strategy,
+        quote,
+    ));
+    cmd.push_str(native_capture_assistant_arg(context, event));
+    cmd
 }
 
 fn windows_native_exec_spec(
@@ -1842,11 +3001,74 @@ enum NativeQuote {
     /// Windows, but with NO surrounding double quotes. Antigravity's hook
     /// executor runs the `command` string through `cmd /c "<string>"`, and
     /// cmd does not strip the inner quotes, so a quoted `"C:\…\ai-memory.exe"`
-    /// is reported as "not recognized" and crashes the session (#611). The
-    /// whole-string wrapping means a bare path is what actually runs; a path
-    /// with a space in it is a known residual limitation (as it was before
-    /// the native-hook rendering added quotes).
+    /// is reported as "not recognized" and crashes the session (#611).
+    /// Spaces and cmd metacharacters are caret-escaped per field instead
+    /// (#1767). A literal `"` is stripped so it cannot be written back into
+    /// the command. `%` is left unchanged: caret does not stop percent expansion.
     WindowsBare,
+    /// Windows, for an agent whose runner is PowerShell (see
+    /// [`powershell_call_operator`]). Single quotes are PowerShell's literal
+    /// string: no `$name` expansion and no backtick escapes, both of which a
+    /// double-quoted path would undergo.
+    PowerShell,
+}
+
+impl NativeQuote {
+    fn field(self, s: &str) -> String {
+        match self {
+            Self::Posix => shell_quote(s),
+            Self::Windows => win_double_quote(s),
+            Self::WindowsBare => cmd_bare_escape(s),
+            Self::PowerShell => powershell_quote(s),
+        }
+    }
+
+    /// [`Self::field`] for a filesystem path. The bare form cannot keep a
+    /// spaced path in one argv entry (#2353), so an existing one is written
+    /// by its 8.3 short name; without one it falls back to the caret escape.
+    fn path(self, s: &str) -> String {
+        match self {
+            Self::WindowsBare => {
+                self.field(&windows_short_path(s).unwrap_or_else(|| s.to_string()))
+            }
+            _ => self.field(s),
+        }
+    }
+}
+
+/// The 8.3 short form of an existing Windows `path` that contains a space,
+/// asked of `cmd` (`%~sI`) since the workspace forbids the `unsafe` a direct
+/// `GetShortPathNameW` call needs. `None` when there is no space, the path
+/// does not exist, 8.3 names are off on its volume, or the answer does not
+/// name the same file.
+#[cfg(windows)]
+fn windows_short_path(path: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Reject cmd metacharacters/wildcards/newlines and skip spawning cmd.exe for missing paths.
+    if !path.contains(' ')
+        || path.contains(['%', '"', '\r', '\n', '\0', '*', '?'])
+        || !std::path::Path::new(path).exists()
+    {
+        return None;
+    }
+    let output = std::process::Command::new("cmd.exe")
+        .raw_arg(format!(r#"/d /s /c "for %I in ("{path}") do @echo %~sI""#))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    // Non-ASCII output would arrive in the console code page; leave it alone.
+    let short = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if !output.status.success() || !short.is_ascii() || short.contains(' ') {
+        return None;
+    }
+    let same = std::fs::canonicalize(&short).ok()? == std::fs::canonicalize(path).ok()?;
+    same.then_some(short)
+}
+
+#[cfg(not(windows))]
+fn windows_short_path(_path: &str) -> Option<String> {
+    None
 }
 
 /// Whether an agent's Windows hook executor needs the command rendered
@@ -1865,11 +3087,7 @@ fn native_data_dir_arg(data_dir: Option<&Path>, quote: NativeQuote) -> String {
     // Render safe verbatim Windows data-dir forms as plain paths (#116).
     let lossy = data_dir.to_string_lossy();
     let path = strip_windows_verbatim_prefix(&lossy);
-    match quote {
-        NativeQuote::Posix => format!(" --data-dir {}", shell_quote(&path)),
-        NativeQuote::Windows => format!(" --data-dir {}", win_double_quote(&path)),
-        NativeQuote::WindowsBare => format!(" --data-dir {path}"),
-    }
+    format!(" --data-dir {}", quote.path(&path))
 }
 
 /// Append ` --project-strategy <value>` to a native hook command when an
@@ -1879,11 +3097,7 @@ fn native_project_strategy_arg(strategy: Option<&str>, quote: NativeQuote) -> St
     let Some(strategy) = strategy else {
         return String::new();
     };
-    match quote {
-        NativeQuote::Posix => format!(" --project-strategy {}", shell_quote(strategy)),
-        NativeQuote::Windows => format!(" --project-strategy {}", win_double_quote(strategy)),
-        NativeQuote::WindowsBare => format!(" --project-strategy {strategy}"),
-    }
+    format!(" --project-strategy {}", quote.field(strategy))
 }
 
 /// Convert a Windows path to Git Bash (MSYS2) format.
@@ -1917,7 +3131,23 @@ pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{escaped}'")
 }
 
-fn powershell_quote(s: &str) -> String {
+/// Quote one argument for the native shell used by copy-pasteable commands.
+pub(crate) fn native_shell_quote(s: &str) -> String {
+    if cfg!(windows) {
+        if s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '/' | ':' | '%' | '+' | '=' | ',')
+        }) {
+            s.to_owned()
+        } else {
+            powershell_quote(s)
+        }
+    } else {
+        shell_quote(s)
+    }
+}
+
+pub(crate) fn powershell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -1944,14 +3174,28 @@ fn powershell_quote(s: &str) -> String {
 /// observed, because both the failure and the false fix are silent: a wrong
 /// answer either way produces a hook that installs cleanly and captures
 /// nothing.
-fn powershell_call_operator(agent: &str) -> &'static str {
+pub(crate) fn powershell_call_operator(agent: &str) -> &'static str {
     // Codex evaluates `~/.codex/hooks.json` command strings with PowerShell
     // on Windows (#515, reproduced against Codex CLI on a native install).
     // Grok Build CLI does the same for `~/.grok/hooks/*.json` (observed on
     // Grok 1.0.41: every ai-memory hook failed with a ParserError in the
     // session's `hook_execution` updates, and its hooks guide documents the
     // PowerShell `$VAR` rewrite).
-    if matches!(agent, "codex" | "grok") {
+    // Copilot CLI selects the `command` fallback as its PowerShell command on
+    // Windows; without `&`, its quoted executable is only a string expression
+    // and every fail-closed PreToolUse hook denies the tool (#1462).
+    // Gemini CLI has run every hook command through PowerShell `-Command` on
+    // Windows since 0.23.0 (google-gemini/gemini-cli#15343: `HookRunner`
+    // spawns `getShellConfiguration()`). A command that fails to parse exits
+    // 1, which Gemini treats as a non-blocking error, so the session runs on
+    // and captures nothing (#1484).
+    // DSH's `@deepseek-ai/dsh-hooks-claude-code` bridge runs each command
+    // through PowerShell `-NoLogo -NoProfile -NonInteractive -Command` on
+    // Windows; this extends the same allowlist to dsh (#2134).
+    if matches!(
+        agent,
+        "codex" | "grok" | "copilot-cli" | "gemini-cli" | "dsh"
+    ) {
         "& "
     } else {
         ""
@@ -1960,6 +3204,50 @@ fn powershell_call_operator(agent: &str) -> &'static str {
 
 fn win_double_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', ""))
+}
+
+/// Escape one field for Antigravity's bare command (#1767).
+///
+/// The executor wraps the whole string in `cmd /c "…"` and does not strip
+/// inner quotes (#611), so this must not emit `"`. Escape only characters
+/// inside the field; the caller keeps the separating spaces bare.
+///
+/// Existing `^` is doubled first. `Felipe^ Leite` therefore becomes
+/// `Felipe^^^ Leite`: `^^` is a literal caret and `^ ` is a literal space.
+/// `Felipe^^ Leite` is one escape short and cmd still splits the token.
+fn cmd_bare_escape(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    for c in field.chars() {
+        if c == '"' {
+            continue;
+        }
+        if c == '^' {
+            out.push_str("^^");
+            continue;
+        }
+        if matches!(c, ' ' | '\t' | '&' | '|' | '<' | '>' | '(' | ')') {
+            out.push('^');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[test]
+fn powershell_call_operator_is_limited_to_known_powershell_runners() {
+    for agent in ["codex", "grok", "copilot-cli", "gemini-cli", "dsh"] {
+        assert_eq!(powershell_call_operator(agent), "& ", "agent: {agent}");
+    }
+
+    for agent in [
+        "claude-code",
+        "kiro-cli",
+        "opencode",
+        "qwen-code",
+        "antigravity-cli",
+    ] {
+        assert_eq!(powershell_call_operator(agent), "", "agent: {agent}");
+    }
 }
 
 /// #515: Codex evaluates its Windows hook command with PowerShell, where a
@@ -1976,7 +3264,7 @@ fn codex_windows_command_invokes_rather_than_quotes() {
         HookCommandContext::new(HookCommandPlatform::WindowsNative, "codex", None, None),
     );
     assert!(
-        cmd.starts_with("& \""),
+        cmd.starts_with("& '"),
         "codex must use the call operator: {cmd}"
     );
 }
@@ -1992,8 +3280,208 @@ fn grok_windows_command_invokes_rather_than_quotes() {
         HookCommandContext::new(HookCommandPlatform::WindowsNative, "grok", None, None),
     );
     assert!(
-        cmd.starts_with("& \""),
+        cmd.starts_with("& '"),
         "grok must use the call operator: {cmd}"
+    );
+}
+
+/// DSH's Claude Code bridge runs hook commands through PowerShell `-Command`,
+/// so the quoted executable needs the call operator (#2134).
+#[test]
+fn dsh_windows_command_invokes_rather_than_quotes() {
+    let cmd = hook_command(
+        Path::new("stop.sh"),
+        "http://127.0.0.1:49374",
+        None,
+        HookCommandContext::new(HookCommandPlatform::WindowsNative, "dsh", None, None),
+    );
+    assert!(
+        cmd.starts_with("& '"),
+        "dsh must use the call operator: {cmd}"
+    );
+}
+
+/// Copilot CLI evaluates its Windows `command` fallback in PowerShell. A
+/// quoted executable therefore needs the call operator, including when its
+/// path and data directory contain spaces.
+#[test]
+fn copilot_cli_windows_command_invokes_rather_than_quotes() {
+    let cmd = windows_native_hook_command_with_exe(
+        Path::new(r"C:\Program Files\ai-memory\ai-memory.exe"),
+        Path::new("pre-tool-use.sh"),
+        "http://127.0.0.1:49374",
+        None,
+        HookCommandContext::new(
+            HookCommandPlatform::WindowsNative,
+            "copilot-cli",
+            Some(Path::new(r"C:\Users\Alice Smith\ai-memory")),
+            None,
+        ),
+    );
+    assert!(
+        cmd.starts_with(r"& 'C:\Program Files\ai-memory\ai-memory.exe' --data-dir 'C:\Users\Alice Smith\ai-memory'"),
+        "Copilot must invoke the quoted executable through PowerShell: {cmd}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn copilot_cli_windows_command_executes_in_powershell() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("hook target.ps1");
+    std::fs::write(
+        &script,
+        r#"$expected = '--data-dir|C:\data dir|hook|--event|pre-tool-use|--agent|copilot-cli|--server-url|http://127.0.0.1:49374'
+if (($args -join '|') -ne $expected) { exit 9 }
+"#,
+    )
+    .unwrap();
+    let command = windows_native_hook_command_with_exe(
+        &script,
+        Path::new("pre-tool-use.sh"),
+        "http://127.0.0.1:49374",
+        None,
+        HookCommandContext::new(
+            HookCommandPlatform::WindowsNative,
+            "copilot-cli",
+            Some(Path::new(r"C:\data dir")),
+            None,
+        ),
+    );
+    let output = std::process::Command::new(ai_memory_test_support::powershell_exe())
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &command,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Copilot hook command failed in PowerShell: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A PowerShell runner expands `$name` and backtick escapes inside double
+/// quotes, so a Windows path holding either (a `$` is legal in user and folder
+/// names) reached the hook binary rewritten. The executable and every
+/// argument must arrive as literals.
+#[cfg(windows)]
+#[test]
+fn powershell_runner_passes_dollar_and_backtick_paths_literally() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join("bin $HOME `t");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let script = bin_dir.join("hook target.ps1");
+    std::fs::write(
+        &script,
+        r#"$expected = '--data-dir|C:\ana$x `n data|hook|--event|pre-tool-use|--agent|copilot-cli|--server-url|http://127.0.0.1:49374'
+if (($args -join '|') -ne $expected) { [Console]::Error.WriteLine($args -join '|'); exit 9 }
+"#,
+    )
+    .unwrap();
+    let command = windows_native_hook_command_with_exe(
+        &script,
+        Path::new("pre-tool-use.sh"),
+        "http://127.0.0.1:49374",
+        None,
+        HookCommandContext::new(
+            HookCommandPlatform::WindowsNative,
+            "copilot-cli",
+            Some(Path::new(r"C:\ana$x `n data")),
+            None,
+        ),
+    );
+    let output = std::process::Command::new(ai_memory_test_support::powershell_exe())
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &command,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "hook command did not reach the binary with literal paths: {command}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Gemini CLI runs its Windows hook commands through PowerShell `-Command`,
+/// so a quoted executable needs the call operator, including when its path
+/// and data directory contain spaces.
+#[test]
+fn gemini_cli_windows_command_invokes_rather_than_quotes() {
+    let cmd = windows_native_hook_command_with_exe(
+        Path::new(r"C:\Program Files\ai-memory\ai-memory.exe"),
+        Path::new("session-start.sh"),
+        "http://127.0.0.1:49374",
+        None,
+        HookCommandContext::new(
+            HookCommandPlatform::WindowsNative,
+            "gemini-cli",
+            Some(Path::new(r"C:\Users\Alice Smith\ai-memory")),
+            None,
+        ),
+    );
+    assert!(
+        cmd.starts_with(r"& 'C:\Program Files\ai-memory\ai-memory.exe' --data-dir 'C:\Users\Alice Smith\ai-memory'"),
+        "Gemini must invoke the quoted executable through PowerShell: {cmd}"
+    );
+}
+
+/// Runs the command the way Gemini CLI does: PowerShell `-Command`, with the
+/// exit-code check Gemini appends to every PowerShell hook command.
+#[cfg(windows)]
+#[test]
+fn gemini_cli_windows_command_executes_in_powershell() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("hook target.ps1");
+    std::fs::write(
+        &script,
+        r#"$expected = '--data-dir|C:\data dir|hook|--event|session-start|--agent|gemini-cli|--server-url|http://127.0.0.1:49374'
+if (($args -join '|') -ne $expected) { exit 9 }
+"#,
+    )
+    .unwrap();
+    let mut command = windows_native_hook_command_with_exe(
+        &script,
+        Path::new("session-start.sh"),
+        "http://127.0.0.1:49374",
+        None,
+        HookCommandContext::new(
+            HookCommandPlatform::WindowsNative,
+            "gemini-cli",
+            Some(Path::new(r"C:\data dir")),
+            None,
+        ),
+    );
+    command.push_str("; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }");
+    let output = std::process::Command::new(ai_memory_test_support::powershell_exe())
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &command,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Gemini hook command failed in PowerShell: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -2020,7 +3508,7 @@ fn claude_code_windows_command_is_unchanged_by_the_codex_fix() {
 /// TypeScript runtime shared by every generated integration that must
 /// survive an unreachable server (#580): a spool writer emitting the CLI
 /// `hook-spool` on-disk contract (same filenames, same `SpoolEntry` JSON,
-/// same permissions) plus a self-drain. Callers only need `TOKEN`,
+/// same permissions) plus a self-drain. Callers only need `TOKEN`, `AGENT`,
 /// `timeoutSignal`, and the node `join`/`homedir`/fs imports in scope.
 /// Runtime credential fallback shared by every generated TypeScript
 /// integration. #552 moved the bearer out of generated files into a 0600
@@ -2058,6 +3546,25 @@ function resolveToken(): string | null {
     // Best effort: an unreadable token file leaves auth absent.
   }
   return null;
+}
+"#
+}
+
+/// `authHeaders()`, shared by every generated TypeScript integration: the
+/// headers every request to the server carries. Besides the bearer (resolved
+/// per request by `ts_resolve_token_fn`), that is
+/// [`ai_memory_hooks::CLIENT_MARKER_HEADER`] naming the integration: an
+/// unauthenticated server reached through a non-loopback host name refuses a
+/// handoff fetch without it. Needs `AGENT` and `resolveToken` in scope.
+pub(crate) fn ts_auth_headers_fn() -> &'static str {
+    r#"// Every request names this client: an unauthenticated server reached through
+// a non-loopback host name refuses a handoff fetch without X-AI-Memory-Client,
+// because a web page cannot add that header to a request it makes.
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { "X-AI-Memory-Client": AGENT };
+  const token = resolveToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
 }
 "#
 }
@@ -2107,10 +3614,80 @@ function hookSpoolDir(): string {
 const spoolSeqPrefix = Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0");
 let spoolSeq = 0;
 
+// Windows ignores the mode bits, so a directory made with mkdirSync takes the
+// access list of the folder above it. When anything grants read there (a
+// sandbox group with read-and-execute on %LOCALAPPDATA%, say), every account in
+// that grant can read the spool, and a spooled entry carries the bearer. Mirror
+// the native writer (`path_util::create_private_dir`, #2396): every directory
+// this creates gets an owner-only list that its contents inherit, and an
+// existing directory is left as it is. Each one is built under a temporary name
+// and renamed into place only after icacls succeeds, so the final name never
+// exists with the inherited list, even for a moment. Throws when a directory
+// cannot be made private; the caller then does not spool.
+let spoolOwnerSid: string | undefined;
+
+// System32 explicitly, so a Git for Windows or MSYS2 tool earlier on PATH
+// cannot stand in for it (the same lookup the native writer does).
+function windowsSystemTool(name: string): string {
+  const root = process.env.SystemRoot?.trim();
+  return root ? join(root, "System32", name) : name;
+}
+
+// The SID, not the account name: it does not depend on the display language
+// or on how the name resolves.
+function spoolOwner(): string {
+  if (spoolOwnerSid) return spoolOwnerSid;
+  const out = execFileSync(windowsSystemTool("whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 5000,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const sid = (out.trim().split(",").pop() ?? "").replace(/"/g, "").trim();
+  if (!/^S-1-\d+(-\d+)+$/.test(sid)) throw new Error("unexpected whoami output");
+  spoolOwnerSid = sid;
+  return sid;
+}
+
+function makePrivateSpoolDir(dir: string): void {
+  if (process.platform !== "win32") {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return;
+  }
+  const missing: string[] = [];
+  for (let p = dir; !existsSync(p); ) {
+    missing.unshift(p);
+    const parent = dirname(p);
+    if (parent === p) break;
+    p = parent;
+  }
+  for (const target of missing) {
+    const staging = `${target}.${spoolSeqPrefix}${Date.now().toString(16)}.tmp`;
+    mkdirSync(staging);
+    try {
+      execFileSync(
+        windowsSystemTool("icacls.exe"),
+        [staging, "/inheritance:r", "/grant:r", `*${spoolOwner()}:(OI)(CI)F`],
+        { windowsHide: true, timeout: 5000, stdio: "ignore" },
+      );
+      try {
+        renameSync(staging, target);
+      } catch (e) {
+        // Another writer created it first; it keeps its own list.
+        if (!existsSync(target)) throw e;
+        rmdirSync(staging);
+      }
+    } catch (e) {
+      try { rmdirSync(staging); } catch (_e) {}
+      throw e;
+    }
+  }
+}
+
 function spoolFailedHook(url: URL | string, payload: Record<string, unknown>): void {
   try {
     const dir = hookSpoolDir();
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    makePrivateSpoolDir(dir);
     const createdMs = Date.now();
     // Idempotency key minted ONCE at spool time and baked into the URL,
     // so this plugin's drain and the CLI's drain can both deliver the
@@ -2137,6 +3714,14 @@ function spoolFailedHook(url: URL | string, payload: Record<string, unknown>): v
   }
 }
 
+// A 5xx, or one of the 4xx a saturated or momentarily unwilling server answers
+// with (408, 425, 429), asks for a retry: the event is fine and a later attempt
+// can land it. Any other 4xx rejects the event for good. The shell, PowerShell
+// and native drains classify the same way.
+function hookStatusRetryable(status: number): boolean {
+  return status >= 500 || status === 408 || status === 425 || status === 429;
+}
+
 let spoolDrainPromise: Promise<void> | undefined;
 
 function requestSpoolDrain(): void {
@@ -2156,28 +3741,40 @@ async function drainHookSpool(): Promise<void> {
   names.sort();
   for (const name of names.slice(0, 500)) {
     const file = join(hookSpoolDir(), name);
-    let entry: { url?: string; body?: string; token?: string };
+    let entry: { url?: string; body?: string; token?: string; auth_mode?: string };
     try {
       entry = JSON.parse(readMarkerText(file, "utf8"));
     } catch (_e) {
       continue; // torn or foreign file; leave it for the CLI drain
     }
+    // Native OIDC entries carry no inline bearer. The native drain resolves
+    // their credentials from auth.json, so leave these entries untouched.
+    if (entry.auth_mode === "oidc") continue;
     if (!entry.url || typeof entry.body !== "string") continue;
     try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-AI-Memory-Client": AGENT,
+      };
       if (entry.token) headers["Authorization"] = `Bearer ${entry.token}`;
+      // Bun reads HTTP(S)_PROXY and ALL_PROXY even for a loopback URL;
+      // `proxy: false` connects directly. Node's fetch ignores the key.
+      // A redirect is refused, not followed: a gateway's login page answers
+      // 200, and the entry would be deleted as delivered.
       const resp = await fetch(entry.url, {
+        proxy: false,
+        redirect: "error",
         method: "POST",
         headers,
         body: entry.body,
         signal: timeoutSignal(2000),
       }).catch(() => undefined);
       if (!resp) return; // still unreachable; stop, keep the backlog
-      if (resp.ok || (resp.status >= 400 && resp.status < 500)) {
+      if (resp.ok || (resp.status >= 400 && resp.status < 500 && !hookStatusRetryable(resp.status))) {
         // Delivered, or permanently rejected - either way, done with it.
         try { unlinkSync(file); } catch (_e) {}
       } else {
-        return; // 5xx: server unhappy; retry a later drain
+        return; // 5xx or a transient 4xx: server unhappy; retry a later drain
       }
     } catch (_e) {
       return;
@@ -2241,6 +3838,92 @@ pub(crate) fn assert_shared_ts_delivery_runtime(name: &str, source: &str) {
         source.contains("anyFactory([hookAbort.signal, factory(ms)])"),
         "{name}: request deadlines must also honour hookAbort"
     );
+    assert!(
+        source.contains(
+            "return status >= 500 || status === 408 || status === 425 || status === 429;"
+        ),
+        "{name}: a transient 4xx must stay retryable like a 5xx"
+    );
+    assert!(
+        source.contains("resp.status < 500 && !hookStatusRetryable(resp.status)"),
+        "{name}: the drain must keep an entry the server only asked to retry"
+    );
+    assert_every_ts_request_carries_client_marker(name, source);
+}
+
+/// An unauthenticated server reached through a non-loopback host name refuses
+/// a handoff fetch without the client marker, so every `fetch` a generated
+/// integration makes must send it: through `authHeaders()` (hook POSTs, the
+/// handoff GET), `mcpHeaders()` (which spreads `authHeaders()`), or the spool
+/// drain's own header table.
+#[cfg(test)]
+fn assert_every_ts_request_carries_client_marker(name: &str, source: &str) {
+    assert_eq!(
+        source.matches(ts_auth_headers_fn()).count(),
+        1,
+        "{name}: exactly one shared authHeaders()"
+    );
+    assert!(
+        source.contains(
+            "\"Content-Type\": \"application/json\",\n        \"X-AI-Memory-Client\": AGENT,"
+        ),
+        "{name}: the spool drain must send the client marker"
+    );
+    if source.contains("function mcpHeaders(") {
+        assert!(
+            source.contains("    ...authHeaders(),\n"),
+            "{name}: mcpHeaders"
+        );
+    }
+    let mut requests = 0;
+    for (at, _) in source.match_indices("fetch(") {
+        // Skip identifiers that merely end in `fetch(`, e.g. `prefetch(`.
+        if source[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        requests += 1;
+        let call: String = source[at..].chars().take(240).collect();
+        assert!(
+            call.contains("authHeaders()")
+                || call.contains("mcpHeaders(")
+                || call.contains("        headers,\n"),
+            "{name}: a fetch without the client marker:\n{call}"
+        );
+        // Bun's fetch sends even a loopback request through an environment
+        // proxy, which a sandbox with an empty NO_PROXY (ai-jail) answers
+        // with a 4xx; the native hook and the shell bundle skip proxies too.
+        assert!(
+            call.contains("proxy: false,"),
+            "{name}: a fetch that can reach an environment proxy:\n{call}"
+        );
+        // A followed redirect lets a gateway's login page count as a
+        // delivery (deleting a spooled event) or arrive as the handoff, and a
+        // 307 or 308 replays the body to the redirect target. The native hook
+        // client refuses redirects for the same reasons (#1818).
+        assert!(
+            call.contains("redirect: \"error\","),
+            "{name}: a fetch that follows redirects:\n{call}"
+        );
+        // A request without a method is a context read (handoff or recap):
+        // its body becomes agent context, so a 401 or 500 error page must
+        // read as "no context", as in the native hook and the shell bundle.
+        let options_end = source[at..].find("})").map_or(source.len(), |end| at + end);
+        if !source[at..options_end].contains("method:") {
+            let after: String = source[options_end..].chars().take(80).collect();
+            assert!(
+                after.contains("if (!response.ok) return undefined;"),
+                "{name}: a context read that injects a non-2xx body:\n{call}"
+            );
+        }
+    }
+    assert!(
+        requests >= 3,
+        "{name}: expected the hook, handoff and drain requests"
+    );
 }
 
 #[cfg(test)]
@@ -2253,6 +3936,204 @@ mod tests {
     use std::process::Command;
     #[cfg(windows)]
     use std::process::Stdio;
+
+    #[test]
+    fn generated_ts_spool_leaves_native_oidc_entries_for_the_native_drain() {
+        let Some(()) = node_strip_types_available() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let module = temp.path().join("spool-oidc.mts");
+        const HARNESS: &str = r#"
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync as readMarkerText, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { homedir } from "node:os";
+import type { AddressInfo } from "node:net";
+
+const AGENT = "open-code";
+function resolveToken(): string | undefined { return undefined; }
+
+const requests: [string | undefined, string | undefined][] = [];
+const server = createServer((request, response) => {
+  requests.push([request.url, request.headers.authorization]);
+  request.resume();
+  response.writeHead(request.url === "/oidc" ? 401 : 202).end();
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+try {
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const dir = hookSpoolDir();
+  mkdirSync(dir, { recursive: true });
+  const oidc = JSON.stringify({
+    url: `${base}/oidc`, body: "{}", created_ms: 1, auth_mode: "oidc", attempts: 0,
+  });
+  const oidcFile = join(dir, "0000000000001-1-0000000000000000.json");
+  writeFileSync(oidcFile, oidc);
+  for (const [index, path, auth] of [
+    [2, "static", { auth_mode: "static", token: "static-fixture" }],
+    [3, "anonymous", { auth_mode: "none" }],
+    [4, "legacy", { token: "legacy-fixture" }],
+  ] as const) {
+    const name = `${String(index).padStart(13, "0")}-1-0000000000000000.json`;
+    const body = JSON.stringify({ session_id: path, auth_mode: "oidc" });
+    writeFileSync(join(dir, name), JSON.stringify({
+      url: `${base}/${path}`, body, created_ms: index, attempts: 0, ...auth,
+    }));
+  }
+  await drainHookSpool();
+  assert.deepEqual({
+    requests,
+    oidc: existsSync(oidcFile) ? readMarkerText(oidcFile, "utf8") : undefined,
+    files: readdirSync(dir),
+  }, {
+    requests: [["/static", "Bearer static-fixture"], ["/anonymous", undefined], ["/legacy", "Bearer legacy-fixture"]],
+    oidc,
+    files: ["0000000000001-1-0000000000000000.json"],
+  });
+} finally {
+  server.close();
+}
+"#;
+        fs::write(
+            &module,
+            format!("{}{}\n{HARNESS}", ts_spool_runtime(), ts_timeout_signal()),
+        )
+        .unwrap();
+        let output = Command::new("node")
+            .arg("--experimental-strip-types")
+            .arg(&module)
+            .env("AI_MEMORY_DATA_DIR", temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "spool runtime evidence failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Windows ignores the mode bits the TS spool hands to `mkdirSync`, so a
+    /// spool directory a plugin creates must get an owner-only list of its own
+    /// instead of inheriting a read grant from above the data dir (#2396
+    /// follow-up). The grant is the built-in Users group's, the way a sandbox
+    /// group's read on `%LOCALAPPDATA%` reaches the data dir.
+    #[cfg(windows)]
+    #[test]
+    fn generated_ts_spool_keeps_a_new_spool_dir_from_a_grant_inherited_from_above() {
+        use crate::commands::path_util::acl_probe;
+        let Some(()) = node_strip_types_available() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let granted = temp.path().join("granted");
+        fs::create_dir(&granted).unwrap();
+        acl_probe::grant_users_read(&granted);
+        let control = granted.join("control.txt");
+        fs::write(&control, "x").unwrap();
+        assert!(
+            acl_probe::names_users(&acl_probe::allowed_sids(&control)),
+            "control: the fixture grant reaches an ordinary file"
+        );
+
+        let module = temp.path().join("spool-acl.mts");
+        const HARNESS: &str = r#"
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+const AGENT = "open-code";
+function resolveToken(): string | undefined { return "probe-bearer"; }
+// Node needs a real SystemRoot to start, so the failure case swaps it only
+// once the process is up, for the spool's own tool lookup.
+if (process.env.PROBE_SYSTEMROOT) process.env.SystemRoot = process.env.PROBE_SYSTEMROOT;
+spoolFailedHook("http://127.0.0.1:1/hook?event=stop", { e: "acl" });
+"#;
+        fs::write(
+            &module,
+            format!("{}{}\n{HARNESS}", ts_spool_runtime(), ts_timeout_signal()),
+        )
+        .unwrap();
+        let spool = |data_dir: &Path, system_root: Option<&Path>| {
+            let mut command = Command::new("node");
+            command
+                .arg("--experimental-strip-types")
+                .arg(&module)
+                .env("AI_MEMORY_DATA_DIR", data_dir);
+            if let Some(root) = system_root {
+                command.env("PROBE_SYSTEMROOT", root);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "spool runtime failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let entries = |dir: &Path| -> Vec<PathBuf> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect()
+        };
+        let leftovers = |dir: &Path| -> Vec<PathBuf> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+                .collect()
+        };
+        let me = acl_probe::current_sid();
+
+        // A data dir and spool dir the plugin creates itself.
+        let data = granted.join("data");
+        spool(&data, None);
+        let spool_dir = data.join("hook-spool");
+        let written = entries(&spool_dir);
+        assert_eq!(written.len(), 1, "one entry spooled");
+        assert!(
+            fs::read_to_string(&written[0])
+                .unwrap()
+                .contains("probe-bearer")
+        );
+        for path in [&data, &spool_dir, &written[0]] {
+            let sids = acl_probe::allowed_sids(path);
+            assert!(
+                !acl_probe::names_users(&sids),
+                "{path:?} kept the grant: {sids:?}"
+            );
+            assert!(sids.contains(&me), "{path:?} lost the owner: {sids:?}");
+        }
+        assert!(
+            leftovers(&granted).is_empty(),
+            "staging dir left in the root"
+        );
+        assert!(
+            leftovers(&data).is_empty(),
+            "staging dir left in the data dir"
+        );
+
+        // An existing spool dir keeps its list, like the native writer.
+        let existing = granted.join("existing");
+        fs::create_dir_all(existing.join("hook-spool")).unwrap();
+        spool(&existing, None);
+        assert!(acl_probe::names_users(&acl_probe::allowed_sids(
+            &existing.join("hook-spool")
+        )));
+        assert_eq!(entries(&existing.join("hook-spool")).len(), 1);
+
+        // When the directory cannot be made private, nothing is spooled and no
+        // directory is left behind for a later write to take as private.
+        let refused = granted.join("refused");
+        spool(&refused, Some(&temp.path().join("no-such-windows")));
+        assert!(!refused.exists(), "failed restriction left a data dir");
+        assert!(
+            leftovers(&granted).is_empty(),
+            "failed restriction left a staging dir"
+        );
+    }
 
     #[test]
     fn strip_deleted_suffix_removes_only_the_trailing_kernel_marker() {
@@ -2304,9 +4185,79 @@ mod tests {
         );
     }
 
+    fn rendered_exec_command(exe: &Path) -> String {
+        let spec = windows_native_exec_spec_with_exe(
+            exe,
+            Path::new("/hooks/post-tool-use.sh"),
+            "http://h:49374",
+            None,
+            HookCommandContext::new(
+                HookCommandPlatform::WindowsNative,
+                "claude-code",
+                None,
+                None,
+            ),
+        );
+        let HookHandlerSpec::Exec { command, .. } = spec else {
+            panic!("expected exec spec")
+        };
+        command
+    }
+
+    /// The existence probe reports the store binary as present, so only the
+    /// store-path guard can produce the bare command: without it the hook
+    /// would name a path garbage collection later deletes.
+    #[test]
+    fn hook_rendered_from_a_nix_store_exe_names_the_bare_command() {
+        let store = PathBuf::from("/nix/store/abc123xyz-ai-memory-2.6.3/bin/ai-memory");
+        let exe = embedded_exe_with(Some(store.clone()), |_| true);
+        assert_eq!(exe, PathBuf::from(FALLBACK_HOOK_EXE));
+        assert_eq!(rendered_exec_command(&exe), FALLBACK_HOOK_EXE);
+        let deleted = PathBuf::from(format!("{} (deleted)", store.display()));
+        assert_eq!(
+            embedded_exe_with(Some(deleted), |_| true),
+            PathBuf::from(FALLBACK_HOOK_EXE)
+        );
+    }
+
+    #[test]
+    fn hook_rendered_from_a_normal_exe_keeps_the_absolute_path() {
+        for normal in [
+            "/usr/bin/ai-memory",
+            "/home/dev/.nix-profile/bin/ai-memory",
+            "/opt/nix/store/bin/ai-memory",
+        ] {
+            let exe = embedded_exe_with(Some(PathBuf::from(normal)), |_| true);
+            assert_eq!(exe, PathBuf::from(normal));
+            assert_eq!(rendered_exec_command(&exe), normal);
+        }
+    }
+
+    #[test]
+    fn hook_rendered_from_a_scoop_version_dir_uses_the_current_link() {
+        let versioned = PathBuf::from("/Users/me/scoop/apps/ai-memory/3.4.0/ai-memory.exe");
+        let current = PathBuf::from("/Users/me/scoop/apps/ai-memory/current/ai-memory.exe");
+        assert_eq!(
+            embedded_exe_with(Some(versioned.clone()), |_| true),
+            current
+        );
+        assert_eq!(embedded_exe_with(Some(current.clone()), |_| true), current);
+        // Control: without a `current` link the version path is all there is.
+        assert_eq!(
+            embedded_exe_with(Some(versioned.clone()), |path| path == versioned),
+            versioned
+        );
+    }
+
     #[test]
     fn hook_embedded_exe_path_names_an_existing_file_without_marker() {
         let exe = hook_embedded_exe_path();
+        // A test binary built inside a Nix sandbox runs from the store, where
+        // the resolver deliberately renders the bare command.
+        if std::env::current_exe().is_ok_and(|current| is_nix_store_path(&current)) {
+            assert_eq!(exe, PathBuf::from(FALLBACK_HOOK_EXE));
+            return;
+        }
         assert!(exe.is_file(), "{} should exist", exe.display());
         assert!(!exe.to_string_lossy().ends_with(" (deleted)"));
     }
@@ -2387,17 +4338,28 @@ mod tests {
         let fixture = include_str!("../../../ai-memory-hooks/tests/fixtures/capture-policy.json");
         let fixture = serde_json::to_string(fixture).unwrap();
         let source = format!(
-            r#"import {{ closeSync, mkdirSync, openSync, readFileSync as readMarkerText, readSync, writeFileSync }} from "node:fs";
-import {{ dirname, join, resolve }} from "node:path";
+            r#"import {{ closeSync, mkdirSync, opendirSync as realOpendirSync, openSync as realOpenSync, readFileSync as readMarkerText, readSync, readdirSync, statSync, symlinkSync, writeFileSync }} from "node:fs";
+import {{ basename, dirname, join, resolve }} from "node:path";
 import {{ homedir }} from "node:os";
 
+// A marker spelled as a Windows path (`\\?\C:\repo\.ai-memory.toml`) is read from the real file it stands for, so its directory is the Windows one.
+const markerAliases = new Map<string, string>();
+function openSync(path: string, flags: string) {{ return realOpenSync(markerAliases.get(path) ?? path, flags); }}
+
+// Counts the entries the policy's directory walk reads.
+let opendirReads = 0;
+function opendirSync(path: string) {{ const dir = realOpendirSync(path); return {{ readSync() {{ opendirReads++; return dir.readSync(); }}, closeSync() {{ dir.closeSync(); }} }}; }}
 const fixtureText = {fixture};
 const markerRoot = process.argv[2]!;
 const markerFixtures = new Map<string, string>();
 function findMarker(cwd: string | undefined): string | undefined {{ return cwd ? markerFixtures.get(cwd) : undefined; }}
+// The integration's own `AGENT` constant, which the policy reads; a check sets it to the harness it runs as.
+let AGENT = "";
 {policy}
 
 const fixture = JSON.parse(fixtureText);
+// Case-sensitive POSIX matching unless a check opts into a macOS-style host.
+captureFoldCase = false;
 const privatePath = "/PRIVATE_PATH_SENTINEL/item";
 const privatePattern = "/PRIVATE_PATTERN_SENTINEL/item";
 const privateBody = "PRIVATE_BODY_SENTINEL";
@@ -2422,7 +4384,7 @@ function expectDecision(payload: Record<string, unknown>, cwd: string, dispositi
 const active = '[capture]\nignore_paths = ["secret/**"]\n';
 for (const vector of fixture.decisions.filter((v: any) => ["open-code", "omp", "pi", "openclaw"].includes(v.agent))) {{
   const cwd = marker(active);
-  expectDecision(vector.payload, cwd, vector.disposition, vector.tool_family, vector.extraction_state, vector.path_count, `fixture-${{vector.agent}}`);
+  expectDecision(vector.payload, cwd, vector.disposition, vector.tool_family, vector.extraction_state, vector.path_count, `fixture-${{vector.agent}} ${{JSON.stringify(vector.payload)}}`);
 }}
 for (const vector of fixture.normalization) {{
   const cwd = marker(`[capture]\nignore_paths = [${{JSON.stringify(vector.pattern)}}]\n`);
@@ -2446,10 +4408,51 @@ for (const vector of fixture.shell.vectors) {{
   const cwd = vector.cwd ? join(shellRoot, vector.cwd) : shellRoot;
   markerFixtures.set(cwd, join(shellRoot, ".ai-memory.toml"));
   const payload = JSON.parse(JSON.stringify(vector.payload ?? {{ tool: "bash", args: {{ command: vector.command }} }}).replaceAll("{{root}}", shellRoot));
+  captureFoldCase = vector.fold_case === true;
   expectDecision(payload, cwd, vector.disposition, "non-file", "extracted", 0, `shell-${{vector.disposition}}: ${{JSON.stringify(vector)}}`);
+}}
+captureFoldCase = false;
+// Gemini reads a `read_many_files` directory entry as `entry/**` (shared vectors).
+const directoryRoot = marker(`[capture]\nignore_paths = ${{JSON.stringify(fixture.read_many_files_directories.ignore_paths)}}\n`);
+for (const vector of fixture.read_many_files_directories.vectors) {{
+  expectDecision({{ tool: "read_many_files", args: {{ include: vector.include }} }}, directoryRoot, vector.disposition, "file", "extracted", vector.include.length, `read-many-directory: ${{JSON.stringify(vector)}}`);
+}}
+// OMP names a file through a suffix of a `read` or `write` path, so both matchers read every part before a `:` or `?` (shared vectors).
+for (const vector of fixture.omp_path_grammar.readings) check(JSON.stringify(captureOmpReadings([vector.path], true)) === JSON.stringify(vector.readings), `omp-readings: ${{JSON.stringify(vector)}}`);
+for (const vector of fixture.omp_path_grammar.pi_readings) {{ const got = capturePiExpand(vector.path); check(JSON.stringify(got === undefined ? [] : [got]) === JSON.stringify(vector.readings), `pi-readings: ${{JSON.stringify(vector)}}`); }}
+const ompRoot = marker(`[capture]\nignore_paths = ${{JSON.stringify(fixture.omp_path_grammar.ignore_paths)}}\n`);
+for (const vector of fixture.omp_path_grammar.vectors) {{
+  AGENT = vector.agent;
+  expectDecision({{ tool: vector.tool, args: {{ path: vector.path.replaceAll("{{root}}", ompRoot) }} }}, ompRoot, vector.disposition, "file", vector.extraction_state ?? "extracted", vector.path_count ?? 1, `omp-path: ${{JSON.stringify(vector)}}`);
+}}
+// A leading `:` is drive-relative to this policy, so OMP's stray-colon spellings of an ignored file are metadata-only before any reading (the native matcher drops them; `omp_stray_leading_colon_cannot_reach_ignored_paths`).
+AGENT = "omp";
+for (const path of [":{{root}}/secrets.env:1-20", ":./key.pem:1-40"]) expectDecision({{ tool: "read", args: {{ path: path.replaceAll("{{root}}", ompRoot) }} }}, ompRoot, "metadata-only", "file", "extracted", 1, `omp-stray-colon: ${{path}}`);
+AGENT = "";
+// Output readers: stripped under a policy, untouched without one.
+const reader = {{ tool: "process", args: {{ action: "log" }}, output: privateBody }};
+check(capturePolicy(reader, "/no-marker").disposition === "keep", "reader-inactive-keep");
+for (const cwd of [marker(active), marker('[capture')]) {{
+  const result = capturePolicy(reader, cwd);
+  check(result.disposition === "metadata-only" && result.protocol?.tool_family === "unknown", "reader-metadata-only");
+  check(!JSON.stringify(result.payload).includes(privateBody), "reader-redaction");
 }}
 const bash = (command: string) => ({{ tool: "bash", args: {{ command }} }});
 check(capturePolicy(bash("cat docs/adr/x.md"), "/no-marker").disposition === "keep", "shell-inactive-keep");
+// A Windows host reads cmd caret and PowerShell backquote escapes out of any
+// shell tool; mirrors `windows_escape_characters_are_read_on_a_windows_host`.
+const windowsShell = "D:/shell"; markerFixtures.set(windowsShell, markerFixtures.get(marker('[capture]\nignore_paths = ["C:/Secret/**"]\n'))!);
+expectDecision(bash("type C:\\Secr^et\\x.md"), windowsShell, "drop", "non-file", "extracted", 0, "windows-host-caret");
+expectDecision(bash("Get-Content C:\\Secr`et\\x.md"), windowsShell, "drop", "non-file", "extracted", 0, "windows-host-backquote");
+expectDecision(bash("type C:\\Public\\x^.md"), windowsShell, "keep", "non-file", "extracted", 0, "windows-host-public");
+// A macOS host folds case for file tools too; mirrors `a_case_folding_host_matches_paths_without_regard_to_case`.
+captureFoldCase = true;
+expectDecision({{ tool: "edit", args: {{ path: "CASE/item" }} }}, marker('[capture]\nignore_paths = ["case/**"]\n'), "drop", "file", "extracted", 1, "fold-case-file");
+expectDecision({{ tool: "edit", args: {{ path: "PUBLIC/item" }} }}, marker('[capture]\nignore_paths = ["case/**"]\n'), "keep", "file", "extracted", 1, "fold-case-file-public");
+captureFoldCase = false;
+check(capturePolicy(bash("cat docs/{{adr,x}}/1.md"), "/no-marker").disposition === "keep", "shell-expansion-inactive-keep");
+const shellExpansion = capturePolicy({{ ...bash("cat docs/{{adr,x}}/1.md"), output: privateBody }}, shellRoot);
+check(shellExpansion.disposition === "metadata-only" && !JSON.stringify(shellExpansion.payload).includes(privateBody), "shell-expansion-redaction");
 const shellInvalid = capturePolicy({{ ...bash(`cat ${{privatePath}}`), output: privateBody }}, marker('[capture'));
 check(shellInvalid.disposition === "metadata-only" && shellInvalid.protocol?.policy_state === "invalid" && shellInvalid.protocol?.tool_family === "non-file", "shell-invalid-metadata-only");
 for (const forbidden of [privatePath, privateBody]) check(!JSON.stringify(shellInvalid.payload).includes(forbidden), "shell-invalid-redaction");
@@ -2467,6 +4470,85 @@ writeFileSync(nestedMarker, '[capture]\nignore_paths = ["private/**"]\n');
 markerFixtures.set(nestedCwd, nestedMarker);
 expectDecision({{ tool: "edit", args: {{ path: "../private/item" }} }}, nestedCwd, "drop", "file", "extracted", 1, "nested-cwd-parent-private");
 expectDecision({{ tool: "edit", args: {{ path: "private/item" }} }}, nestedCwd, "keep", "file", "extracted", 1, "nested-cwd-local-public");
+// Another checkout's exclusions hold for a call made from elsewhere, file tool or shell; mirrors `another_checkouts_exclusions_hold_for_a_call_made_elsewhere`.
+const crossA = join(markerRoot, "cross-a"); const crossB = join(markerRoot, "cross-b"); const crossBare = join(markerRoot, "cross-bare"); const crossBroken = join(markerRoot, "cross-broken");
+for (const dir of [crossA, crossB, crossBare, crossBroken]) mkdirSync(dir, {{ recursive: true }});
+for (const [dir, text] of [[crossA, '[capture]\nignore_paths = ["secrets.env"]\n'], [crossB, 'project = "b"\n'], [crossBroken, "[capture\n"]]) {{ writeFileSync(join(dir, ".ai-memory.toml"), text); markerFixtures.set(dir, join(dir, ".ai-memory.toml")); }}
+expectDecision({{ tool: "read", args: {{ path: "../cross-a/secrets.env" }} }}, crossB, "drop", "file", "extracted", 1, "cross-file-relative");
+expectDecision({{ tool: "read", args: {{ path: join(crossA, "secrets.env") }} }}, crossBare, "drop", "file", "extracted", 1, "cross-file-unmarked");
+expectDecision(bash("cat ../cross-a/secrets.env"), crossB, "drop", "non-file", "extracted", 0, "cross-shell-relative");
+expectDecision(bash(`cat ${{join(crossA, "secrets.env")}}`), crossBare, "drop", "non-file", "extracted", 0, "cross-shell-unmarked");
+expectDecision(bash("cat ../cross-a/*.env"), crossB, "drop", "non-file", "extracted", 0, "cross-shell-glob");
+expectDecision({{ tool: "bash", args: {{ command: "cat secrets.env", workdir: crossA }} }}, crossB, "drop", "non-file", "extracted", 0, "cross-shell-workdir");
+const crossBrokenResult = capturePolicy({{ ...bash("cat ../cross-broken/x.md"), output: privateBody }}, crossB);
+check(crossBrokenResult.disposition === "metadata-only" && crossBrokenResult.protocol?.policy_state === "invalid" && !JSON.stringify(crossBrokenResult.payload).includes(privateBody), "cross-broken-metadata-only");
+let crossMany = "cat"; for (let i = 0; i <= CAPTURE_MAX_FOREIGN_MARKERS; i++) {{ const dir = join(markerRoot, `cross-m${{i}}`); mkdirSync(dir, {{ recursive: true }}); writeFileSync(join(dir, ".ai-memory.toml"), 'project = "m"\n'); markerFixtures.set(dir, join(dir, ".ai-memory.toml")); crossMany += ` ../cross-m${{i}}/x.md`; }}
+check(capturePolicy(bash(crossMany), crossB).disposition === "metadata-only", "cross-too-many-markers");
+for (const [payload, cwd, label] of [[bash("cat ../cross-a/public.md README.md"), crossB, "cross-shell-public"], [{{ tool: "read", args: {{ path: "../cross-a/public.md" }} }}, crossB, "cross-file-public"], [bash("cat secrets.env"), crossB, "cross-own-file"], [bash("cat ../cross-m0/x.md ../cross-m1/x.md"), crossB, "cross-few-markers"]] as [Record<string, unknown>, string, string][]) check(capturePolicy(payload, cwd).disposition === "keep", label);
+// Globs in directory segments, search/list tools, patch headers and unreadable targets reach another checkout's policy; mirrors `globs_searches_and_unreadable_targets_answer_to_another_checkout`.
+const globParent = join(markerRoot, "glob-parent"); const globA = join(globParent, "a"); const globB = join(globParent, "b");
+for (const dir of [globA, join(globB, "src")]) mkdirSync(dir, {{ recursive: true }});
+writeFileSync(join(globA, ".ai-memory.toml"), '[capture]\nignore_paths = ["secrets.env"]\n'); markerFixtures.set(globA, join(globA, ".ai-memory.toml"));
+writeFileSync(join(globB, ".ai-memory.toml"), 'project = "b"\n'); markerFixtures.set(globB, join(globB, ".ai-memory.toml"));
+for (const [payload, cwd, label] of [[bash("cat ../*/secrets.env"), globB, "glob-sibling"], [bash("cat */secrets.env"), globParent, "glob-parent"], [bash("cat ../{{a,c}}/secrets.env"), globB, "glob-brace"], [bash("cat ../[a]/secrets.env"), globB, "glob-bracket"], [bash("cat ../**/secrets.env"), globB, "glob-globstar"], [bash("cat ../{{a/x,c}}/secrets.env"), globB, "glob-spanning"], [{{ tool: "grep", args: {{ pattern: "KEY", path: "../a/secrets.env" }} }}, globB, "search-path"], [{{ tool: "glob", args: {{ pattern: "../a/*.env" }} }}, globB, "search-pattern"], [{{ tool: "grep", args: {{ pattern: "KEY", include: "*/secrets.env" }} }}, globParent, "search-filter"], [{{ tool: "apply_patch", args: {{ patchText: "*** Begin Patch\n*** Update File: ../a/secrets.env\n*** End Patch" }} }}, globB, "patch-header"], [{{ tool: "read", args: {{}} }}, globParent, "unreadable-target"]] as [Record<string, unknown>, string, string][]) {{ const result = capturePolicy({{ ...payload, output: privateBody }}, cwd); check(result.disposition === "drop" || (result.disposition === "metadata-only" && !JSON.stringify(result.payload).includes(privateBody)), label); }}
+for (const [payload, cwd, label] of [[bash("cat ../*/public.md"), globB, "glob-public"], [bash("ls src/*"), globB, "glob-own"], [{{ tool: "grep", args: {{ pattern: "KEY", path: "src" }} }}, globB, "search-own"], [{{ tool: "glob", args: {{ pattern: "**/*.ts" }} }}, globB, "search-own-globstar"], [{{ tool: "grep", args: {{ pattern: "KEY", path: "b" }} }}, globParent, "search-public"], [{{ tool: "apply_patch", args: {{ patchText: "*** Begin Patch\n*** Add File: src/x.ts\n*** End Patch" }} }}, globB, "patch-own"]] as [Record<string, unknown>, string, string][]) check(capturePolicy(payload, cwd).disposition === "keep", label);
+// A glob rooted inside the event's own checkout is not walked, so a monorepo with more matching directories than the walk's bounds keeps its commands; the sibling attack still drops. Mirrors `a_monorepo_glob_inside_the_own_checkout_is_not_walked`.
+const mono = join(markerRoot, "mono-work", "mono"); const monoA = join(markerRoot, "mono-work", "a");
+for (const dir of [join(mono, ".git"), join(mono, "log"), monoA]) mkdirSync(dir, {{ recursive: true }});
+for (let i = 0; i < 300; i++) {{ mkdirSync(join(mono, "packages", `p${{i}}`, "src"), {{ recursive: true }}); writeFileSync(join(mono, "packages", `p${{i}}`, "package.json"), "{{}}"); mkdirSync(join(mono, "node_modules", `m${{i}}`), {{ recursive: true }}); }}
+writeFileSync(join(monoA, ".ai-memory.toml"), '[capture]\nignore_paths = ["secrets.env"]\n'); markerFixtures.set(monoA, join(monoA, ".ai-memory.toml"));
+for (const policy of [undefined, '[capture]\nignore_paths = ["private/**"]\n']) {{
+  if (policy) {{ writeFileSync(join(mono, ".ai-memory.toml"), policy); markerFixtures.set(mono, join(mono, ".ai-memory.toml")); }}
+  for (const command of ["cat packages/*/package.json", "ls packages/*/src", "du -sh packages/*", "ls node_modules/*/package.json", "for f in packages/*/package.json; do echo $f; done", "tail -n 50 log/*.log"]) check(capturePolicy(bash(command), mono).disposition === "keep", `monorepo-shell ${{!!policy}}: ${{command}}`);
+  for (const payload of [{{ tool: "glob", args: {{ pattern: "packages/*/package.json" }} }}, {{ tool: "grep", args: {{ pattern: "x", path: "packages", glob: "*/package.json" }} }}]) check(capturePolicy(payload, mono).disposition === (policy ? "drop" : "keep"), `monorepo-search ${{!!policy}}: ${{JSON.stringify(payload)}}`);
+  for (const command of ["cat ../*/secrets.env", "cat ../a/*.env"]) check(capturePolicy(bash(command), mono).disposition === "drop", `monorepo-sibling ${{!!policy}}: ${{command}}`);
+}}
+// A walk outside the checkout stops at its directory bound (counted as a "**" lists) and its time budget; mirrors `a_glob_walk_outside_the_checkout_stops_at_its_bounds`.
+const budgetRoot = join(markerRoot, "budget"); mkdirSync(join(budgetRoot, "x", "y"), {{ recursive: true }}); writeFileSync(join(budgetRoot, "x", ".ai-memory.toml"), "");
+const fastBudget = (): CaptureGlobBudget => ({{ dirs: 0, entries: 0, deadline: 50, now: () => 0 }});
+check(captureMarkersBelow(budgetRoot, ["**"], undefined, fastBudget())?.length === 1, "walk-in-time");
+check(captureMarkersBelow(budgetRoot, ["**"], budgetRoot, fastBudget())?.length === 0, "walk-inside-checkout");
+check(captureMarkersBelow(budgetRoot, ["**"], undefined, {{ dirs: 0, entries: 0, deadline: 50, now: () => 51 }}) === undefined, "walk-past-time");
+const deepRoot = join(markerRoot, "deep"); for (let o = 0; o < 64; o++) for (let i = 0; i < 64; i++) mkdirSync(join(deepRoot, `d${{o}}`, `e${{i}}`), {{ recursive: true }});
+const deepBudget = fastBudget(); check(captureMarkersBelow(deepRoot, ["**"], undefined, deepBudget) === undefined && deepBudget.entries < 1024, "walk-stops-early");
+// Syntax that builds a step out of the checkout reaches the other checkout's policy; mirrors `constructed_parent_steps_answer_to_another_checkout`.
+const conWork = join(markerRoot, "con-work"); const conA = join(conWork, "a"); const conB = join(conWork, "b");
+for (const dir of [conA, join(conB, ".git"), join(conB, "sub", "x")]) mkdirSync(dir, {{ recursive: true }});
+writeFileSync(join(conA, ".ai-memory.toml"), '[capture]\nignore_paths = ["secrets.env"]\n'); markerFixtures.set(conA, join(conA, ".ai-memory.toml"));
+for (const [payload, label] of [[bash("cat ./**/../a/secrets.env"), "con-globstar"], [{{ tool: "glob", args: {{ pattern: "./**/../a/secrets.env" }} }}, "con-globstar-tool"], [{{ tool: "grep", args: {{ pattern: "KEY", glob: "**/../a/secrets.env" }} }}, "con-globstar-filter"], [bash("cat .{{.,x}}/a/secrets.env"), "con-brace-dot"], [bash("cat {{.,}}./a/secrets.env"), "con-brace-empty"], [bash("cat .{{.,.}}/a/secrets.env"), "con-brace-twice"], [bash("cat .{{-..0}}/a/secrets.env"), "con-brace-sequence"], [bash("cat ../(a)/secrets.env"), "con-group"], [bash("cat ../(a|c)/secrets.env"), "con-group-alternation"], [bash("cat ..$'\\x2f'a/secrets.env"), "con-ansi-hex"], [bash("cat $'\\056\\056'/a/secrets.env"), "con-ansi-octal"], [bash("cat .*/a/secrets.env"), "con-dot-star"], [bash("cat ./.?/a/secrets.env"), "con-dot-question"], [{{ tool: "apply_patch", args: {{ patchText: "*** Begin Patch\n*** Add File: sub/y.rs\n+y\n  *** Update File: ../a/secrets.env\n+KEY\n*** End Patch" }} }}, "con-indented-patch"], [{{ tool: "grep", args: {{ pattern: "KEY", path: "..", file_glob: "a/*.env" }} }}, "con-file-glob"]] as [Record<string, unknown>, string][]) {{ const result = capturePolicy({{ ...payload, output: privateBody }}, conB); check(result.disposition === "drop" || (result.disposition === "metadata-only" && !JSON.stringify(result.payload).includes(privateBody)), label); }}
+for (const [payload, label] of [[bash("cat sub/**/../README.md"), "con-own-globstar"], [bash("cat {{sub,lib}}/README.md"), "con-own-brace"], [bash("cat v{{1..3}}/README.md"), "con-own-sequence"], [bash("(cd sub && ls)"), "con-subshell"], [bash("ls .*"), "con-dot-list"], [bash("cat .config/x"), "con-dot-directory"], [bash("cat .github/*.yml"), "con-dot-glob"], [bash("cat sub$'\\x2f'x/README.md"), "con-own-ansi"], [{{ tool: "apply_patch", args: {{ patchText: "*** Begin Patch\n  *** Add File: sub/x.rs\n+fn x() {{}}\n*** End Patch" }} }}, "con-own-patch"], [{{ tool: "grep", args: {{ pattern: "KEY", path: "sub", file_glob: "x/*.rs" }} }}, "con-own-file-glob"]] as [Record<string, unknown>, string][]) check(capturePolicy(payload, conB).disposition === "keep", label);
+// Double-quoted scripts, POSIX classes, extglobs, brace-built dot-globs and oversized expansions that could leave reach checkout A's policy; an oversized expansion that cannot leave is kept (v2.6.3 kept it). Mirrors the additions to `constructed_parent_steps_answer_to_another_checkout`.
+for (const [command, label] of [["bash -c \"cat \\$'\\\\x2e\\\\x2e'/a/secrets.env\"", "con-dq-ansi"], ["eval \"cat \\$'\\\\x2e\\\\x2e'/a/secrets.env\"", "con-dq-eval"], ["cat .[[:punct:]]/a/secrets.env", "con-posix-class"], ["cat .@(.)/a/secrets.env", "con-extglob-at"], ["cat .?(.)/a/secrets.env", "con-extglob-optional"], ["cat .*(.)/a/secrets.env", "con-extglob-star"], ["cat .+(.)/a/secrets.env", "con-extglob-plus"], ["cat .{{*,x}}/a/secrets.env", "con-brace-dot-glob"], ["cat .{{-..~}}/a/secrets.env", "con-oversized-leaves"]]) check(capturePolicy(bash(command), conB).disposition !== "keep", label);
+for (const [command, label] of [["bash -c \"echo \\$HOME && cat ../a/README.md\"", "con-dq-own"], ["ls .[[:alpha:]]*", "con-posix-own"], ["cat .[[:alpha:]]x/README.md", "con-posix-own-directory"], ["touch test/file{{1..200}}.txt", "con-oversized"], ["mkdir -p build/{{1..100}}/out", "con-oversized-directory"], ["rm -f logs/app.{{1..99}}.log", "con-oversized-dotted"], ["cat data/{{a..h}}{{1..9}}.csv", "con-oversized-product"]]) check(capturePolicy(bash(command), conB).disposition === "keep", label);
+// A quoted `(` or `{{` next to a `/` is text, so with no marker anywhere the call is kept; an unquoted spanning brace still proves nothing, and quoted alternatives are followed into the checkout they name (a broken marker there makes it metadata-only). Mirrors `a_quoted_group_or_brace_next_to_a_separator_is_text` (#1977).
+const quoteWork = join(markerRoot, "quote-work"); const quotePlain = join(quoteWork, "plain"); const quoteA = join(quoteWork, "a");
+for (const dir of [quotePlain, join(quoteA, ".git")]) mkdirSync(dir, {{ recursive: true }});
+writeFileSync(join(quoteA, ".ai-memory.toml"), "[capture"); markerFixtures.set(quoteA, join(quoteA, ".ai-memory.toml"));
+for (const command of ["echo '(a/b)'", "echo 'a/(b'", "echo 'a/{{b'", "echo \"(a/b)\"", "echo a/\\(b", "awk '{{print $1/2}}' f.txt", "jq '(.a // \"x\")' f.json", "jq '{{a: .x, b: (.y/2)}}' f.json", "bash -c \"awk '{{print \\$1/2}}' f.txt\"", "rg -g '{{../plain/x,y}}' key"]) check(capturePolicy(bash(command), quotePlain).disposition === "keep", `quoted-text: ${{command}}`);
+for (const command of ["cat {{x/y,z}}", "cat x/{{y", "bash -c 'cat {{x/y,z}}'", "rg -g '{{../a/x,y}}' key"]) check(capturePolicy(bash(command), quotePlain).disposition === "metadata-only", `quoted-text-syntax: ${{command}}`);
+// A "**" above the checkout skips the own subtree; mirrors `a_globstar_above_the_checkout_skips_the_own_subtree`.
+check(captureMarkersBelow(join(markerRoot, "mono-work"), ["**"], mono, fastBudget())?.includes(join(monoA, ".ai-memory.toml")) === true, "globstar-skips-own-subtree");
+check(captureMarkersBelow(join(markerRoot, "mono-work"), ["**"], undefined, fastBudget()) === undefined, "globstar-own-subtree-exceeds-bound");
+// Deep trees look each directory up once and share the budget; the other checkout's location comes first. Mirrors `marker_lookups_in_a_deep_tree_cost_one_probe_per_directory`.
+const deepLevels = 300; let deepDir = conB; const deepWords: string[] = []; for (let level = 1; level <= deepLevels; level++) {{ deepDir = join(deepDir, "d"); deepWords.push("d/".repeat(level) + "f"); }} mkdirSync(deepDir, {{ recursive: true }});
+check(capturePolicy(bash(`cat ${{deepWords.join(" ")}}`), conB).disposition === "keep", "deep-inside-kept");
+// A clock that advances one millisecond per reading runs out within the deep list: inside the own checkout that keeps the call, and the other checkout's location is looked up first.
+let readings = 0; captureNow = () => {{ readings++; return 0; }};
+try {{ check(capturePolicy(bash(`cat ${{deepWords.join(" ")}}`), conB).disposition === "keep" && readings < 5 * deepLevels, `deep-one-probe-per-directory ${{readings}}`); }} finally {{ captureNow = Date.now; }}
+let ticks = 0; captureNow = () => ticks++;
+try {{ check(capturePolicy(bash(`cat ${{deepWords.join(" ")}}`), conB).disposition === "keep", "deep-out-of-budget-inside-kept"); check(capturePolicy(bash(`cat ${{deepWords.join(" ")}} ../a/secrets.env`), conB).disposition === "drop", "deep-attack-first"); mkdirSync(join(conB, "vendor"), {{ recursive: true }}); writeFileSync(join(conB, "vendor", ".ai-memory.toml"), '[capture]\nignore_paths = ["secrets.env"]\n'); ticks = 0; check(capturePolicy(bash(`cat ${{deepWords.join(" ")}} vendor/secrets.env`), conB).disposition === "drop", "deep-nested-shallow-first"); check(capturePolicy(bash(`cat ${{join(markerRoot, "elsewhere", "d".repeat(1), ...deepWords.slice(0, 120).map(() => "d"))}}/f`), conB).disposition === "metadata-only", "deep-out-of-budget-outside-unprovable"); }} finally {{ captureNow = Date.now; }}
+const deepMemo: CaptureMarkerMemo = {{ governing: new Map(), checkouts: new Map() }}; const deepBudget2: CaptureGlobBudget = {{ dirs: 0, entries: 0, deadline: 50, now: () => 0, probes: 0 }}; let lookupDir = deepDir; for (let level = 0; level < deepLevels; level++, lookupDir = dirname(lookupDir)) check(captureMemoMarker(lookupDir, deepMemo, deepBudget2) === null, "deep-memo-answer");
+check((deepBudget2.probes ?? 0) < 3 * deepLevels, `deep-memo-probes ${{deepBudget2.probes}}`);
+check(captureMemoMarker(deepDir, {{ governing: new Map(), checkouts: new Map() }}, {{ dirs: 0, entries: 0, deadline: 50, now: () => 51, probes: 0 }}) === undefined, "deep-memo-past-budget");
+// A `.git` at home does not make every checkout under it the own one; mirrors `a_dotfiles_checkout_at_home_is_not_the_own_checkout`.
+const realHome = process.env.HOME; const dotHome = join(markerRoot, "dot-home"); const dotProjects = join(dotHome, "Projects"); for (const dir of [join(dotHome, ".git"), join(dotProjects, "a"), join(dotProjects, "b")]) mkdirSync(dir, {{ recursive: true }}); writeFileSync(join(dotProjects, "a", ".ai-memory.toml"), '[capture]\nignore_paths = ["secrets.env"]\n');
+process.env.HOME = dotHome;
+try {{ check(capturePolicy(bash("cat */secrets.env"), dotProjects).disposition === "drop", "dotfiles-home-glob"); check(capturePolicy(bash(`cat ${{dotProjects}}/*/secrets.env`), dotProjects).disposition === "drop", "dotfiles-home-absolute"); check(!captureOwnCheckout(dotHome), "dotfiles-home-not-own"); }} finally {{ process.env.HOME = realHome; }}
+// A macOS host folds case beyond ASCII and composes Unicode; mirrors `a_case_folding_host_matches_paths_without_regard_to_case`.
+captureFoldCase = true;
+for (const path of ["\u00e9crits/x.md", "\u00c9CRITS/x.md", "E\u0301crits/x.md"]) expectDecision({{ tool: "edit", args: {{ path }} }}, marker('[capture]\nignore_paths = ["\u00c9crits/**"]\n'), "drop", "file", "extracted", 1, `fold-unicode ${{JSON.stringify(path)}}`);
+expectDecision({{ tool: "edit", args: {{ path: "ecrits/x.md" }} }}, marker('[capture]\nignore_paths = ["\u00c9crits/**"]\n'), "keep", "file", "extracted", 1, "fold-unicode-control");
+captureFoldCase = false;
 expectDecision({{ tool: "edit", args: {{ path: `${{homedir()}}/home-private/item` }} }}, marker('[capture]\nignore_paths = ["~/home-private/**"]\n'), "drop", "file", "extracted", 1, "home-expansion");
 expectDecision({{ tool: "edit", args: {{ path: "case/item" }} }}, marker('[capture]\nignore_paths = ["Case/**"]\n'), "keep", "file", "extracted", 1, "posix-case");
 expectDecision({{ tool: "edit", args: {{ path: "c:/SECRET/item" }} }}, marker('[capture]\nignore_paths = ["C:/secret/**"]\n'), "drop", "file", "extracted", 1, "windows-drive-case");
@@ -2481,6 +4563,12 @@ expectDecision({{ tool: "edit", args: {{ path: "x" }} }}, marker(`[capture]\nign
 expectDecision({{ tool: "edit", args: {{ path: "literal#item" }} }}, marker("[capture]\nignore_paths = [\n  'literal#item',\n  \"basic#item\"\n]\n"), "drop", "file", "extracted", 1, "multiline-and-hash");
 expectDecision({{ tool: "edit", args: {{ path: "C:relative" }} }}, marker(active), "metadata-only", "file", "extracted", 1, "drive-relative");
 expectDecision({{ tool: "future-tool", args: {{ path: "secret/a" }} }}, marker(active), "keep", "unknown", "extracted", 0, "unknown-tool");
+// Gemini `read_many_files` glob syntax the matcher cannot evaluate fails closed;
+// an empty glob list proves nothing.
+expectDecision({{ tool: "read_many_files", args: {{ include: ["public/a", "secret/[ab]"] }} }}, marker(active), "metadata-only", "file", "extracted", 2, "read-many-unsupported-glob");
+expectDecision({{ tool: "read_many_files", args: {{ include: ["src/**/*.rs", "secret/{{a,b}}"] }} }}, marker(active), "metadata-only", "file", "extracted", 2, "read-many-brace-glob");
+expectDecision({{ tool: "read_many_files", args: {{ include: [] }} }}, marker(active), "metadata-only", "file", "missing-or-malformed", 0, "read-many-empty");
+expectDecision({{ tool: "read_many_files", args: {{ include: ["**/*.md"] }} }}, marker('[capture]\nignore_paths = ["docs/adr/**"]\n'), "drop", "file", "extracted", 1, "read-many-globstar");
 const adversarial = "a".repeat(4090);
 expectDecision({{ tool: "multi_edit", args: {{ edits: [{{ path: "secret/a" }}, {{ path: adversarial }}] }} }}, marker('[capture]\nignore_paths = ["secret/**", "*'.concat("a".repeat(1022), '"]\n')), "drop", "file", "extracted", 2, "first-drop-beats-budget");
 
@@ -2494,6 +4582,8 @@ emit({{ tool: "edit", args: {{ path: privatePath, nested: {{ body: privateBody }
 const malformedRequest = requests.at(-1) ?? "";
 const malformedQueued = JSON.stringify(queue.at(-1));
 check(JSON.parse(malformedRequest)._ai_memory_capture?.policy_state === "invalid", "malformed-quote-invalid-protocol");
+const invalidSearch = capturePolicy({{ tool: "grep", args: {{ pattern: "x" }} }}, malformedQuoteCwd);
+check(invalidSearch.protocol?.policy_state === "invalid" && invalidSearch.protocol.extraction_state === "extracted", "invalid-search-extraction-parity");
 for (const forbidden of [privatePath, privateBody]) check(!malformedQueued.includes(forbidden) && !malformedRequest.includes(forbidden), "malformed-quote-redaction");
 emit({{ tool: "edit", args: {{ path: "C:relative", nested: {{ path: privatePath, body: privateBody }} }}, output: privateBody, error: privateBody, sessionID: "session-safe", cwd: "/cwd-safe", tool_call_id: "call-safe" }}, gatedCwd);
 const metadata = requests.at(-1) ?? "";
@@ -2508,14 +4598,65 @@ for (const forbidden of [privatePath, privatePattern, privateBody]) check(!metad
 const inactivePayload = {{ tool: "edit", args: {{ path: privatePath }}, output: privateBody }};
 const inactive = capturePolicy(inactivePayload, "/no-marker");
 check(inactive.disposition === "keep" && inactive.payload === inactivePayload && !inactive.protocol, "inactive-preserves-object");
+const activeSearch = capturePolicy({{ tool: "grep", args: {{ pattern: "x" }} }}, gatedCwd);
+check(activeSearch.protocol?.policy_state === "active" && activeSearch.protocol.extraction_state === "not-applicable", "active-search-not-applicable");
 const activeKeep = capturePolicy({{ tool: "bash", args: {{ command: privateBody }} }}, gatedCwd);
 check(activeKeep.disposition === "keep" && activeKeep.protocol?.version === 1 && activeKeep.protocol.policy_state === "active", "active-keep-adds-protocol");
+// Windows spellings of an ignored file, and the POSIX sessions they must not touch (shared vectors; mirrors `windows_spelling_fixture_vectors`).
+for (const section of [fixture.windows, fixture.windows_posix_controls]) {{
+  markerFixtures.set(section.cwd, markerFixtures.get(marker(`[capture]\nignore_paths = ${{JSON.stringify(section.ignore_paths)}}\n`))!);
+  for (const vector of section.files) {{ const result = capturePolicy({{ tool: "edit", args: {{ path: vector.path }} }}, section.cwd); check(result.disposition === vector.disposition && result.protocol?.tool_family === "file", `windows-file ${{section.cwd}} ${{JSON.stringify(vector)}}: ${{result.disposition}}`); }}
+  for (const vector of section.shell ?? []) {{ const result = capturePolicy(vector.payload ?? bash(vector.command), section.cwd); check(result.disposition === vector.disposition, `windows-shell ${{JSON.stringify(vector)}}: ${{result.disposition}}`); }}
+}}
+// A Windows session whose cwd, marker directory or pattern is spelled with a device prefix, an administrative share or a UNC path; PowerShell's literal backslashes; both readings of `/a/x` (shared vectors; mirrors `windows_spelling_fixture_vectors`). The marker sits in the cwd itself, so relative patterns resolve from its Windows spelling.
+for (const section of fixture.windows_scopes) {{
+  const markerPath = `${{section.cwd}}\\.ai-memory.toml`;
+  markerAliases.set(markerPath, markerFixtures.get(marker(`[capture]\nignore_paths = ${{JSON.stringify(section.ignore_paths)}}\n`))!);
+  markerFixtures.set(section.cwd, markerPath);
+  for (const vector of section.files) {{ const result = capturePolicy({{ tool: "edit", args: {{ path: vector.path }} }}, section.cwd); check(result.disposition === vector.disposition && result.protocol?.tool_family === "file", `windows-file ${{section.cwd}} ${{JSON.stringify(vector)}}: ${{result.disposition}}`); }}
+  for (const vector of section.shell ?? []) {{ const result = capturePolicy(vector.payload ?? bash(vector.command), section.cwd); check(result.disposition === vector.disposition, `windows-shell ${{JSON.stringify(vector)}}: ${{result.disposition}}`); }}
+}}
+// Every TOML spelling of the capture table the native parser honours, and the ones it rejects (shared vectors; mirrors `capture_section_spellings_match_toml_semantics`).
+for (const text of fixture.marker_spellings.honoured) check(capturePolicy({{ tool: "edit", args: {{ path: "secret/x" }} }}, marker(text)).disposition === "drop", `marker-honoured ${{JSON.stringify(text)}}`);
+for (const text of fixture.marker_spellings.rejected) {{ const result = capturePolicy({{ tool: "edit", args: {{ path: "public/x" }} }}, marker(text)); check(result.disposition === "metadata-only" && result.protocol?.policy_state === "invalid", `marker-rejected ${{JSON.stringify(text)}}`); }}
+for (const text of fixture.marker_spellings.unrelated) check(capturePolicy({{ tool: "edit", args: {{ path: "secret/x" }} }}, marker(text)).disposition === "keep", `marker-unrelated ${{JSON.stringify(text)}}`);
+// The tool names each family covers come from the native constants (shared vectors; mirrors `tool_family_fixture_vectors`).
+for (const vector of fixture.tool_families) check(captureTool({{ tool: vector.name, args: {{}} }}).family === vector.family, `tool-family ${{vector.name}}`);
+// The harness-spool check is linear in the path and charged to the match budget; mirrors `output_spool_work_is_linear_and_budgeted`.
+const spoolPath = `/tmp/${{"*/".repeat(2040)}}x`; const spoolWork = {{ work: 0 }};
+check(captureOutputSpool(spoolPath, spoolWork) === false && spoolWork.work <= 64 * spoolPath.length, `spool-linear ${{spoolWork.work}}`);
+check(captureOutputSpool("/home/u/.claude/projects/p/s/tool-results/a.txt", {{ work: 0 }}) === true, "spool-still-found");
+check(captureOutputSpool(spoolPath, {{ work: CAPTURE_MAX_WORK }}) === undefined, "spool-past-budget-unproven");
+const spoolRoot = marker('[capture]\nignore_paths = ["/s"]\n');
+const spoolPaths = Array.from({{ length: 32 }}, (_, i) => `/tmp/${{i}}/${{"*/".repeat(2000)}}x`);
+check(capturePolicy({{ tool: "read", args: {{ paths: spoolPaths }} }}, spoolRoot).disposition === "metadata-only", "spool-budget-fails-closed");
+check(capturePolicy({{ tool: "read", args: {{ paths: spoolPaths.slice(0, 1) }} }}, spoolRoot).disposition === "keep", "spool-one-path-keep");
+// A command longer than the matcher splits is unprovable; mirrors `an_oversized_shell_command_is_unprovable`.
+const atLimit = `cat public.md${{" ".repeat(CAPTURE_MAX_COMMAND_CHARS - 13)}}`;
+check(capturePolicy(bash(atLimit), shellRoot).disposition === "keep", "command-at-limit-keep");
+check(capturePolicy(bash(`${{atLimit}} `), shellRoot).disposition === "metadata-only", "command-oversized-metadata-only");
+check(capturePolicy({{ tool: "shell", args: {{ command: ["bash", "-lc", atLimit] }} }}, shellRoot).disposition === "metadata-only", "argv-oversized-metadata-only");
+check(capturePolicy(bash(`${{atLimit}} `), "/no-marker").disposition === "metadata-only", "command-oversized-lookup-unprovable");
+// Inline program source (Hermes `execute_code`) is metadata-only under a policy, like `python3 -c`.
+const inlineCode = {{ tool: "execute_code", args: {{ code: "print(open('secret/a.txt').read())" }}, output: privateBody }};
+check(capturePolicy(inlineCode, "/no-marker").disposition === "keep", "inline-code-inactive-keep");
+const inlineResult = capturePolicy(inlineCode, marker(active));
+check(inlineResult.disposition === "metadata-only" && inlineResult.protocol?.tool_family === "non-file" && !JSON.stringify(inlineResult.payload).includes(privateBody), "inline-code-metadata-only");
+// A directory walk reads one entry at a time and stops at the entry bound instead of listing the whole directory first.
+const wide = join(markerRoot, "wide"); for (let i = 0; i < 100; i++) mkdirSync(join(wide, `d${{i}}`), {{ recursive: true }});
+opendirReads = 0;
+check(captureMarkersBelow(wide, ["*"], undefined, {{ dirs: 0, entries: CAPTURE_MAX_GLOB_ENTRIES - 5, deadline: 50, now: () => 0 }}) === undefined && opendirReads > 0 && opendirReads <= 6, `walk-reads-to-the-entry-bound ${{opendirReads}}`);
 // #992: only the native hook routes `server` profiles; these integrations
 // must drop rather than deliver a routed repository to the install default,
 // including under a nested marker that does not repeat the key.
 check(capturePolicy(bash("echo hi"), marker('server = "team-b"\n')).disposition === "drop", "server-routed-drops");
+// A quoted value is reported so a native-routing caller can demand that exact
+// profile (#2122); an unquoted value still drops but yields no name.
+check(capturePolicy(bash("echo hi"), marker('server = "team-b"\n')).serverRoutedProfile === "team-b", "server-routed-reports-profile");
 check(capturePolicy(bash("echo hi"), marker("server = team-b\n")).disposition === "drop", "server-routed-bare-drops");
+check(capturePolicy(bash("echo hi"), marker("server = team-b\n")).serverRoutedProfile === undefined, "server-routed-bare-no-profile");
 check(capturePolicy(bash("echo hi"), marker('servers = "x"\n')).disposition === "keep", "servers-key-is-not-server");
+check(capturePolicy(bash("echo hi"), marker('servers = "x"\n')).serverRoutedProfile === undefined, "servers-key-reports-no-profile");
 const routedRoot = join(markerRoot, "routed-repo");
 const routedChild = join(routedRoot, "child");
 mkdirSync(join(routedRoot, ".git"), {{ recursive: true }});
@@ -2524,6 +4665,110 @@ writeFileSync(join(routedRoot, ".ai-memory.toml"), 'server = "team-b"\n');
 writeFileSync(join(routedChild, ".ai-memory.toml"), 'workspace = "child"\n');
 markerFixtures.set(routedChild, join(routedChild, ".ai-memory.toml"));
 check(capturePolicy(bash("echo hi"), routedChild).disposition === "drop", "server-routed-inherited-drops");
+check(capturePolicy(bash("echo hi"), routedChild).serverRoutedProfile === "team-b", "server-routed-inherited-reports-profile");
+// #1843: a kept file-tool post carries `_ai_memory_file`, the checkout-relative path or why there is none, under an inactive or an active policy; mirrors `post_tool_use_carries_the_file_field_or_its_skip_reason`.
+const fileRepo = join(markerRoot, "file-repo");
+mkdirSync(join(fileRepo, ".git"), {{ recursive: true }});
+mkdirSync(join(fileRepo, "crates"), {{ recursive: true }});
+const fileWorktree = join(markerRoot, "file-worktree");
+mkdirSync(fileWorktree, {{ recursive: true }});
+writeFileSync(join(fileWorktree, ".git"), "gitdir: /elsewhere/.git/worktrees/w\n");
+const filePlain = join(markerRoot, "file-plain");
+mkdirSync(filePlain, {{ recursive: true }});
+const fileLink = join(markerRoot, "file-link");
+symlinkSync(fileRepo, fileLink);
+const fileOf = (payload: Record<string, unknown>, cwd: string | undefined, event: string | undefined) => capturePolicy(payload, cwd, event).payload._ai_memory_file;
+const filePath = (path: string) => JSON.stringify({{ version: 1, path }});
+const fileSkip = (skipped: string) => JSON.stringify({{ version: 1, skipped }});
+const patch = (...headers: string[]) => ({{ tool: "apply_patch", args: {{ patchText: ["*** Begin Patch", ...headers, "*** End Patch"].join("\n") }} }});
+const post = "post-tool-use";
+for (const [payload, cwd, event, expected, label] of [
+  [{{ tool: "read", args: {{ filePath: "src/lib.rs" }} }}, fileRepo, post, filePath("src/lib.rs"), "file-relative"],
+  [{{ tool: "read", args: {{ filePath: "../README.md" }} }}, join(fileRepo, "crates"), post, filePath("README.md"), "file-parent"],
+  [{{ tool: "edit", args: {{ filePath: join(fileRepo, "src", "a.rs") }} }}, fileRepo, post, filePath("src/a.rs"), "file-absolute"],
+  [{{ tool: "write", args: {{ filePath: "x.rs" }} }}, fileWorktree, post, filePath("x.rs"), "file-worktree"],
+  [{{ tool: "read", args: {{ filePath: "/etc/hosts" }} }}, fileRepo, post, fileSkip("outside_checkout"), "file-outside"],
+  [{{ tool: "read", args: {{ filePath: "a.rs" }} }}, filePlain, post, fileSkip("no_checkout"), "file-no-checkout"],
+  [{{ tool: "read", args: {{ filePath: "x".repeat(CAPTURE_FILE_PATH_MAX_CHARS + 1) }} }}, fileRepo, post, fileSkip("refused"), "file-over-long"],
+  [{{ tool: "read", args: {{ filePath: "x".repeat(CAPTURE_FILE_PATH_MAX_CHARS) }} }}, fileRepo, post, filePath("x".repeat(CAPTURE_FILE_PATH_MAX_CHARS)), "file-at-limit"],
+  // The bound counts characters, as `chars().count()` does, not UTF-16 units.
+  [{{ tool: "read", args: {{ filePath: "\u{{1F600}}".repeat(CAPTURE_FILE_PATH_MAX_CHARS) }} }}, fileRepo, post, filePath("\u{{1F600}}".repeat(CAPTURE_FILE_PATH_MAX_CHARS)), "file-at-limit-astral"],
+  [{{ tool: "read", args: {{ filePath: "." }} }}, fileRepo, post, fileSkip("refused"), "file-checkout-root"],
+  [{{ tool: "read", args: {{ filePath: "src/lib.rs" }} }}, fileRepo, "pre-tool-use", undefined, "file-pre-tool-use"],
+  [{{ tool: "read", args: {{ filePath: "src/lib.rs" }} }}, fileRepo, undefined, undefined, "file-no-event"],
+  // Even an absolute target gets no_checkout when the event has no cwd: there is no checkout to key it to.
+  [{{ tool: "read", args: {{ filePath: join(fileRepo, "src", "lib.rs") }} }}, undefined, post, fileSkip("no_checkout"), "file-no-cwd"],
+  [patch("*** Update File: one.rs"), fileRepo, post, filePath("one.rs"), "file-patch-one"],
+  [patch("*** Update File: a.rs", "*** Delete File: b.rs"), fileRepo, post, undefined, "file-patch-two"],
+  [patch("*** Update File: a.rs", "*** Move to: b.rs"), fileRepo, post, undefined, "file-patch-move"],
+  [{{ tool: "read_many_files", args: {{ include: ["src/lib.rs"] }} }}, fileRepo, post, undefined, "file-read-many-glob"],
+  [{{ tool: "read", args: {{ paths: ["a.rs", "b.rs"] }} }}, fileRepo, post, undefined, "file-two-paths"],
+  [bash("cat src/lib.rs"), fileRepo, post, undefined, "file-shell"],
+  [{{ tool: "read", args: {{ filePath: "sub/lib.rs" }} }}, fileLink, post, filePath("sub/lib.rs"), "file-symlinked-cwd"],
+  [{{ tool: "read", args: {{ filePath: join(fileRepo, "lib.rs") }} }}, fileLink, post, fileSkip("outside_checkout"), "file-symlink-target"],
+  // On a POSIX host `\` is a filename character, as for the native `Path`: never a separator, so `..\` is no parent.
+  [{{ tool: "read", args: {{ filePath: "a\\b.rs" }} }}, fileRepo, post, filePath("a\\b.rs"), "file-posix-backslash"],
+  [{{ tool: "read", args: {{ filePath: "..\\x.rs" }} }}, join(fileRepo, "crates"), post, fileSkip("refused"), "file-posix-backslash-parent"],
+  [{{ tool: "read", args: {{ filePath: "C:\\x" }} }}, fileRepo, post, fileSkip("refused"), "file-posix-drive"],
+  // A POSIX cwd spelled with a leading `//` is still POSIX for the index, as for the native client on that OS.
+  [{{ tool: "read", args: {{ filePath: "a\\b.rs" }} }}, `/${{fileRepo}}`, post, filePath("a\\b.rs"), "file-posix-double-slash-cwd"],
+] as [Record<string, unknown>, string | undefined, string | undefined, string | undefined, string][]) {{ const got = JSON.stringify(fileOf(payload, cwd, event)); check(got === expected, `${{label}}: ${{got}}`); }}
+// OMP keys the file its path names (`captureOmpTarget`): the full name when a file has it, else the part before the selector or archive member that does; Pi reads the name it is given.
+mkdirSync(join(fileRepo, "omp"), {{ recursive: true }});
+for (const name of ["app.ts", "vault.zip", "odd:1-5"]) writeFileSync(join(fileRepo, "omp", name), "x");
+for (const [agent, path, expected, label] of [
+  ["omp", "omp/app.ts:5-9", "omp/app.ts", "omp-file-selector"],
+  ["omp", "omp/odd:1-5", "omp/odd:1-5", "omp-file-literal-first"],
+  ["omp", "omp/vault.zip:notes/a.md", "omp/vault.zip", "omp-file-archive-member"],
+  ["omp", "omp/gone.ts:1-5", "omp/gone.ts:1-5", "omp-file-missing"],
+  ["pi", "omp/app.ts:5-9", "omp/app.ts:5-9", "pi-file-literal"],
+  ["pi", "@omp/app.ts", "omp/app.ts", "pi-file-at-prefix"],
+  ["omp", "@omp/app.ts", "@omp/app.ts", "omp-file-at-literal"],
+] as [string, string, string, string][]) {{ AGENT = agent; const got = JSON.stringify(fileOf({{ tool: "read", args: {{ path }} }}, fileRepo, post)); check(got === filePath(expected), `${{label}}: ${{got}}`); }}
+AGENT = "";
+// The path steps alone, so a Windows-flavoured cwd runs on any host: `Path::join` on Windows keeps only the base's drive or share for a rooted target and lets a drive-relative one replace the base.
+for (const [target, base, checkout, windowsHost, expected, label] of [
+  ["src\\a.rs", "C:/repo", "C:/repo", true, {{ path: "src/a.rs" }}, "win-relative"],
+  ["c:\\repo\\b.rs", "C:/repo", "C:/repo", true, {{ path: "b.rs" }}, "win-drive-case"],
+  ["/repo/x.rs", "C:/repo", "C:/repo", true, {{ path: "x.rs" }}, "win-rooted-inside"],
+  ["\\Windows\\win.ini", "C:/repo", "C:/repo", true, {{ skipped: "outside_checkout" }}, "win-rooted-outside"],
+  ["C:x.rs", "C:/repo", "C:/repo", true, {{ skipped: "outside_checkout" }}, "win-drive-relative"],
+  ["D:\\x.rs", "C:/repo", "C:/repo", true, {{ skipped: "outside_checkout" }}, "win-other-drive"],
+  ["..\\..\\x.rs", "C:/repo/sub", "C:/repo", true, {{ skipped: "outside_checkout" }}, "win-parent-outside"],
+  ["..\\x.rs", "C:/repo/sub", "C:/repo", true, {{ path: "x.rs" }}, "win-parent-inside"],
+  ["\\\\srv\\share\\repo\\y.rs", "//srv/share/repo", "//srv/share/repo", true, {{ path: "y.rs" }}, "win-unc"],
+  ["\\y.rs", "//srv/share/repo", "//srv/share/repo", true, {{ skipped: "outside_checkout" }}, "win-unc-rooted"],
+  ["\\repo\\y.rs", "//srv/share/repo", "//srv/share/repo", true, {{ path: "y.rs" }}, "win-unc-rooted-inside"],
+  // A verbatim cwd stays verbatim, as `Path` keeps it: its `\\?\C:` prefix is not the `C:` drive.
+  ["\\\\?\\C:\\repo\\x.rs", "\\\\?\\C:\\repo", "\\\\?\\C:\\repo", true, {{ path: "x.rs" }}, "win-verbatim"],
+  ["C:\\repo\\x.rs", "\\\\?\\C:\\repo", "\\\\?\\C:\\repo", true, {{ skipped: "outside_checkout" }}, "win-verbatim-against-drive"],
+  // After a verbatim prefix `/` is part of a name, and `\\?\UNC\` is its own prefix.
+  ["\\\\?\\C:\\repo/sub/x.rs", "\\\\?\\C:\\repo", "\\\\?\\C:\\repo", true, {{ skipped: "outside_checkout" }}, "win-verbatim-slash"],
+  ["\\\\?\\C:repo\\x.rs", "\\\\?\\C:\\repo", "\\\\?\\C:\\repo", true, {{ skipped: "outside_checkout" }}, "win-verbatim-inexact-drive"],
+  // A target joined onto a verbatim base is parsed on its own, as `PathBuf::push` does, so its `/` still separates.
+  ["src\\a.rs", "\\\\?\\C:\\repo", "\\\\?\\C:\\repo", true, {{ path: "src/a.rs" }}, "win-verbatim-base-relative"],
+  ["sub/x.rs", "\\\\?\\C:\\repo", "\\\\?\\C:\\repo", true, {{ path: "sub/x.rs" }}, "win-verbatim-base-relative-slash"],
+  ["/repo/x.rs", "\\\\?\\C:\\repo", "\\\\?\\C:\\repo", true, {{ path: "x.rs" }}, "win-verbatim-base-rooted"],
+  ["..\\x.rs", "\\\\?\\C:\\repo\\sub", "\\\\?\\C:\\repo", true, {{ path: "x.rs" }}, "win-verbatim-base-parent"],
+  ["\\\\?\\UNC\\srv\\share\\repo\\y.rs", "\\\\?\\UNC\\srv\\share\\repo", "\\\\?\\UNC\\srv\\share\\repo", true, {{ path: "y.rs" }}, "win-verbatim-unc"],
+  ["\\\\?\\UNC\\srv\\other\\repo\\y.rs", "\\\\?\\UNC\\srv\\share\\repo", "\\\\?\\UNC\\srv\\share\\repo", true, {{ skipped: "outside_checkout" }}, "win-verbatim-unc-other-share"],
+  ["x.rs", "/", "/", false, {{ path: "x.rs" }}, "posix-root-checkout"],
+  ["\\\\server\\share\\x", "/r", "/r", false, {{ skipped: "refused" }}, "posix-unc-spelling"],
+] as [string, string, string, boolean, Record<string, string>, string][]) {{ const got = JSON.stringify(captureFileRelative(target, base, checkout, windowsHost)); check(got === JSON.stringify(expected), `${{label}}: ${{got}}`); }}
+const fileInactivePayload = bash("cat src/lib.rs");
+check(capturePolicy(fileInactivePayload, fileRepo, post).payload === fileInactivePayload, "file-none-preserves-object");
+const fileActive = marker(active, join(markerRoot, "file-active"));
+mkdirSync(join(fileActive, ".git"), {{ recursive: true }});
+const fileKept = capturePolicy({{ tool: "read", args: {{ filePath: "src/lib.rs" }} }}, fileActive, post);
+check(fileKept.disposition === "keep" && fileKept.payload._ai_memory_capture?.policy_state === "active" && JSON.stringify(fileKept.payload._ai_memory_file) === filePath("src/lib.rs"), "file-active-keep");
+const fileDropped = capturePolicy({{ tool: "read", args: {{ filePath: "secret/key.pem" }} }}, fileActive, post);
+check(fileDropped.disposition === "drop" && fileDropped.payload._ai_memory_file === undefined, "file-ignored-drop");
+const fileMetadata = capturePolicy(patch("*** Update File: one.rs"), fileActive, post);
+check(fileMetadata.disposition === "metadata-only" && fileMetadata.payload._ai_memory_file === undefined, "file-active-patch-metadata-only");
+const fileInvalid = marker("[capture", join(markerRoot, "file-invalid"));
+mkdirSync(join(fileInvalid, ".git"), {{ recursive: true }});
+const fileInvalidResult = capturePolicy({{ tool: "read", args: {{ filePath: "src/lib.rs" }} }}, fileInvalid, post);
+check(fileInvalidResult.disposition === "metadata-only" && fileInvalidResult.payload._ai_memory_file === undefined, "file-invalid-metadata-only");
 "#,
             fixture = fixture,
             policy = ts_capture_policy_v1("denylist"),
@@ -2569,8 +4814,8 @@ check(capturePolicy(bash("echo hi"), routedChild).disposition === "drop", "serve
         // `config.state`, or this second case would be wrongly dropped.
         let allowlist_module = temp.path().join("capture-policy-allowlist-evidence.ts");
         let allowlist_source = format!(
-            r#"import {{ closeSync, mkdirSync, openSync, readFileSync as readMarkerText, readSync, writeFileSync }} from "node:fs";
-import {{ dirname, join, resolve }} from "node:path";
+            r#"import {{ closeSync, mkdirSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, statSync, writeFileSync }} from "node:fs";
+import {{ basename, dirname, join, resolve }} from "node:path";
 import {{ homedir }} from "node:os";
 
 const markerRoot = process.argv[2]!;
@@ -2624,12 +4869,10 @@ check(markedButEmpty.disposition === "keep", "allowlist-marker-present-empty-cap
         let Some(()) = node_strip_types_available() else {
             return;
         };
-        // `keep()` cancels delete-on-drop: the emitted modules are the
-        // evidence, so they stay on disk for inspection after the run.
-        let temp = tempfile::tempdir().unwrap().keep();
-        eprintln!("capture-owner gate modules retained at {}", temp.display());
-        const HARNESS: &str = r#"import { closeSync, mkdirSync, openSync, readFileSync as readMarkerText, readSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+        let guard = tempfile::tempdir().unwrap();
+        let temp = guard.path().to_path_buf();
+        const HARNESS: &str = r#"import { closeSync, mkdirSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 
 const markerRoot = process.argv[2]!;
@@ -2719,13 +4962,40 @@ if (inheritOnly) {
         for (event, _) in CLAUDE_CODE_EVENTS {
             assert!(hooks.contains_key(event), "missing event {event}");
         }
+        assert_eq!(
+            v.pointer("/hooks/SessionEnd/0/hooks/0/timeout"),
+            Some(&Value::from(CLAUDE_SESSION_END_TIMEOUT_SECS))
+        );
+        assert!(
+            v.pointer("/hooks/PostToolUse/0/hooks/0/timeout").is_none(),
+            "only the cancellation-prone SessionEnd budget is raised"
+        );
+        // The failure event shares the post-tool-use handler.
+        assert_eq!(
+            v.pointer("/hooks/PostToolUseFailure/0/hooks/0/command"),
+            v.pointer("/hooks/PostToolUse/0/hooks/0/command"),
+            "the failure event must reuse the post-tool-use handler"
+        );
+    }
+
+    /// Grok's vocabulary is unverified, so its payload keeps nine events.
+    #[test]
+    fn grok_payload_keeps_its_nine_events() {
+        let root = PathBuf::from("/host/hooks/grok");
+        let v = build_grok_payload(&root, "http://localhost:49374", None);
+        let hooks = v.get("hooks").and_then(|h| h.as_object()).unwrap();
+        assert_eq!(hooks.len(), GROK_EVENTS.len());
+        assert!(!hooks.contains_key("PostToolUseFailure"));
+        for (event, _) in GROK_EVENTS {
+            assert!(hooks.contains_key(event), "missing event {event}");
+        }
     }
 
     #[test]
     fn grok_native_payload_uses_grok_agent() {
         let root = PathBuf::from("/host/hooks/grok");
         let v = build_hook_payload_for_platform(
-            &CLAUDE_CODE_EVENTS,
+            &GROK_EVENTS,
             &root,
             "http://localhost:49374",
             None,
@@ -2744,7 +5014,7 @@ if (inheritOnly) {
     fn grok_script_payload_uses_grok_bundle() {
         let root = PathBuf::from("/host/hooks/grok");
         let v = build_hook_payload_for_platform(
-            &CLAUDE_CODE_EVENTS,
+            &GROK_EVENTS,
             &root,
             "http://localhost:49374",
             None,
@@ -2851,6 +5121,38 @@ if (inheritOnly) {
     /// outer level — which made Claude Code refuse to load
     /// settings.json with "hooks: Expected array, but received
     /// undefined" on every event.
+    /// Copilot CLI keeps its flat entry shape even when the event names are
+    /// PascalCase (only the payload sent to the script changes), and rejects
+    /// `matcher` on session/stop/subagent events — so every entry must be a
+    /// bare `{type, command}` handler: no nested `hooks`, no `matcher`.
+    #[test]
+    fn copilot_cli_payload_uses_flat_entries_without_matcher() {
+        let root = PathBuf::from("/host/hooks/copilot-cli");
+        let v = build_posix_hook_payload(
+            COPILOT_CLI_PROFILE.events,
+            &root,
+            "http://localhost:49374",
+            None,
+            COPILOT_CLI_PROFILE.shape,
+        );
+        let hooks = v.pointer("/hooks").and_then(|h| h.as_object()).unwrap();
+        assert_eq!(hooks.len(), COPILOT_CLI_EVENTS.len());
+        for (event, _) in COPILOT_CLI_EVENTS {
+            let entry = v
+                .pointer(&format!("/hooks/{event}/0"))
+                .and_then(|e| e.as_object())
+                .unwrap_or_else(|| panic!("missing /hooks/{event}/0"));
+            assert_eq!(
+                entry.get("type").and_then(|t| t.as_str()),
+                Some("command"),
+                "{event}"
+            );
+            assert!(entry.contains_key("command"), "{event}: {entry:?}");
+            assert!(!entry.contains_key("hooks"), "{event}: {entry:?}");
+            assert!(!entry.contains_key("matcher"), "{event}: {entry:?}");
+        }
+    }
+
     #[test]
     fn cursor_payload_uses_flat_shape() {
         // Flat shape: no inner `hooks: [...]` array; each event
@@ -2902,11 +5204,39 @@ if (inheritOnly) {
         );
     }
 
+    /// Gemini CLI's prompt and turn-end events run the shared prompt and stop
+    /// hooks. Rendered for an explicit platform, so every host sees the same
+    /// command.
+    #[test]
+    fn gemini_before_and_after_agent_run_the_prompt_and_stop_hooks() {
+        let v = build_hook_payload(
+            GEMINI_PROFILE.events,
+            Path::new("/host/hooks/gemini-cli"),
+            "http://localhost:49374",
+            None,
+            GEMINI_PROFILE.shape,
+            HookCommandContext::new(HookCommandPlatform::PosixNative, "gemini-cli", None, None),
+        );
+        for (event, hook) in [
+            ("BeforeAgent", "user-prompt-submit"),
+            ("AfterAgent", "stop"),
+        ] {
+            let command = v
+                .pointer(&format!("/hooks/{event}/0/hooks/0/command"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| panic!("no {event} hook in {v}"));
+            assert!(
+                command.contains(&format!(" hook --event {hook} --agent gemini-cli ")),
+                "{event} runs {command}"
+            );
+        }
+    }
+
     #[test]
     fn gemini_payload_uses_nested_shape_with_gemini_event_names() {
         // Same nested shape as Claude Code, but DIFFERENT event
-        // names (BeforeTool / AfterTool / PreCompress; no
-        // UserPromptSubmit, no Stop).
+        // names (BeforeAgent / AfterAgent / BeforeTool / AfterTool /
+        // PreCompress; no UserPromptSubmit, no Stop).
         let root = PathBuf::from("/host/hooks/gemini-cli");
         let v = build_profile_payload(
             &GEMINI_PROFILE,
@@ -2937,6 +5267,8 @@ if (inheritOnly) {
         for expected in [
             "SessionStart",
             "SessionEnd",
+            "BeforeAgent",
+            "AfterAgent",
             "BeforeTool",
             "AfterTool",
             "PreCompress",
@@ -3139,24 +5471,53 @@ if (inheritOnly) {
         assert!(args.iter().all(|arg| !arg.contains(r"\\?\")));
     }
 
-    /// The public entry point must emit a complete `hooks:` map with both tool
-    /// events, whatever platform it renders for (the suite runs on Windows too).
+    /// The public entry point must emit a complete `hooks:` map, whatever
+    /// platform it renders for (the suite runs on Windows too): every tool and
+    /// lifecycle event in full, the tool events alone beside the plugin.
     #[test]
-    fn hermes_hooks_yaml_covers_both_tool_events() {
-        let yaml = build_hermes_hooks_yaml("http://127.0.0.1:49374", None, None, None);
-        assert!(yaml.starts_with("hooks:\n"));
-        for (event, _) in HERMES_EVENTS {
-            assert!(yaml.contains(&format!("  {event}:\n")), "missing {event}");
-            assert!(
-                yaml.contains("    - command: '"),
-                "command must be a single-quoted YAML scalar"
+    fn hermes_hooks_yaml_wires_the_full_lifecycle_or_the_tool_events_only() {
+        let full = build_hermes_hooks_yaml(
+            "http://127.0.0.1:49374",
+            None,
+            None,
+            None,
+            HermesHookSet::Full,
+        );
+        let tools = build_hermes_hooks_yaml(
+            "http://127.0.0.1:49374",
+            None,
+            None,
+            None,
+            HermesHookSet::ToolsOnly,
+        );
+        for (yaml, events) in [
+            (&full, hermes_events(HermesHookSet::Full)),
+            (&tools, hermes_events(HermesHookSet::ToolsOnly)),
+        ] {
+            assert!(yaml.starts_with("hooks:\n"));
+            for (event, _) in &events {
+                assert!(yaml.contains(&format!("\n  {event}:\n")), "missing {event}");
+            }
+            assert_eq!(yaml.matches("    - command: '").count(), events.len());
+            assert_eq!(
+                yaml.matches(&format!("timeout: {HERMES_HOOK_TIMEOUT_SECONDS}"))
+                    .count(),
+                events.len()
             );
         }
+        assert_eq!(hermes_events(HermesHookSet::Full).len(), 6);
         assert_eq!(
-            yaml.matches(&format!("timeout: {HERMES_HOOK_TIMEOUT_SECONDS}"))
-                .count(),
-            HERMES_EVENTS.len()
+            hermes_events(HermesHookSet::ToolsOnly),
+            HERMES_TOOL_EVENTS.to_vec()
         );
+        for (event, our_event) in HERMES_LIFECYCLE_EVENTS {
+            assert!(!tools.contains(event), "{event} must stay with the plugin");
+            assert!(!tools.contains(&format!("--event {our_event} ")));
+        }
+        // Assistant text is native-only, and subagents are not sessions.
+        for unwired in ["post_llm_call", "subagent_start", "subagent_stop"] {
+            assert!(!full.contains(unwired), "{unwired}");
+        }
     }
 
     /// Hermes splits `command` with `shlex.split` and runs it with no shell, so
@@ -3173,8 +5534,9 @@ if (inheritOnly) {
                 Some(Path::new("/data")),
                 Some("repo-root"),
             ),
+            HermesHookSet::Full,
         );
-        for (_, our_event) in HERMES_EVENTS {
+        for (_, our_event) in hermes_events(HermesHookSet::Full) {
             assert!(
                 yaml.contains(&format!("hook --event {our_event} --agent hermes")),
                 "missing the native command for {our_event}"
@@ -3267,7 +5629,9 @@ if (inheritOnly) {
                 HookShape::Nested | HookShape::NestedWithoutMatcher => {
                     v.pointer("/hooks/SessionStart/0/hooks/0").unwrap().clone()
                 }
-                HookShape::Flat => v.pointer("/hooks/SessionStart/0").unwrap().clone(),
+                HookShape::Flat | HookShape::FlatWithoutMatcher => {
+                    v.pointer("/hooks/SessionStart/0").unwrap().clone()
+                }
             }
         }
 
@@ -3313,6 +5677,7 @@ if (inheritOnly) {
             ("antigravity-cli", HookShape::Flat),
             ("grok", HookShape::Nested),
             ("devin", HookShape::Nested),
+            ("copilot-cli", HookShape::FlatWithoutMatcher),
         ] {
             let handler = handler_for(HookCommandPlatform::WindowsNative, agent, shape);
             assert!(
@@ -3355,6 +5720,7 @@ if (inheritOnly) {
             "antigravity-cli",
             None,
             None,
+            false,
         );
         assert!(
             antigravity
@@ -3379,6 +5745,7 @@ if (inheritOnly) {
             "antigravity-cli",
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
+            false,
         );
         let cmd = ag
             .pointer("/ai-memory/PreInvocation/0/command")
@@ -3398,9 +5765,10 @@ if (inheritOnly) {
             "bare (unquoted) args expected: {cmd}"
         );
 
-        // Same renderer, a non-antigravity agent identity: the double quotes
-        // stay, so the fix is scoped to antigravity and does not regress the
-        // other Windows JSON-hook agents.
+        // Same renderer, a non-antigravity agent identity: the fields stay
+        // quoted (grok runs under PowerShell, so single-quoted literals), so
+        // the fix is scoped to antigravity and does not regress the other
+        // Windows JSON-hook agents.
         let other = build_antigravity_payload_for_platform(
             Path::new(r"C:\Users\me\.local\bin"),
             "https://memory.example.com",
@@ -3409,15 +5777,243 @@ if (inheritOnly) {
             "grok",
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
+            false,
         );
         let other_cmd = other
             .pointer("/ai-memory/PreInvocation/0/command")
             .and_then(|v| v.as_str())
             .expect("command string");
         assert!(
-            other_cmd.contains('"'),
-            "non-antigravity Windows agents keep their double quotes: {other_cmd}"
+            other_cmd.contains(r"--data-dir 'C:\Users\me\AppData\Local\ai-memory'"),
+            "non-antigravity Windows agents keep their quotes: {other_cmd}"
         );
+        assert!(
+            !other_cmd.contains("^ "),
+            "quoted agents must not caret-escape spaces: {other_cmd}"
+        );
+    }
+
+    #[test]
+    fn cmd_bare_escape_escapes_fields_without_emitting_quotes() {
+        assert_eq!(cmd_bare_escape(r"C:\Users\me"), r"C:\Users\me");
+        assert_eq!(cmd_bare_escape("Felipe Leite"), "Felipe^ Leite");
+        // `^^` is a literal caret and `^ ` is a literal space. Two carets
+        // leave the space unescaped, which cmd still splits.
+        assert_eq!(cmd_bare_escape("Felipe^ Leite"), "Felipe^^^ Leite");
+        assert_eq!(cmd_bare_escape("Felipe (Work)"), "Felipe^ ^(Work^)");
+        assert_eq!(cmd_bare_escape("a&b|c<d>e"), "a^&b^|c^<d^>e");
+        assert!(!cmd_bare_escape("ai\"memory").contains('"'));
+    }
+
+    #[test]
+    fn antigravity_bare_command_caret_escapes_spaced_fields() {
+        let cmd = windows_native_hook_command_with_exe(
+            Path::new(r"C:\Users\Felipe Leite\.local\bin\ai-memory.exe"),
+            Path::new("pre-tool-use.sh"),
+            "https://memory.example.com?a=1&b=2",
+            Some("tok en"),
+            HookCommandContext::new(
+                HookCommandPlatform::WindowsNative,
+                "antigravity-cli",
+                Some(Path::new(r"C:\Users\Felipe Leite\AppData\Local\ai-memory")),
+                Some("repo root"),
+            ),
+        );
+        assert!(!cmd.contains('"'), "must not reopen #611: {cmd}");
+        assert!(
+            cmd.contains(r"C:\Users\Felipe^ Leite\.local\bin\ai-memory.exe"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains(r"--data-dir C:\Users\Felipe^ Leite\AppData\Local\ai-memory"),
+            "{cmd}"
+        );
+        assert!(cmd.contains(" --auth-token tok^ en"), "{cmd}");
+        assert!(cmd.contains(" --project-strategy repo^ root"), "{cmd}");
+        assert!(cmd.contains("https://memory.example.com?a=1^&b=2"), "{cmd}");
+        assert!(
+            cmd.contains(" hook --event pre-tool-use --agent antigravity-cli"),
+            "separator spaces must stay bare: {cmd}"
+        );
+        assert!(
+            !cmd.contains("^ --"),
+            "do not escape separator spaces: {cmd}"
+        );
+        assert!(
+            !cmd.starts_with('&'),
+            "antigravity must not gain a call operator: {cmd}"
+        );
+
+        let metacharacters = windows_native_hook_command_with_exe(
+            Path::new(r"C:\Users\Felipe^ Leite\.local\bin\ai-memory.exe"),
+            Path::new("pre-tool-use.sh"),
+            "https://memory.example.com",
+            None,
+            HookCommandContext::new(
+                HookCommandPlatform::WindowsNative,
+                "antigravity-cli",
+                Some(Path::new(r"C:\Users\Felipe (Work)\AppData")),
+                None,
+            ),
+        );
+        assert!(!metacharacters.contains('"'), "{metacharacters}");
+        assert!(
+            metacharacters.contains(r"C:\Users\Felipe^^^ Leite\.local\bin\ai-memory.exe"),
+            "existing caret must be doubled before the space escape: {metacharacters}"
+        );
+        assert!(
+            metacharacters.contains(r"--data-dir C:\Users\Felipe^ ^(Work^)\AppData"),
+            "parentheses must be escaped on the rendered command: {metacharacters}"
+        );
+
+        let quoted_field = windows_native_hook_command_with_exe(
+            Path::new("C:\\Users\\me\\ai\"memory.exe"),
+            Path::new("pre-tool-use.sh"),
+            "https://memory.example.com",
+            Some("tok\"en"),
+            HookCommandContext::new(
+                HookCommandPlatform::WindowsNative,
+                "antigravity-cli",
+                Some(Path::new("C:\\Users\\me\\App\"Data")),
+                Some("repo\"root"),
+            ),
+        );
+        assert!(
+            !quoted_field.contains('"'),
+            "a quote in a field must not be written back: {quoted_field}"
+        );
+    }
+
+    /// #2353: cmd drops the carets and hands the child an unquoted command
+    /// line, so `First^ Last\…\ai-memory.exe` reaches it as two argv entries
+    /// and clap reads the second as a subcommand. An existing path is
+    /// rendered by its 8.3 short name instead, which has no space to split.
+    #[cfg(windows)]
+    #[test]
+    fn antigravity_renders_existing_spaced_paths_by_their_short_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let spaced = temp.path().join("First Last");
+        let data_dir = spaced.join("AppData Local");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let exe = spaced.join("ai-memory.exe");
+        std::fs::write(&exe, b"").unwrap();
+
+        let cmd = windows_native_hook_command_with_exe(
+            &exe,
+            Path::new("pre-tool-use.sh"),
+            "http://127.0.0.1:49374",
+            None,
+            HookCommandContext::new(
+                HookCommandPlatform::WindowsNative,
+                "antigravity-cli",
+                Some(&data_dir),
+                None,
+            ),
+        );
+        assert!(!cmd.contains('"'), "must not reopen #611: {cmd}");
+        assert!(!cmd.contains('^'), "no caret left to drop: {cmd}");
+        // Split the way the child's argv parser will, with nothing quoted.
+        let argv: Vec<&str> = cmd.split(' ').collect();
+        let same = |a: &str, b: &Path| {
+            std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+                && std::fs::canonicalize(b).is_ok()
+        };
+        assert!(same(argv[0], &exe), "argv[0] must be the exe: {cmd}");
+        assert_eq!(argv[1], "--data-dir", "{cmd}");
+        assert!(same(argv[2], &data_dir), "--data-dir value: {cmd}");
+        assert_eq!(argv[3], "hook", "{cmd}");
+    }
+
+    #[test]
+    fn antigravity_pre_tool_use_escapes_spaces_and_other_agents_keep_quotes() {
+        let ag = build_antigravity_payload_for_platform(
+            Path::new(r"C:\hooks"),
+            "https://memory.example.com",
+            Some("tok en"),
+            HookCommandPlatform::WindowsNative,
+            "antigravity-cli",
+            Some(Path::new(r"C:\Users\Felipe Leite\AppData\Local\ai-memory")),
+            Some("repo root"),
+            false,
+        );
+        let cmd = ag
+            .pointer("/ai-memory/PreToolUse/0/hooks/0/command")
+            .and_then(|v| v.as_str())
+            .expect("PreToolUse command");
+        assert!(!cmd.contains('"'), "{cmd}");
+        assert!(!cmd.starts_with('&'), "{cmd}");
+        assert!(
+            cmd.contains(r"--data-dir C:\Users\Felipe^ Leite\AppData\Local\ai-memory"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("hook --event pre-tool-use --agent antigravity-cli"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("--auth-token tok^ en"), "{cmd}");
+        assert!(cmd.contains("--project-strategy repo^ root"), "{cmd}");
+
+        for agent in ["grok", "gemini-cli"] {
+            let other = build_antigravity_payload_for_platform(
+                Path::new(r"C:\hooks"),
+                "https://memory.example.com",
+                None,
+                HookCommandPlatform::WindowsNative,
+                agent,
+                Some(Path::new(r"C:\Users\Felipe Leite\AppData")),
+                None,
+                false,
+            );
+            let other_cmd = other
+                .pointer("/ai-memory/PreToolUse/0/hooks/0/command")
+                .and_then(|v| v.as_str())
+                .expect(agent);
+            assert!(
+                other_cmd.contains(r"--data-dir 'C:\Users\Felipe Leite\AppData'"),
+                "{agent} must quote the spaced data-dir, not merely some other field: {other_cmd}"
+            );
+            assert!(!other_cmd.contains("^ "), "{agent}: {other_cmd}");
+            if agent == "gemini-cli" {
+                assert!(
+                    other_cmd.starts_with("& "),
+                    "gemini call operator must be the command prefix: {other_cmd}"
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn antigravity_bare_escape_runs_under_cmd_outer_quotes() {
+        let root = std::env::temp_dir().join(format!("ai-memory-1767-{}", std::process::id()));
+        let dir = root.join("Felipe Leite");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("where.exe");
+        std::fs::copy(r"C:\Windows\System32\where.exe", &dest).unwrap();
+        let escaped = cmd_bare_escape(&dest.to_string_lossy());
+        let command = format!("{escaped} where");
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", &command])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let quoted = format!("\"{}\" where", dest.display());
+        let rejected = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", &quoted])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            !rejected.status.success() && stderr.contains('"'),
+            "inner quotes must still be rejected: {stderr}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3437,6 +6033,66 @@ if (inheritOnly) {
             let command = definition["hooks"][0]["command"].as_str().unwrap();
             assert!(command.contains("--agent command-code"), "{command}");
         }
+    }
+
+    #[test]
+    fn qwen_code_profile_uses_nested_native_commands() {
+        let value = build_qwen_code_hooks_payload(
+            "http://memory:49374",
+            None,
+            Some(Path::new("/data")),
+            Some("repo-root"),
+        );
+
+        assert_eq!(value["hooks"].as_object().unwrap().len(), 11);
+        for (event, script) in QWEN_CODE_EVENTS {
+            let definition = &value["hooks"][event][0];
+            assert_eq!(definition["matcher"], "", "event: {event}");
+            let command = definition["hooks"][0]["command"].as_str().unwrap();
+            let event_name = script.trim_end_matches(".sh");
+            assert!(
+                command.contains(&format!("hook --event {event_name} --agent qwen-code")),
+                "{event}: {command}"
+            );
+            let expected_strategy = if cfg!(windows) {
+                r#"--project-strategy "repo-root""#
+            } else {
+                "--project-strategy repo-root"
+            };
+            assert!(command.contains(expected_strategy), "{command}");
+            assert!(!command.contains(".sh"), "{command}");
+        }
+    }
+
+    #[test]
+    fn ibm_bob_profile_uses_common_events_without_matchers() {
+        let value = build_ibm_bob_hooks_payload(
+            "http://memory:49374",
+            None,
+            Some(Path::new("/data")),
+            Some("repo-root"),
+        );
+
+        assert_eq!(value["hooks"].as_object().unwrap().len(), 5);
+        for (event, script) in IBM_BOB_EVENTS {
+            let definition = &value["hooks"][event][0];
+            assert!(definition.get("matcher").is_none(), "event: {event}");
+            let command = definition["hooks"][0]["command"].as_str().unwrap();
+            let event_name = script.trim_end_matches(".sh");
+            assert!(
+                command.contains(&format!("hook --event {event_name} --agent ibm-bob")),
+                "{event}: {command}"
+            );
+            let expected_strategy = if cfg!(windows) {
+                r#"--project-strategy "repo-root""#
+            } else {
+                "--project-strategy repo-root"
+            };
+            assert!(command.contains(expected_strategy), "{command}");
+            assert!(!command.contains(".sh"), "{command}");
+        }
+        assert!(value["hooks"].get("SessionEnd").is_none());
+        assert!(value["hooks"].get("PreCompact").is_none());
     }
 
     #[test]
@@ -3536,6 +6192,7 @@ if (inheritOnly) {
             "antigravity-cli",
             None,
             Some("repo-root"),
+            false,
         );
 
         for pointer in [
@@ -3647,6 +6304,7 @@ $payload = [Console]::In.ReadToEnd()
             "antigravity-cli",
             None,
             None,
+            false,
         );
 
         // Top-level key is the named group "ai-memory", not "hooks"
@@ -3707,12 +6365,57 @@ $payload = [Console]::In.ReadToEnd()
             "Stop must record a stop observation, not synthesize session-end handoffs: {stop_cmd}"
         );
 
-        // All expected events present
-        for expected in ["PreToolUse", "PostToolUse", "PreInvocation", "Stop"] {
-            assert!(
-                group.contains_key(expected),
-                "missing Antigravity event {expected}"
-            );
+        // All expected events present, each lifecycle event on its own
+        // script: SessionStart starts the conversation, PreInvocation marks
+        // a turn (and stands in for SessionStart on builds without it).
+        assert_eq!(
+            group.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "PreToolUse",
+                "PostToolUse",
+                "SessionStart",
+                "PreInvocation",
+                "Stop"
+            ]
+        );
+        for (event, script) in [
+            ("SessionStart", "session-start.sh"),
+            ("PreInvocation", "pre-invocation.sh"),
+        ] {
+            let cmd = group[event][0]["command"].as_str().unwrap();
+            // The script path's separator and quoting follow the platform
+            // (`'...\session-start.sh'` on Windows), so compare the file name.
+            let file = cmd
+                .trim_end_matches(['\'', '"'])
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap();
+            assert_eq!(file, script, "{event}: {cmd}");
+        }
+    }
+
+    /// The native command's event token is the script stem, so the native
+    /// hook tells SessionStart and PreInvocation apart by their tokens.
+    #[test]
+    fn antigravity_native_commands_carry_distinct_start_tokens() {
+        let v = build_antigravity_payload_for_platform(
+            Path::new("/host/hooks/antigravity-cli"),
+            "http://localhost:49374",
+            None,
+            HookCommandPlatform::PosixNative,
+            "antigravity-cli",
+            None,
+            None,
+            false,
+        );
+        for (event, token) in [
+            ("SessionStart", "--event session-start "),
+            ("PreInvocation", "--event pre-invocation "),
+            ("Stop", "--event stop "),
+        ] {
+            let cmd = v["ai-memory"][event][0]["command"].as_str().unwrap();
+            assert!(cmd.contains(token), "{event}: {cmd}");
+            assert!(cmd.contains("--agent antigravity-cli"), "{event}: {cmd}");
         }
     }
 
@@ -3726,6 +6429,7 @@ $payload = [Console]::In.ReadToEnd()
             HookCommandPlatform::Posix,
             None,
             None,
+            false,
         );
         assert_eq!(commands.len(), KIMI_CODE_EVENTS.len());
         let events: Vec<&str> = commands.iter().map(|(event, _)| *event).collect();
@@ -3759,6 +6463,7 @@ $payload = [Console]::In.ReadToEnd()
             HookCommandPlatform::Windows,
             None,
             None,
+            false,
         );
         let (_, cmd) = &commands[0];
         let program = decode_powershell_encoded_command(cmd);
@@ -4042,6 +6747,478 @@ $payload = [Console]::In.ReadToEnd()
         assert!(
             cmd.contains("AI_MEMORY_AUTH_TOKEN=tok123"),
             "must inline token: {cmd}"
+        );
+    }
+
+    // GHSA-6pmr-q79m-87vp: the display-masking helpers.
+
+    #[test]
+    fn mask_secret_shows_a_short_prefix_of_a_long_value_and_nothing_of_a_short_one() {
+        let token = "aim_SYNTHETICvalueAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let masked = mask_secret(token);
+        assert_eq!(masked, "aim_...[REDACTED]");
+        assert!(!masked.contains("SYNTHETIC"), "{masked}");
+        // Too short for a safe prefix: nothing of it is shown.
+        assert_eq!(mask_secret("short"), "[REDACTED]");
+    }
+
+    #[test]
+    fn mask_url_userinfo_strips_only_the_credential() {
+        assert_eq!(
+            mask_url_userinfo("http://alice:s3cr3tpass@host:49374/mcp"),
+            "http://[REDACTED]@host:49374/mcp"
+        );
+        // A bare user (token-as-username) is masked too.
+        assert_eq!(
+            mask_url_userinfo("https://tok_SYNTHETIC012345@host/"),
+            "https://[REDACTED]@host/"
+        );
+        // No userinfo: unchanged.
+        assert_eq!(
+            mask_url_userinfo("https://host:49374/mcp"),
+            "https://host:49374/mcp"
+        );
+        // A later `@` in the path never trips it.
+        assert_eq!(
+            mask_url_userinfo("https://host/path@tail"),
+            "https://host/path@tail"
+        );
+    }
+
+    #[test]
+    fn redact_config_echo_masks_a_toml_secret_line_and_a_url_but_not_prose() {
+        // A TOML parser echoes the offending line; the value is masked, the key
+        // and the error's shape kept.
+        let echo = "TOML parse error at line 2\n  |\n2 | bearer_token = \"aim_SYNTHETICsecretvalue\" trailing\n  |";
+        let out = redact_config_echo(echo);
+        assert!(!out.contains("aim_SYNTHETICsecretvalue"), "{out}");
+        assert!(out.contains("bearer_token = [REDACTED]"), "{out}");
+        assert!(out.contains("line 2") && out.contains("2 |"), "{out}");
+        // A `token = "…"` servers.toml line and a `user:pass@` URL are covered.
+        assert!(!redact_config_echo("token = \"leak-secret-value\"").contains("leak-secret-value"));
+        assert_eq!(
+            redact_config_echo("url = \"https://u:p4ssword-long@host\""),
+            "url = \"https://[REDACTED]@host\""
+        );
+        // Ordinary prose that merely mentions a word is left intact (`:` with no
+        // quoted value), so a real error stays readable.
+        let prose = "the token: expired before the request completed";
+        assert_eq!(redact_config_echo(prose), prose);
+    }
+
+    #[cfg(unix)]
+    fn portable_exe() -> PathBuf {
+        PathBuf::from("/h/.local/share/ai-memory/native-runner/ai-memory")
+    }
+
+    #[cfg(unix)]
+    fn portable_home(agent: &str) -> Option<PathBuf> {
+        portable_hook_home_from(agent, Some(std::ffi::OsString::from("/h")), false, None)
+    }
+
+    #[cfg(unix)]
+    fn portable_ctx<'a>(agent: &'a str, data_dir: Option<&'a Path>) -> HookCommandContext<'a> {
+        HookCommandContext::new(HookCommandPlatform::PosixNative, agent, data_dir, None)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_claude_native_command_uses_home_exe() {
+        let home = portable_home("claude-code");
+        let cmd = posix_native_hook_command_with(
+            &portable_exe(),
+            home.as_deref(),
+            Path::new("stop.sh"),
+            "http://127.0.0.1:49374",
+            None,
+            portable_ctx("claude-code", None),
+        );
+        assert!(
+            cmd.starts_with("\"$HOME/.local/share/ai-memory/native-runner/ai-memory\" "),
+            "{cmd}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_data_dir_examples() {
+        let cases = [
+            (
+                "/h/Library/Application Support/ai-memory",
+                "--data-dir \"$HOME/Library/Application Support/ai-memory\"",
+            ),
+            (
+                "/h/.local/share/ai-memory",
+                "--data-dir \"$HOME/.local/share/ai-memory\"",
+            ),
+            ("/h", "--data-dir \"$HOME\""),
+            ("/elsewhere/data", "--data-dir /elsewhere/data"),
+        ];
+        for (data_dir, expected) in cases {
+            let home = portable_home("claude-code");
+            let cmd = posix_native_hook_command_with(
+                &portable_exe(),
+                home.as_deref(),
+                Path::new("stop.sh"),
+                "http://127.0.0.1:49374",
+                None,
+                portable_ctx("claude-code", Some(Path::new(data_dir))),
+            );
+            assert!(
+                cmd.contains(&format!("{expected} hook --event stop")),
+                "{data_dir}: {cmd}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_unsafe_or_outside_paths_keep_absolute() {
+        let home = Path::new("/h");
+        let cases = [
+            ("/elsewhere/ai-memory", "/elsewhere/ai-memory"),
+            ("/h/it's dir/ai-memory", "\"$HOME/it's dir/ai-memory\""),
+            ("/h/a$b/ai-memory", "'/h/a$b/ai-memory'"),
+            ("/h/a\"b/ai-memory", "'/h/a\"b/ai-memory'"),
+            ("/h/a`b/ai-memory", "'/h/a`b/ai-memory'"),
+            ("/h/a\\b/ai-memory", "'/h/a\\b/ai-memory'"),
+            ("/h/a\u{7}b/ai-memory", "'/h/a\u{7}b/ai-memory'"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                posix_path_arg(Path::new(path), Some(home)),
+                expected,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            posix_path_arg(
+                Path::new("/home/hx/bin/ai-memory"),
+                Some(Path::new("/home/h"))
+            ),
+            "/home/hx/bin/ai-memory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_unusable_home_keeps_absolute() {
+        let homes = [None, Some(""), Some("h"), Some("/")];
+        for home in homes {
+            let env = home.map(std::ffi::OsString::from);
+            assert_eq!(
+                portable_hook_home_from("claude-code", env, false, None),
+                None,
+                "{home:?}"
+            );
+        }
+        let cmd = posix_native_hook_command_with(
+            &portable_exe(),
+            None,
+            Path::new("stop.sh"),
+            "http://127.0.0.1:49374",
+            None,
+            portable_ctx("claude-code", None),
+        );
+        assert_eq!(
+            cmd,
+            "/h/.local/share/ai-memory/native-runner/ai-memory hook --event stop --agent claude-code --server-url http://127.0.0.1:49374"
+        );
+    }
+
+    /// Forces [`portable_hook_home`] to see `home` as `HOME` for this thread.
+    /// Restores the real environment on drop.
+    #[cfg(unix)]
+    struct HomeOverride;
+
+    #[cfg(unix)]
+    impl HomeOverride {
+        fn set(home: Option<PathBuf>) -> Self {
+            TEST_HOME_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(home));
+            Self
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HomeOverride {
+        fn drop(&mut self) {
+            TEST_HOME_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    #[cfg(unix)]
+    const PORTABLE_TEST_URL: &str = "http://127.0.0.1:49374";
+
+    /// Every `command` string in a payload, in document order.
+    #[cfg(unix)]
+    fn payload_commands(payload: &serde_json::Value) -> Vec<String> {
+        fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, child) in map {
+                        match (key.as_str(), child.as_str()) {
+                            ("command", Some(text)) => found.push(text.to_string()),
+                            _ => walk(child, found),
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|item| walk(item, found));
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        walk(payload, &mut found);
+        found
+    }
+
+    #[cfg(unix)]
+    type PortableBuilder = fn(&Path) -> Vec<String>;
+
+    #[cfg(unix)]
+    fn row(agent: &'static str, build: PortableBuilder) -> (&'static str, PortableBuilder) {
+        (agent, build)
+    }
+
+    /// The 13 shell agents, each through the builder `install-hooks` calls.
+    #[cfg(unix)]
+    fn portable_shell_builders() -> [(&'static str, PortableBuilder); 13] {
+        [
+            row("claude-code", |data: &Path| {
+                payload_commands(&build_claude_code_payload_with_data_dir(
+                    Path::new(""),
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
+                    false,
+                ))
+            }),
+            row("grok", |data: &Path| {
+                payload_commands(&build_grok_payload_with_data_dir(
+                    Path::new(""),
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
+                ))
+            }),
+            row("devin", |data: &Path| {
+                payload_commands(&build_devin_payload_with_data_dir(
+                    Path::new(""),
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
+                ))
+            }),
+            row("dsh", |data: &Path| {
+                payload_commands(&build_dsh_hooks_payload(
+                    Path::new(""),
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
+                ))
+            }),
+            row("antigravity-cli", |data: &Path| {
+                payload_commands(&build_antigravity_payload_with_data_dir(
+                    Path::new(""),
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
+                ))
+            }),
+            row("kimi-code", |data: &Path| {
+                kimi_code_hook_commands(
+                    Path::new(""),
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
+                )
+                .into_iter()
+                .map(|(_, command)| command)
+                .collect()
+            }),
+            row("kiro-cli", |data: &Path| {
+                payload_commands(&build_kiro_cli_v3_hooks_value(
+                    Path::new(""),
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
+                ))
+            }),
+            row("droid", |data: &Path| {
+                payload_commands(&build_droid_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                ))
+            }),
+            row("muse", |data: &Path| {
+                payload_commands(&build_muse_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                ))
+            }),
+            row("codebuddy", |data: &Path| {
+                payload_commands(&build_codebuddy_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                ))
+            }),
+            row("qoder", |data: &Path| {
+                payload_commands(&build_qoder_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                ))
+            }),
+            row("ibm-bob", |data: &Path| {
+                payload_commands(&build_ibm_bob_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                ))
+            }),
+            row("qwen-code", |data: &Path| {
+                payload_commands(&build_qwen_code_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                ))
+            }),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_shell_agents_get_home_form() {
+        let exe = hook_embedded_exe_path();
+        let exe_file = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let home = exe.parent().unwrap().to_path_buf();
+        let data = home.join(".local/share/ai-memory");
+        let absolute_exe = shell_quote(&exe.to_string_lossy());
+        let _home = HomeOverride::set(Some(home.clone()));
+        let expected_prefix = format!("\"$HOME/{exe_file}\" ");
+        for (agent, build) in portable_shell_builders() {
+            let commands = build(&data);
+            let hook_commands: Vec<&String> = commands
+                .iter()
+                .filter(|command| command.contains(" hook --event "))
+                .collect();
+            assert!(!hook_commands.is_empty(), "{agent}: no hook commands");
+            assert!(
+                hook_commands
+                    .iter()
+                    .any(|command| command.contains(&expected_prefix)),
+                "{agent}: {commands:?}"
+            );
+            for command in hook_commands {
+                assert!(!command.contains(&absolute_exe), "{agent}: {command}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_argv_agents_keep_absolute() {
+        let exe = hook_embedded_exe_path();
+        let absolute_exe = shell_quote(&exe.to_string_lossy());
+        let home = exe.parent().unwrap().to_path_buf();
+        let data = home.join(".local/share/ai-memory");
+        let _home = HomeOverride::set(Some(home.clone()));
+        for agent in ["hermes", "pool"] {
+            assert_eq!(portable_home(agent), None, "{agent}");
+        }
+        let hermes = build_hermes_hooks_yaml(
+            PORTABLE_TEST_URL,
+            None,
+            Some(&data),
+            None,
+            HermesHookSet::Full,
+        );
+        let pool = build_pool_settings_yaml_with_data_dir(
+            Path::new(""),
+            PORTABLE_TEST_URL,
+            None,
+            Some(&data),
+            None,
+            false,
+        );
+        for (agent, rendered) in [("hermes", hermes), ("pool", pool)] {
+            assert!(rendered.contains(&absolute_exe), "{agent}: {rendered}");
+            assert!(!rendered.contains("$HOME"), "{agent}: {rendered}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_opt_out_matches_shell_quote() {
+        let env = Some(std::ffi::OsString::from("/h"));
+        assert_eq!(
+            portable_hook_home_from("claude-code", env, true, None),
+            None
+        );
+        let data_dir = PathBuf::from("/h/Library/Application Support/ai-memory");
+        let cmd = posix_native_hook_command_with(
+            &portable_exe(),
+            None,
+            Path::new("stop.sh"),
+            "http://127.0.0.1:49374",
+            None,
+            portable_ctx("claude-code", Some(&data_dir)),
+        );
+        assert_eq!(
+            cmd,
+            "/h/.local/share/ai-memory/native-runner/ai-memory --data-dir '/h/Library/Application Support/ai-memory' hook --event stop --agent claude-code --server-url http://127.0.0.1:49374"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_env_opt_out_values() {
+        for value in ["1", "true", "TRUE"] {
+            let env = Some(std::ffi::OsString::from(value));
+            let home = std::ffi::OsString::from("/h");
+            assert_eq!(
+                portable_hook_home_from("claude-code", Some(home), false, env),
+                None,
+                "{value}"
+            );
+        }
+        for value in ["0", "false", ""] {
+            let env = Some(std::ffi::OsString::from(value));
+            let home = std::ffi::OsString::from("/h");
+            assert_eq!(
+                portable_hook_home_from("claude-code", Some(home), false, env),
+                Some(PathBuf::from("/h")),
+                "{value:?}"
+            );
+        }
+        let home = std::ffi::OsString::from("/h");
+        assert_eq!(
+            portable_hook_home_from("claude-code", Some(home), false, None),
+            Some(PathBuf::from("/h")),
         );
     }
 }

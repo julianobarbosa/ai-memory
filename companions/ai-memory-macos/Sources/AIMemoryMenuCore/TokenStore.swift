@@ -104,3 +104,48 @@ public struct KeychainTokenStore: TokenStore, Sendable {
 public enum KeychainError: Error, Equatable, Sendable {
     case unhandled(OSStatus)
 }
+
+/// The root bearer `ai-memory init` writes on a fresh data dir
+/// (`<data_dir>/auth-tokens/default`, owner-only). The app reads it when the
+/// Keychain holds no token, so an install it initialized is authorized
+/// without pasting anything; a token saved in Settings still wins.
+public enum DataDirToken {
+    public static func path(dataDir: URL) -> URL {
+        dataDir.appending(path: "auth-tokens/default")
+    }
+
+    public static func read(dataDir: URL, fileManager: FileManager = .default) -> String? {
+        guard let data = fileManager.contents(atPath: path(dataDir: dataDir).path),
+              let text = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
+    }
+
+    /// The token to send to `serverURL`, bound to the server it belongs to.
+    ///
+    /// The saved Keychain token is returned only when its recorded origin is the
+    /// server's origin, so changing the URL in Settings does not carry it to a
+    /// different host. Otherwise the data dir's root bearer is used, but only for
+    /// a loopback server (this Mac), because that file is the local server's
+    /// token. A non-loopback server with no matching saved token receives
+    /// nothing.
+    public static func effective(
+        saved: String?,
+        savedOrigin: ServerOrigin?,
+        serverURL: URL,
+        dataDir: URL,
+        fileManager: FileManager = .default
+    ) -> String? {
+        let target = ServerOrigin.of(serverURL)
+        if let saved, !saved.isEmpty, let target, let savedOrigin, savedOrigin == target {
+            return saved
+        }
+        if let target, target.isLoopback {
+            return read(dataDir: dataDir, fileManager: fileManager)
+        }
+        return nil
+    }
+}

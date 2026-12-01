@@ -19,9 +19,13 @@ const LINT_SYSTEM_PROMPT: &str = include_str!("../prompts/lint_system.md");
 
 use crate::EmbeddingCoord;
 use crate::cold_cluster::cosine_distance;
+use crate::consolidator::title_collision_key;
 use ai_memory_core::{PageId, PagePath, ProjectId, Tier, WorkspaceId};
-use ai_memory_llm::{ChatMessage, ChatRequest, LlmProvider, Role, complete_structured};
-use ai_memory_store::{DecayCandidate, ReaderPool};
+use ai_memory_llm::{
+    ChatMessage, ChatRequest, LlmOperationId, LlmProvider, LlmWorkload, Role,
+    complete_structured_with_operation_id,
+};
+use ai_memory_store::{DecayCandidate, DecayParams, ReaderPool};
 use ai_memory_wiki::{AdmissionContext, AdmissionOp, Wiki, WritePageRequest};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -37,7 +41,8 @@ fn default_lint_severity() -> String {
 /// One lint finding (rule-based or LLM-emitted).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LintFinding {
-    /// Discriminator: `contradiction` | `stale` | `duplicate` | `empty` | `other`.
+    /// Discriminator: `contradiction` | `similarity_candidate` | `stale` |
+    /// `duplicate` | `empty` | `other`.
     pub kind: String,
     /// `info` | `warning`. Defaults to `"warning"` so older prompts that
     /// omit the field don't hard-fail deserialization.
@@ -141,9 +146,11 @@ pub struct LintOptions {
     /// When `false`, the LLM contradiction pass is skipped even if a
     /// provider was supplied.
     pub use_llm: bool,
-    /// The operator's `[decay] lambda`. The stale threshold is derived from
-    /// it — see [`stale_days_for`].
-    pub decay_lambda: f64,
+    /// The operator's decay settings. The stale rule only flags episodic
+    /// pages, so its threshold comes from the episodic λ (the
+    /// `[decay.half_life_days] episodic` override when set, else
+    /// `[decay] lambda`) — see [`stale_days_for`].
+    pub decay: DecayParams,
     /// The running embedder's `(provider, model, dim)` triple, or `None` when
     /// no embedder is configured. It drives the zero-LLM contradiction
     /// detector (A5): the detector loads already-stored vectors under this
@@ -161,6 +168,12 @@ pub struct LintOptions {
     /// Upper edge (exclusive) of the A5 contradiction-similarity band. See
     /// [`DEFAULT_CONTRADICTION_SIM_HIGH`].
     pub contradiction_band_max: f32,
+    /// When the LLM contradiction pass does not run in this call, copy the
+    /// previous report's LLM findings into the new one instead of dropping
+    /// them. Set by the scheduled rule-based lint while the scheduled LLM
+    /// pass is on (#2021): both write the same `_lint/report.md`, and a
+    /// daily rule-only run must not erase a weekly contradiction pass.
+    pub keep_llm_findings: bool,
 }
 
 impl Default for LintOptions {
@@ -168,10 +181,11 @@ impl Default for LintOptions {
         Self {
             dry_run: false,
             use_llm: true,
-            decay_lambda: 0.02,
+            decay: DecayParams::default(),
             embedding: None,
             contradiction_band_min: DEFAULT_CONTRADICTION_SIM_LOW,
             contradiction_band_max: DEFAULT_CONTRADICTION_SIM_HIGH,
+            keep_llm_findings: false,
         }
     }
 }
@@ -180,8 +194,8 @@ impl Default for LintOptions {
 ///
 /// * `llm` — when `Some`, the contradiction pass runs; otherwise the
 ///   report contains only rule-based findings.
-/// * `decay_lambda` — the operator's `[decay] lambda`; the stale
-///   threshold is derived from it (see [`stale_days_for`]).
+/// * `decay` — the operator's decay settings; the stale threshold is
+///   derived from the episodic λ (see [`stale_days_for`]).
 /// * `dry_run` — when `true`, no file is written.
 /// * `use_llm` — when `false`, the contradiction pass is skipped even
 ///   if a provider is present. Lets operators run rule-based-only lint
@@ -200,13 +214,17 @@ pub async fn run_lint(
     let LintOptions {
         dry_run,
         use_llm,
-        decay_lambda,
+        decay,
         embedding,
         contradiction_band_min,
         contradiction_band_max,
+        keep_llm_findings,
     } = options;
     let candidates = reader.decay_candidates(workspace_id, project_id).await?;
-    let mut findings = rule_based_findings(&candidates, stale_days_for(decay_lambda));
+    let mut findings = rule_based_findings(
+        &candidates,
+        stale_days_for(decay.lambda_for(Tier::Episodic)),
+    );
 
     // Dangling cross-project links: a `[[project:path]]` dependency that does
     // not resolve. A broken inter-project edge is high-signal — surface it
@@ -296,13 +314,13 @@ pub async fn run_lint(
         });
     }
 
-    // Zero-LLM detected contradictions (A5): pages whose embeddings sit in the
+    // Zero-LLM similarity candidates (A5): pages whose embeddings sit in the
     // (configurable, default 0.4–0.75) cosine-similarity band are "same topic,
-    // not a near-duplicate" — the shape of a likely conflict. This DETECTS
-    // contradictions beside the declared-`contradicts`-edge finding above,
-    // using only stored vectors and cosine (invariant #13 — no provider
-    // call). It emits advisory findings (invariant #16) and never persists an
-    // edge.
+    // not a near-duplicate". Similarity alone does not prove disagreement, so
+    // this path emits `similarity_candidate`, distinct from the explicit
+    // `contradicts`-edge finding above. It uses only stored vectors and cosine
+    // (invariant #13 — no provider call), stays advisory (invariant #16), and
+    // never persists an edge.
     //
     // The band is a FIXED absolute cosine value, but background similarity is
     // corpus-dependent: on a single-language or single-domain store, unrelated
@@ -331,6 +349,7 @@ pub async fn run_lint(
         Err(e) => warn!(error = %e, "lint detected-contradiction pass failed"),
     }
 
+    let mut llm_pass = None;
     if use_llm && let Some(provider) = llm {
         match contradiction_pass(
             provider.clone(),
@@ -338,12 +357,24 @@ pub async fn run_lint(
             workspace_id,
             project_id,
             &candidates,
+            crate::llm_subject::scope(reader, workspace_id, Some(project_id)).await,
         )
         .await
         {
-            Ok(mut extra) => findings.append(&mut extra),
+            Ok(extra) => {
+                llm_pass = Some(LlmPass {
+                    checked_at: Timestamp::now().to_string(),
+                    findings: extra,
+                });
+            }
             Err(e) => warn!(error = %e, "lint LLM contradiction pass failed"),
         }
+    }
+    if llm_pass.is_none() && keep_llm_findings {
+        llm_pass = previous_llm_pass(&candidates);
+    }
+    if let Some(pass) = &llm_pass {
+        findings.extend(pass.findings.iter().cloned());
     }
 
     let report = LintReport { findings };
@@ -355,7 +386,7 @@ pub async fn run_lint(
             // the kind of noise the lint exists to flag.
             remove_report_page(wiki, workspace_id, project_id, &candidates).await;
         } else {
-            write_report_page(wiki, workspace_id, project_id, &report).await?;
+            write_report_page(wiki, workspace_id, project_id, &report, llm_pass.as_ref()).await?;
         }
         // One report per project: the daily `_lint/<YYYY-MM-DD>.md`
         // pages the pre-2.0.1 lint accumulated (thousands across a
@@ -375,10 +406,24 @@ fn rule_based_findings(candidates: &[DecayCandidate], stale_days: f64) -> Vec<Li
         std::collections::HashMap::new();
 
     for c in candidates {
+        if candidate_is_expired(c, now_us) {
+            continue;
+        }
+        let frontmatter: Option<serde_json::Value> = serde_json::from_str(&c.frontmatter_json).ok();
         // Stale: episodic, older than the lambda-derived threshold, zero accesses.
+        // A pinned page and an A2 compacted residue never decay (the sweep and
+        // the curator's `cold_episodic` skip both), so they are never stale.
+        let never_decays = c.pinned
+            || c.compacted_at_us.is_some()
+            || frontmatter
+                .as_ref()
+                .and_then(|fm| fm.get("pinned"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
         #[allow(clippy::cast_precision_loss)]
         let age_days = (now_us - c.updated_at_us) as f64 / US_PER_DAY;
-        if c.tier == Tier::Episodic && age_days > stale_days && c.access_count == 0 {
+        if c.tier == Tier::Episodic && age_days > stale_days && c.access_count == 0 && !never_decays
+        {
             out.push(LintFinding {
                 kind: "stale".into(),
                 severity: "info".into(),
@@ -396,7 +441,6 @@ fn rule_based_findings(candidates: &[DecayCandidate], stale_days: f64) -> Vec<Li
         //      when it classifies an observation as a rule.
         //   2. Page path starts with `_rules/` — same routing
         //      target. Either signal suffices.
-        let frontmatter: Option<serde_json::Value> = serde_json::from_str(&c.frontmatter_json).ok();
         let kind_is_rule = frontmatter
             .as_ref()
             .and_then(|fm| fm.get("kind"))
@@ -418,18 +462,13 @@ fn rule_based_findings(candidates: &[DecayCandidate], stale_days: f64) -> Vec<Li
                 detail: None,
             });
         }
-        // Duplicate-title tracking: peek the frontmatter for a `title` field.
-        // An empty/blank title is not a meaningful shared title — several
-        // pages carrying `title: ""` (e.g. auto-improve pages whose stored
-        // frontmatter title was never filled) must not all collapse into one
-        // bogus `Multiple pages share title ""` finding (#599). Real titles
-        // still dedupe as before.
-        if let Some(fm) = frontmatter.as_ref()
-            && let Some(t) = fm.get("title").and_then(serde_json::Value::as_str)
-            && !t.trim().is_empty()
-        {
+        // Use the title shown in page listings, including H1-derived titles
+        // that the wiki does not store in frontmatter. Skip blank legacy
+        // titles so they do not collapse into one bogus finding (#599).
+        let title = title_collision_key(&c.title);
+        if !title.is_empty() {
             titles
-                .entry(t.to_lowercase())
+                .entry(title)
                 .or_default()
                 .push(c.path.as_str().to_string());
         }
@@ -458,19 +497,29 @@ fn rule_based_findings(candidates: &[DecayCandidate], stale_days: f64) -> Vec<Li
         }
     }
 
-    for (title, paths) in titles {
-        if paths.len() > 1 {
-            out.push(LintFinding {
-                kind: "duplicate".into(),
-                severity: "warning".into(),
-                message: format!("Multiple pages share title {title:?}"),
-                pages: paths,
-                detail: None,
-            });
-        }
+    // Report revisions and the briefing's warning-page sample both depend
+    // on the order of these findings.
+    let mut duplicates: Vec<_> = titles
+        .into_iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .collect();
+    duplicates.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (title, mut paths) in duplicates {
+        paths.sort_unstable();
+        out.push(LintFinding {
+            kind: "duplicate".into(),
+            severity: "warning".into(),
+            message: format!("Multiple pages share title {title:?}"),
+            pages: paths,
+            detail: None,
+        });
     }
 
     out
+}
+
+fn candidate_is_expired(candidate: &DecayCandidate, now_us: i64) -> bool {
+    candidate.expires_at_us.is_some_and(|us| us <= now_us)
 }
 
 // ── A5: zero-LLM contradiction detection (cosine-similarity band) ──────────
@@ -510,22 +559,17 @@ fn in_contradiction_band(similarity: f32, low: f32, high: f32) -> bool {
     (low..high).contains(&similarity)
 }
 
-/// One page eligible for the band scan: its path, last-updated microseconds
-/// (for the newer-wins advisory), and its stored embedding.
+/// One page eligible for the band scan: its path and stored embedding.
 struct BandCandidate {
     path: String,
-    updated_at_us: i64,
     vector: Vec<f32>,
 }
 
 /// Pure pairwise band scan over a bounded, deterministically-ordered set of
-/// pages. Emits an advisory `contradiction` finding for each pair whose cosine
-/// similarity is in `[band_min, band_max)`, capped at `max_findings`.
-///
-/// Timestamp resolution is ADVISORY only: the message says the newer page
-/// supersedes on a timestamp basis, but the lint never deletes or edits
-/// anything (invariant #16). Pairs are visited in `(i, j)` order so the same
-/// input always yields the same capped subset.
+/// pages. Emits an advisory `similarity_candidate` finding for each pair whose
+/// cosine similarity is in `[band_min, band_max)`, capped at `max_findings`.
+/// Pairs are visited in `(i, j)` order so the same input always yields the same
+/// capped subset.
 fn detected_contradiction_findings(
     pages: &[BandCandidate],
     band_min: f32,
@@ -540,24 +584,15 @@ fn detected_contradiction_findings(
                 continue;
             }
             let (a, b) = (&pages[i], &pages[j]);
-            // Newer = larger updated_at_us. Ties resolve to `a` (the lexically
-            // earlier path, since the caller sorts by path) for determinism.
-            let (newer, older) = if a.updated_at_us >= b.updated_at_us {
-                (a, b)
-            } else {
-                (b, a)
-            };
-            let newer_ts = Timestamp::from_microsecond(newer.updated_at_us)
-                .map(|t| t.to_zoned(TimeZone::UTC).strftime("%Y-%m-%d").to_string())
-                .unwrap_or_else(|_| "unknown".into());
             findings.push(LintFinding {
-                kind: "contradiction".into(),
+                kind: "similarity_candidate".into(),
                 severity: "info".into(),
                 message: format!(
                     "Pages {} and {} are similar (cosine {similarity:.2}) but not a \
-                     duplicate — likely conflicting. The newer page ({}, updated \
-                     {newer_ts}) supersedes {} on a timestamp basis; reconcile them.",
-                    a.path, b.path, newer.path, older.path,
+                     near-duplicate. Similarity does not establish a contradiction \
+                     or supersession; inspect the pair for compatible or conflicting \
+                     claims.",
+                    a.path, b.path,
                 ),
                 pages: vec![a.path.clone(), b.path.clone()],
                 detail: None,
@@ -594,10 +629,12 @@ async fn detected_contradiction_pass(
     // knowledge pages a user compounds (semantic / procedural), not session
     // logs or the lint report itself. "Coldest first" = fewest accesses, then
     // oldest update, so a large corpus is trimmed to its most-stale knowledge.
+    let now_us = Timestamp::now().as_microsecond();
     let mut eligible: Vec<&DecayCandidate> = candidates
         .iter()
         .filter(|c| matches!(c.tier, Tier::Semantic | Tier::Procedural))
         .filter(|c| !c.path.as_str().starts_with("_lint/"))
+        .filter(|c| !candidate_is_expired(c, now_us))
         .collect();
     eligible.sort_by(|a, b| {
         a.access_count
@@ -630,7 +667,6 @@ async fn detected_contradiction_pass(
         if let Some(c) = by_id.get(&e.id) {
             pages.push(BandCandidate {
                 path: c.path.as_str().to_string(),
-                updated_at_us: c.updated_at_us,
                 vector: e.vector.clone(),
             });
         }
@@ -657,12 +693,17 @@ async fn contradiction_pass(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     candidates: &[DecayCandidate],
+    subject: ai_memory_llm::LlmSubject,
 ) -> Result<Vec<LintFinding>, LintError> {
     // Focus on semantic / procedural pages — those are the ones the
     // user actually compounds knowledge on.
+    let now_us = Timestamp::now().as_microsecond();
     let mut subset: Vec<&DecayCandidate> = candidates
         .iter()
         .filter(|c| matches!(c.tier, Tier::Semantic | Tier::Procedural))
+        // The previous report is the lint's own output, not knowledge.
+        .filter(|c| !c.path.as_str().starts_with("_lint/"))
+        .filter(|c| !candidate_is_expired(c, now_us))
         .collect();
     if subset.len() < 2 {
         return Ok(Vec::new());
@@ -695,7 +736,12 @@ async fn contradiction_pass(
         max_tokens: 32_000,
         temperature: Some(0.1),
     };
-    let report: LintReport = complete_structured(&*provider, request).await?;
+    let report: LintReport = complete_structured_with_operation_id(
+        &*provider,
+        request,
+        LlmOperationId::for_workload(LlmWorkload::Lint).with_subject(subject),
+    )
+    .await?;
     Ok(report.findings)
 }
 
@@ -780,11 +826,80 @@ async fn prune_legacy_dated_reports(
     }
 }
 
+/// Most LLM findings a report keeps for the next rule-only run to carry.
+const LLM_FINDINGS_KEPT: usize = 50;
+/// Most warning page paths the report's frontmatter lists for
+/// `memory_briefing`.
+const WARNING_PAGES_LISTED: usize = 5;
+
+/// The LLM contradiction pass whose findings a report carries: from this
+/// call, or kept from the previous report (see
+/// [`LintOptions::keep_llm_findings`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LlmPass {
+    checked_at: String,
+    findings: Vec<LintFinding>,
+}
+
+/// The LLM pass recorded in the previous `_lint/report.md` frontmatter, if
+/// any. A report written before #2021, or edited by hand into another shape,
+/// carries none.
+fn previous_llm_pass(candidates: &[DecayCandidate]) -> Option<LlmPass> {
+    let report = candidates.iter().find(|c| c.path.as_str() == REPORT_PATH)?;
+    let frontmatter: serde_json::Value = serde_json::from_str(&report.frontmatter_json).ok()?;
+    let mut pass: LlmPass = serde_json::from_value(serde_json::json!({
+        "checked_at": frontmatter.get("llm_checked_at")?,
+        "findings": frontmatter.get("llm_findings")?,
+    }))
+    .ok()?;
+    pass.findings.truncate(LLM_FINDINGS_KEPT);
+    Some(pass)
+}
+
+/// Frontmatter of `_lint/report.md`. The counts and the first warning pages
+/// feed `memory_briefing` and the session-start notice without re-reading the
+/// body; the LLM pass lets a later rule-only run keep its findings.
+fn report_frontmatter(
+    title: &str,
+    report: &LintReport,
+    llm_pass: Option<&LlmPass>,
+) -> serde_json::Value {
+    let warnings: Vec<&LintFinding> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == "warning")
+        .collect();
+    let mut warning_pages: Vec<&str> = Vec::new();
+    for page in warnings.iter().flat_map(|f| f.pages.iter()) {
+        if warning_pages.len() == WARNING_PAGES_LISTED {
+            break;
+        }
+        if !warning_pages.contains(&page.as_str()) {
+            warning_pages.push(page);
+        }
+    }
+    let mut frontmatter = serde_json::json!({
+        "title": title,
+        "tier": "semantic",
+        "kind": "lint-report",
+        "findings": report.findings.len(),
+        "warnings": warnings.len(),
+        "warning_pages": warning_pages,
+    });
+    if let Some(pass) = llm_pass {
+        frontmatter["llm_checked_at"] = serde_json::json!(pass.checked_at);
+        frontmatter["llm_findings"] =
+            serde_json::json!(&pass.findings[..pass.findings.len().min(LLM_FINDINGS_KEPT)]);
+    }
+    frontmatter
+}
+
 async fn write_report_page(
     wiki: &Wiki,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     report: &LintReport,
+    llm_pass: Option<&LlmPass>,
 ) -> Result<(), LintError> {
     let date = Timestamp::now()
         .to_zoned(TimeZone::UTC)
@@ -795,16 +910,12 @@ async fn write_report_page(
     // new page per day.
     let path = PagePath::new(REPORT_PATH)?;
     let title = format!("Lint report {date}");
-    let body = render_markdown(report);
+    let body = render_markdown(report, llm_pass.map(|pass| pass.checked_at.as_str()));
     wiki.write_page(WritePageRequest {
         workspace_id,
         project_id,
         path,
-        frontmatter: serde_json::json!({
-            "title": title.clone(),
-            "tier": "semantic",
-            "kind": "lint-report",
-        }),
+        frontmatter: report_frontmatter(&title, report, llm_pass),
         body,
         tier: Tier::Semantic,
         pinned: false,
@@ -816,12 +927,13 @@ async fn write_report_page(
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await?;
     Ok(())
 }
 
-fn render_markdown(report: &LintReport) -> String {
+fn render_markdown(report: &LintReport, llm_checked_at: Option<&str>) -> String {
     let mut buf = String::new();
     buf.push_str("# Lint findings\n\n");
     if report.findings.is_empty() {
@@ -829,6 +941,9 @@ fn render_markdown(report: &LintReport) -> String {
         return buf;
     }
     buf.push_str(&format!("{} finding(s).\n\n", report.findings.len()));
+    if let Some(at) = llm_checked_at {
+        buf.push_str(&format!("LLM contradiction pass: {at}.\n\n"));
+    }
     for (i, f) in report.findings.iter().enumerate() {
         buf.push_str(&format!("## {} — {} ({})\n\n", i + 1, f.kind, f.severity));
         buf.push_str(&format!("{}\n\n", f.message));
@@ -893,6 +1008,38 @@ mod tests {
         }
     }
 
+    /// The stale rule measures decay, and a pinned page or an A2 compacted
+    /// residue never decays: the sweep and the curator's `cold_episodic`
+    /// both skip them, so lint must not report them stale on every pass.
+    #[test]
+    fn pinned_and_compacted_pages_are_not_stale() {
+        let now_us = jiff::Timestamp::now().as_microsecond();
+        let sixty_days_ago = now_us - (60.0 * US_PER_DAY) as i64;
+        let candidate =
+            |path: &str, pinned: bool, frontmatter: &str, compacted: bool| DecayCandidate {
+                id: ai_memory_core::PageId::new(),
+                path: ai_memory_core::PagePath::new(path).unwrap(),
+                title: String::new(),
+                tier: Tier::Episodic,
+                pinned,
+                updated_at_us: sixty_days_ago,
+                access_count: 0,
+                last_accessed_at_us: None,
+                frontmatter_json: frontmatter.into(),
+                expires_at_us: None,
+                salience: None,
+                compacted_at_us: compacted.then_some(sixty_days_ago),
+            };
+        let candidates = [
+            candidate("sessions/pinned.md", true, "{}", false),
+            candidate("sessions/fm-pinned.md", false, r#"{"pinned": true}"#, false),
+            candidate("sessions/compacted.md", false, "{}", true),
+        ];
+        let findings = rule_based_findings(&candidates, STALE_DAYS);
+        let stale: Vec<_> = findings.iter().filter(|f| f.kind == "stale").collect();
+        assert!(stale.is_empty(), "{stale:?}");
+    }
+
     /// End-to-end through the rule: a 60-day unread episodic page is stale
     /// at the default lambda but NOT at the slower one the reporter runs.
     #[test]
@@ -902,6 +1049,7 @@ mod tests {
         let candidate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("sessions/2026-06-20.md").unwrap(),
+            title: "A session nobody reopened".into(),
             tier: Tier::Episodic,
             pinned: false,
             updated_at_us: sixty_days_ago,
@@ -935,11 +1083,19 @@ mod tests {
     }
 
     #[test]
+    fn lint_prompt_mirrors_wiki_language_but_keeps_enums() {
+        assert!(LINT_SYSTEM_PROMPT.contains("## OUTPUT LANGUAGE"));
+        assert!(LINT_SYSTEM_PROMPT.contains("dominant natural language of\nthe page previews"));
+        assert!(LINT_SYSTEM_PROMPT.contains("`kind`, `severity`, and JSON keys stay"));
+    }
+
+    #[test]
     fn rule_pass_flags_stale_episodic() {
         let very_old = Timestamp::now().as_microsecond() - (90 * 86_400_000_000i64);
         let candidates = vec![DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("sessions/old.md").unwrap(),
+            title: String::new(),
             tier: Tier::Episodic,
             pinned: false,
             updated_at_us: very_old,
@@ -960,6 +1116,7 @@ mod tests {
         let a = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/a.md").unwrap(),
+            title: "Karpathy Wiki".into(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -980,6 +1137,37 @@ mod tests {
         assert_eq!(dupes[0].pages.len(), 2);
     }
 
+    /// The consolidator's collision guard (`title_collision_key`) and the
+    /// curator group titles case-insensitively with whitespace collapsed, and
+    /// the guard relies on lint flagging exactly what it calls a collision.
+    #[test]
+    fn rule_pass_groups_duplicate_titles_across_whitespace() {
+        let a = DecayCandidate {
+            id: ai_memory_core::PageId::new(),
+            path: ai_memory_core::PagePath::new("concepts/a.md").unwrap(),
+            title: "Release  Notes".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            updated_at_us: Timestamp::now().as_microsecond(),
+            access_count: 0,
+            last_accessed_at_us: None,
+            frontmatter_json: r#"{"title": "Release  Notes"}"#.into(),
+            expires_at_us: None,
+            salience: None,
+            compacted_at_us: None,
+        };
+        let b = DecayCandidate {
+            path: ai_memory_core::PagePath::new("concepts/b.md").unwrap(),
+            title: " release notes ".into(),
+            frontmatter_json: r#"{"title": " release notes "}"#.into(),
+            ..a.clone()
+        };
+        let findings = rule_based_findings(&[a, b], STALE_DAYS);
+        let dupes: Vec<_> = findings.iter().filter(|f| f.kind == "duplicate").collect();
+        assert_eq!(dupes.len(), 1, "{findings:?}");
+        assert_eq!(dupes[0].pages.len(), 2);
+    }
+
     #[test]
     fn rule_pass_ignores_empty_titles_as_duplicates() {
         // Several pages carrying `title: ""` (or blank) must NOT collapse
@@ -987,6 +1175,7 @@ mod tests {
         let base = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/a.md").unwrap(),
+            title: String::new(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -999,6 +1188,7 @@ mod tests {
         };
         let blank = DecayCandidate {
             path: ai_memory_core::PagePath::new("concepts/b.md").unwrap(),
+            title: "   ".into(),
             frontmatter_json: r#"{"title": "   "}"#.into(),
             ..base.clone()
         };
@@ -1016,6 +1206,7 @@ mod tests {
         let candidate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/no-impl-without-test.md").unwrap(),
+            title: "Never ship code without a test".into(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1044,6 +1235,7 @@ mod tests {
         let candidate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("_rules/no-impl-without-test.md").unwrap(),
+            title: String::new(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1069,6 +1261,7 @@ mod tests {
         let candidate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/karpathy-wiki.md").unwrap(),
+            title: "Karpathy Wiki".into(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1084,6 +1277,109 @@ mod tests {
             findings.iter().all(|f| f.kind != "rule_suggestion"),
             "non-rule page must not produce a rule_suggestion finding",
         );
+    }
+
+    #[test]
+    fn rule_pass_skips_expired_pages() {
+        let past = Timestamp::now().as_microsecond() - 1_000_000;
+        let very_old = Timestamp::now().as_microsecond() - (90 * 86_400_000_000i64);
+        let expired_episodic = DecayCandidate {
+            id: ai_memory_core::PageId::new(),
+            path: ai_memory_core::PagePath::new("sessions/old.md").unwrap(),
+            title: String::new(),
+            tier: Tier::Episodic,
+            pinned: false,
+            updated_at_us: very_old,
+            access_count: 0,
+            last_accessed_at_us: None,
+            frontmatter_json: "{}".into(),
+            expires_at_us: Some(past),
+            salience: None,
+            compacted_at_us: None,
+        };
+        let expired_rule = DecayCandidate {
+            id: ai_memory_core::PageId::new(),
+            path: ai_memory_core::PagePath::new("_rules/expired.md").unwrap(),
+            title: String::new(),
+            tier: Tier::Semantic,
+            pinned: false,
+            updated_at_us: very_old,
+            access_count: 0,
+            last_accessed_at_us: None,
+            frontmatter_json: r#"{"kind": "rule"}"#.into(),
+            expires_at_us: Some(past),
+            salience: None,
+            compacted_at_us: None,
+        };
+        let live_page = DecayCandidate {
+            id: ai_memory_core::PageId::new(),
+            path: ai_memory_core::PagePath::new("concepts/live.md").unwrap(),
+            title: "Shared Title".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            updated_at_us: Timestamp::now().as_microsecond(),
+            access_count: 1,
+            last_accessed_at_us: None,
+            frontmatter_json: r#"{"title": "Shared Title"}"#.into(),
+            expires_at_us: None,
+            salience: None,
+            compacted_at_us: None,
+        };
+        let expired_duplicate = DecayCandidate {
+            id: ai_memory_core::PageId::new(),
+            path: ai_memory_core::PagePath::new("concepts/expired-dupe.md").unwrap(),
+            title: "Shared Title".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            updated_at_us: very_old,
+            access_count: 0,
+            last_accessed_at_us: None,
+            frontmatter_json: r#"{"title": "Shared Title"}"#.into(),
+            expires_at_us: Some(past),
+            salience: None,
+            compacted_at_us: None,
+        };
+        let candidates = vec![expired_episodic, expired_rule, live_page, expired_duplicate];
+        let findings = rule_based_findings(&candidates, STALE_DAYS);
+        assert!(
+            findings.is_empty(),
+            "expired pages must not produce stale, rule_suggestion, or duplicate findings: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn expiry_filter_keeps_future_ttl_and_excludes_the_boundary() {
+        let now_us = Timestamp::now().as_microsecond();
+        let candidate = DecayCandidate {
+            id: ai_memory_core::PageId::new(),
+            path: ai_memory_core::PagePath::new("concepts/ttl.md").unwrap(),
+            title: String::new(),
+            tier: Tier::Semantic,
+            pinned: false,
+            updated_at_us: now_us,
+            access_count: 0,
+            last_accessed_at_us: None,
+            frontmatter_json: "{}".into(),
+            expires_at_us: None,
+            salience: None,
+            compacted_at_us: None,
+        };
+
+        assert!(!candidate_is_expired(&candidate, now_us));
+        assert!(!candidate_is_expired(
+            &DecayCandidate {
+                expires_at_us: Some(now_us + 1),
+                ..candidate.clone()
+            },
+            now_us
+        ));
+        assert!(candidate_is_expired(
+            &DecayCandidate {
+                expires_at_us: Some(now_us),
+                ..candidate
+            },
+            now_us
+        ));
     }
 
     // ── LintFinding tolerant deserialization ─────────────────────────────
@@ -1126,6 +1422,7 @@ mod tests {
         let candidates = vec![DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("sessions/old.md").unwrap(),
+            title: String::new(),
             tier: Tier::Episodic,
             pinned: false,
             updated_at_us: very_old,
@@ -1204,22 +1501,21 @@ mod tests {
 
     // Unit-length 2-D vectors: cosine similarity between them equals the dot
     // product, so a chosen second component pins the similarity exactly.
-    fn band(path: &str, updated_at_us: i64, vector: Vec<f32>) -> BandCandidate {
+    fn band(path: &str, vector: Vec<f32>) -> BandCandidate {
         BandCandidate {
             path: path.to_string(),
-            updated_at_us,
             vector,
         }
     }
 
-    /// Two pages at cosine 0.6 ⇒ exactly one contradiction finding naming both,
-    /// with newer-wins advice pointing at the more recently updated page.
+    /// Two pages at cosine 0.6 ⇒ exactly one similarity candidate naming both,
+    /// without claiming a contradiction or supersession.
     #[test]
-    fn band_scan_flags_a_mid_band_pair_newer_wins() {
+    fn band_scan_flags_a_mid_band_similarity_candidate() {
         let pages = vec![
-            band("concepts/old-claim.md", 1_000, vec![1.0, 0.0]),
+            band("concepts/old-claim.md", vec![1.0, 0.0]),
             // dot([1,0],[0.6,0.8]) = 0.6 — squarely in the band.
-            band("concepts/new-claim.md", 9_000, vec![0.6, 0.8]),
+            band("concepts/new-claim.md", vec![0.6, 0.8]),
         ];
         let findings = detected_contradiction_findings(
             &pages,
@@ -1233,15 +1529,15 @@ mod tests {
             "one band pair ⇒ one finding: {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.kind, "contradiction");
+        assert_eq!(f.kind, "similarity_candidate");
         assert_eq!(f.severity, "info");
         assert_eq!(f.pages.len(), 2);
         assert!(f.pages.contains(&"concepts/old-claim.md".to_string()));
         assert!(f.pages.contains(&"concepts/new-claim.md".to_string()));
-        // Newer (larger updated_at_us) supersedes on a timestamp basis.
         assert!(
-            f.message.contains("concepts/new-claim.md") && f.message.contains("supersedes"),
-            "newer page wins advisory: {}",
+            f.message.contains("does not establish a contradiction")
+                && f.message.contains("or supersession"),
+            "candidate must state the evidence limit: {}",
             f.message
         );
     }
@@ -1251,9 +1547,9 @@ mod tests {
     #[test]
     fn band_scan_ignores_near_duplicates() {
         let pages = vec![
-            band("concepts/a.md", 1, vec![1.0, 0.0]),
+            band("concepts/a.md", vec![1.0, 0.0]),
             // dot ≈ 0.98 — a near-duplicate, above the band.
-            band("concepts/b.md", 2, vec![0.98, 0.199]),
+            band("concepts/b.md", vec![0.98, 0.199]),
         ];
         let findings = detected_contradiction_findings(
             &pages,
@@ -1276,8 +1572,8 @@ mod tests {
         // dot([1,0],[0.7,x]) = 0.7 where x = sqrt(1 - 0.7^2).
         let x = (1.0_f32 - 0.7 * 0.7).sqrt();
         let pages = vec![
-            band("concepts/a.md", 1, vec![1.0, 0.0]),
-            band("concepts/b.md", 2, vec![0.7, x]),
+            band("concepts/a.md", vec![1.0, 0.0]),
+            band("concepts/b.md", vec![0.7, x]),
         ];
         let default_findings = detected_contradiction_findings(
             &pages,
@@ -1306,8 +1602,8 @@ mod tests {
     #[test]
     fn band_scan_ignores_unrelated_pairs() {
         let pages = vec![
-            band("concepts/a.md", 1, vec![1.0, 0.0]),
-            band("concepts/b.md", 2, vec![0.2, 0.9798]),
+            band("concepts/a.md", vec![1.0, 0.0]),
+            band("concepts/b.md", vec![0.2, 0.9798]),
         ];
         let findings = detected_contradiction_findings(
             &pages,
@@ -1333,7 +1629,7 @@ mod tests {
             )
             .is_empty()
         );
-        let one = vec![band("concepts/a.md", 1, vec![1.0, 0.0])];
+        let one = vec![band("concepts/a.md", vec![1.0, 0.0])];
         assert!(
             detected_contradiction_findings(
                 &one,
@@ -1355,9 +1651,9 @@ mod tests {
         let b = (55.0_f64).to_radians();
         let c = (110.0_f64).to_radians();
         let pages = vec![
-            band("concepts/a.md", 1, vec![a.cos() as f32, a.sin() as f32]),
-            band("concepts/b.md", 2, vec![b.cos() as f32, b.sin() as f32]),
-            band("concepts/c.md", 3, vec![c.cos() as f32, c.sin() as f32]),
+            band("concepts/a.md", vec![a.cos() as f32, a.sin() as f32]),
+            band("concepts/b.md", vec![b.cos() as f32, b.sin() as f32]),
+            band("concepts/c.md", vec![c.cos() as f32, c.sin() as f32]),
         ];
         assert_eq!(
             detected_contradiction_findings(

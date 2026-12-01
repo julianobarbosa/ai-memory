@@ -47,7 +47,7 @@ pub struct QueryOutcome {
     /// `None` today; the QA path falls back to harness synthesis when it is
     /// absent or blank. Detecting it now future-proofs R2b for the B4
     /// `answer`/`reasoning` MCP features without a harness change.
-    pub answer: Option<String>,
+    pub answer: Option<ServerAnswer>,
     /// Wall-clock of the `memory_query` MCP round trip (request send →
     /// response parsed).
     pub latency: Duration,
@@ -58,6 +58,13 @@ pub struct QueryOutcome {
     /// puts in front of the agent, so this is the context cost of the
     /// retrieval, not of the underlying full pages.
     pub context_tokens: usize,
+    /// Raw observation hits in the response. The server only falls back to
+    /// them when page search returns nothing, so a non-zero count marks a
+    /// question answered from observations.
+    pub raw_hits: usize,
+    /// Whether the server reported the vector stream as active for this
+    /// query. Missing when the response does not include an explanation.
+    pub vector_stream_active: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,7 +77,27 @@ struct QueryResponse {
     /// Unknown fields are ignored by serde, so this is forward-compatible:
     /// today's server simply never sets it.
     #[serde(default)]
-    answer: Option<String>,
+    answer: Option<ServerAnswer>,
+    #[serde(default)]
+    streams_active: Option<Vec<String>>,
+}
+
+impl QueryResponse {
+    fn vector_stream_active(&self) -> Option<bool> {
+        self.streams_active
+            .as_ref()
+            .map(|streams| streams.iter().any(|stream| stream == "vector"))
+    }
+}
+
+/// Production `memory_query(answer=true)` response shape.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerAnswer {
+    /// Synthesized answer text.
+    pub text: String,
+    /// Server-validated evidence paths. Empty means the server abstained.
+    #[serde(default)]
+    pub citations: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,16 +147,54 @@ pub async fn memory_query(
     arguments.insert("workspace".into(), json!(workspace));
     arguments.insert("project".into(), json!(project));
     arguments.insert("limit".into(), json!(limit));
+    let started = Instant::now();
+    let text = mcp_tool_text(
+        client,
+        base_url,
+        "memory_query",
+        serde_json::Value::Object(arguments),
+    )
+    .await?;
+    let latency = started.elapsed();
+    let mut parsed: QueryResponse = serde_json::from_str(&text)
+        .with_context(|| format!("parsing memory_query JSON: {text}"))?;
+    let raw_hits = parsed.raw_hits.len();
+    let vector_stream_active = parsed.vector_stream_active();
+    // A blank/whitespace `answer` is treated as absent so the QA path falls
+    // back to harness synthesis rather than grading an empty string.
+    let answer = parsed
+        .answer
+        .take()
+        .filter(|answer| !answer.text.trim().is_empty());
+    let (retrieved, contexts, context_tokens) = flatten(parsed);
+    Ok(QueryOutcome {
+        retrieved,
+        contexts,
+        answer,
+        latency,
+        context_tokens,
+        raw_hits,
+        vector_stream_active,
+    })
+}
+
+/// Call one MCP tool over Streamable HTTP and return its first text
+/// content block (every ai-memory tool answers with one JSON text block).
+pub async fn mcp_tool_text(
+    client: &reqwest::Client,
+    base_url: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> Result<String> {
     let request = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "memory_query",
+            "name": tool,
             "arguments": arguments,
         }
     });
-    let started = Instant::now();
     let resp = client
         .post(format!("{base_url}/mcp"))
         .bearer_auth(EVAL_AUTH_TOKEN)
@@ -178,33 +243,16 @@ pub async fn memory_query(
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        bail!("memory_query tool error: {result}");
+        bail!("{tool} tool error: {result}");
     }
-    let text = result
+    result
         .get("content")
         .and_then(|c| c.as_array())
         .and_then(|c| c.first())
         .and_then(|c| c.get("text"))
         .and_then(|t| t.as_str())
-        .ok_or_else(|| anyhow::anyhow!("memory_query returned no text content: {result}"))?;
-    let parsed: QueryResponse =
-        serde_json::from_str(text).with_context(|| format!("parsing memory_query JSON: {text}"))?;
-    // A blank/whitespace `answer` is treated as absent so the QA path falls
-    // back to harness synthesis rather than grading an empty string.
-    let answer = parsed
-        .answer
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let (retrieved, contexts, context_tokens) = flatten(parsed);
-    Ok(QueryOutcome {
-        retrieved,
-        contexts,
-        answer,
-        latency: started.elapsed(),
-        context_tokens,
-    })
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("{tool} returned no text content: {result}"))
 }
 
 /// Flatten pages + raw hits into ranked session attributions and their
@@ -274,6 +322,7 @@ mod tests {
                 snippet: String::new(),
             }],
             answer: None,
+            streams_active: None,
         };
         let (flat, contexts, _) = flatten(resp);
         assert_eq!(flat.len(), 2);
@@ -301,6 +350,7 @@ mod tests {
                 snippet: "mnop".into(),
             }],
             answer: None,
+            streams_active: None,
         };
         let (_, contexts, tokens) = flatten(resp);
         assert_eq!(tokens, 4);
@@ -316,5 +366,35 @@ mod tests {
         assert_eq!(estimate_tokens(5), 2);
         assert_eq!(estimate_tokens(0), 0);
         assert_eq!(estimate_tokens(8), 2);
+    }
+
+    #[test]
+    fn production_answer_object_is_parsed_with_citations() {
+        let parsed: QueryResponse = serde_json::from_value(serde_json::json!({
+            "hits": [],
+            "answer": {"text": "Use port 49374.", "citations": ["rules/server.md"]}
+        }))
+        .unwrap();
+        let answer = parsed.answer.unwrap();
+        assert_eq!(answer.text, "Use port 49374.");
+        assert_eq!(answer.citations, ["rules/server.md"]);
+    }
+
+    #[test]
+    fn vector_activity_comes_from_the_stream_list_even_without_hits() {
+        for (response, expected) in [
+            (
+                r#"{"hits":[],"streams_active":["fts","entity","vector"]}"#,
+                Some(true),
+            ),
+            (
+                r#"{"hits":[],"streams_active":["fts","entity"]}"#,
+                Some(false),
+            ),
+            (r#"{"hits":[]}"#, None),
+        ] {
+            let response: QueryResponse = serde_json::from_str(response).unwrap();
+            assert_eq!(response.vector_stream_active(), expected);
+        }
     }
 }

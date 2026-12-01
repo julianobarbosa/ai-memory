@@ -21,7 +21,7 @@ use crate::cli::{
 };
 use crate::commands::{install_instructions, project_registry};
 use crate::config::{Config, DEFAULT_WORKSPACE};
-use crate::http_client::{ServerEndpoint, get_json};
+use crate::http_client::ServerEndpoint;
 
 const PROJECT_MARKERS: [&str; 12] = [
     ".git",
@@ -48,14 +48,22 @@ const SKIPPED_DIRS: [&str; 8] = [
     "__pycache__",
 ];
 const MAX_SCAN_ENTRIES: usize = 4096;
-const NEW_PROJECT_LABEL: &str = "+ New project";
 
-#[derive(Debug, Clone, Deserialize)]
-struct ProjectRow {
-    workspace_name: String,
-    project_name: String,
-    page_count: u64,
-    last_updated: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ProjectRow {
+    /// Workspace id, when the server sent one. `Option` so an older server
+    /// that predates these fields still deserializes (they are additive on
+    /// the wire). (#1208)
+    #[serde(default)]
+    pub(crate) workspace_id: Option<String>,
+    pub(crate) workspace_name: String,
+    /// Project id, the ambiguous-name escape hatch an operator can pass to
+    /// `--project-id` on the destructive admin commands. (#1208)
+    #[serde(default)]
+    pub(crate) project_id: Option<String>,
+    pub(crate) project_name: String,
+    pub(crate) page_count: u64,
+    pub(crate) last_updated: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +110,7 @@ impl Candidate {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Choice {
     pub(super) label: String,
     pub(super) detail: String,
@@ -127,14 +136,20 @@ struct JsonOutput {
 
 /// Pick a local checkout and harness, then delegate to managed `run`.
 pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
+    let i18n = &config.i18n;
     if args.json && (args.yolo || args.true_yolo || args.fresh || !args.native_args.is_empty()) {
-        bail!("--json only lists launch options; do not combine it with launch arguments");
+        bail!(
+            "{}",
+            i18n.text(
+                "cli-show-json-only-lists-launch-options-do-not-combine-it-with-launch-arguments"
+            )
+        );
     }
     let root = std::env::current_dir()
-        .context("reading the current directory")?
+        .context(i18n.text("cli-profile-reading-the-current-directory"))?
         .canonicalize()
-        .context("canonicalizing the current directory")?;
-    let endpoint = ServerEndpoint::from_config_resolving_auth(config).await;
+        .context(i18n.text("cli-show-canonicalizing-the-current-directory"))?;
+    let endpoint = ServerEndpoint::for_checkout(config).await?;
     let candidates = collect_candidates(
         config,
         &endpoint,
@@ -143,7 +158,7 @@ pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
         !args.no_scan,
     )
     .await;
-    let harnesses = available_harnesses();
+    let harnesses = available_harnesses(config);
 
     if args.json {
         print_json(&endpoint, &candidates, &harnesses)?;
@@ -151,33 +166,40 @@ pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!(
-            "`ai-memory show` needs a terminal; use `ai-memory show --json` to list choices in scripts"
-        );
+            "{}", i18n.text("cli-show-ai-memory-show-needs-a-terminal-use-ai-memory-show-json-to-list-choices-in-s"));
     }
     if harnesses.is_empty() {
         bail!(
-            "no supported managed harness was found in PATH (looked for: {})",
-            RunHarnessChoice::value_variants()
-                .iter()
-                .map(|choice| harness_name(*choice))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "{}",
+            i18n.format(
+                "cli-show-no-supported-managed-harness-was-found-in-path-looked-for",
+                &[(
+                    "value0",
+                    RunHarnessChoice::value_variants()
+                        .iter()
+                        .map(|choice| harness_name(*choice))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                        .to_string()
+                )]
+            )
         );
     }
 
     let mut project_choices = vec![Choice {
-        label: NEW_PROJECT_LABEL.to_owned(),
-        detail: "create a directory and install its agent context".to_owned(),
+        label: i18n.text("cli-picker-new-project"),
+        detail: i18n.text("cli-picker-new-project-detail"),
     }];
     project_choices.extend(candidates.iter().map(|candidate| Choice {
         label: candidate.label(),
         detail: candidate.detail(),
     }));
-    let Some(project_index) = select("Project", &mut project_choices)? else {
+    let Some(project_index) = select(i18n, &i18n.text("cli-picker-project"), &mut project_choices)?
+    else {
         return Ok(0);
     };
     let new_project = if project_index == 0 {
-        let Some(name) = prompt_project_name(&root)? else {
+        let Some(name) = prompt_project_name(i18n, &root)? else {
             return Ok(0);
         };
         Some(name)
@@ -196,7 +218,11 @@ pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
         .as_deref()
         .map(terminal_text)
         .unwrap_or_else(|| project_choices[project_index].label.clone());
-    let Some(harness_index) = select(&format!("Agent | {project_label}"), &mut harness_choices)?
+    let Some(harness_index) = select(
+        i18n,
+        &i18n.one("cli-picker-agent-title", &project_label),
+        &mut harness_choices,
+    )?
     else {
         return Ok(0);
     };
@@ -204,7 +230,7 @@ pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
 
     let (target, workspace, project) = if let Some(name) = new_project {
         let workspace = args.workspace.as_deref().unwrap_or(DEFAULT_WORKSPACE);
-        let target = create_project(&root, &name, workspace, harness)?;
+        let target = create_project(i18n, &root, &name, workspace, harness, &config.runtime_env)?;
         (target, workspace.to_owned(), name)
     } else {
         let candidate = &candidates[project_index - 1];
@@ -219,21 +245,29 @@ pub async fn run(config: &Config, args: ShowArgs) -> Result<i32> {
     crate::commands::run::run_from(
         config,
         RunArgs {
+            project_id: None,
             workspace: Some(workspace),
             project: Some(project),
             workstream: None,
             new_workstream: None,
+            or_new: false,
             executable: None,
             yolo: args.yolo,
             true_yolo: args.true_yolo,
             jail: None,
             no_jail: false,
+            jail_map: Vec::new(),
+            jail_rw_map: Vec::new(),
             fresh: args.fresh,
             force_unlock: false,
             no_autowire: false,
+            no_exit_prompt: false,
+            require_server: false,
+            profile: None,
             env: Vec::new(),
             env_file: None,
             harness: Some(harness),
+            claude_wrapper: None,
             native_args: args.native_args,
         },
         &target,
@@ -248,16 +282,17 @@ async fn collect_candidates(
     workspace_filter: Option<&str>,
     scan: bool,
 ) -> Vec<Candidate> {
-    let query = workspace_filter
-        .filter(|value| !value.is_empty())
-        .map_or_else(Vec::new, |workspace| vec![("workspace", workspace)]);
-    let rows: Option<Vec<ProjectRow>> = match get_json(endpoint, "/api/v1/projects", &query).await {
+    let i18n = &config.i18n;
+    let rows: Option<Vec<ProjectRow>> = match crate::commands::list_projects::fetch_project_rows(
+        endpoint,
+        workspace_filter,
+    )
+    .await
+    {
         Ok(rows) => Some(rows),
         Err(error) => {
             eprintln!(
-                "ai-memory: server project listing unavailable ({}); using client-local links and scan results",
-                terminal_text(&format!("{error:#}"))
-            );
+                "{}", i18n.format("cli-show-ai-memory-server-project-listing-unavailable-using-client-local-links-and-sc", &[("value0", terminal_text(&format!("{error:#}")).to_string())]));
             None
         }
     };
@@ -272,8 +307,11 @@ async fn collect_candidates(
         Ok(links) => links,
         Err(error) => {
             eprintln!(
-                "ai-memory: client project registry unavailable ({}); using scan results",
-                terminal_text(&format!("{error:#}"))
+                "{}",
+                i18n.format(
+                    "cli-show-ai-memory-client-project-registry-unavailable-using-scan-results",
+                    &[("value0", terminal_text(&format!("{error:#}")).to_string())]
+                )
             );
             Vec::new()
         }
@@ -296,10 +334,15 @@ async fn collect_candidates(
             Err(error) => {
                 if stale_warnings < 3 {
                     eprintln!(
-                        "ai-memory: ignored stale client project link {}/{} ({})",
-                        terminal_text(&link.workspace),
-                        terminal_text(&link.project),
-                        terminal_text(&format!("{error:#}"))
+                        "{}",
+                        i18n.format(
+                            "cli-show-ai-memory-ignored-stale-client-project-link",
+                            &[
+                                ("value0", terminal_text(&link.workspace).to_string()),
+                                ("value1", terminal_text(&link.project).to_string()),
+                                ("value2", terminal_text(&format!("{error:#}")).to_string())
+                            ]
+                        )
                     );
                 }
                 stale_warnings += 1;
@@ -321,8 +364,11 @@ async fn collect_candidates(
     }
     if stale_warnings > 3 {
         eprintln!(
-            "ai-memory: ignored {} additional stale client project links",
-            stale_warnings - 3
+            "{}",
+            i18n.format(
+                "cli-show-ai-memory-ignored-additional-stale-client-project-links",
+                &[("value0", format!("{}", stale_warnings - 3))]
+            )
         );
     }
 
@@ -421,11 +467,13 @@ fn print_json(
     Ok(())
 }
 
-pub(super) fn available_harnesses() -> Vec<RunHarnessChoice> {
+pub(super) fn available_harnesses(config: &Config) -> Vec<RunHarnessChoice> {
+    let child_env = crate::commands::run::EffectiveChildEnv::from_runtime(&config.runtime_env);
+    let search = child_env.executable_search();
     RunHarnessChoice::value_variants()
         .iter()
         .copied()
-        .filter(|choice| crate::commands::run::harness_available(*choice))
+        .filter(|choice| crate::commands::run::harness_available(*choice, search))
         .collect()
 }
 
@@ -451,16 +499,12 @@ pub(super) fn validate_registered_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn revalidate_candidate(config: &Config, candidate: &Candidate) -> Result<PathBuf> {
+    let i18n = &config.i18n;
     let path = validate_registered_path(&candidate.path)?;
     let (workspace, project) = super::resolve_scope_for_path(config, &path)?;
     if workspace != candidate.workspace || project != candidate.project {
         bail!(
-            "checkout scope changed after it was listed: expected {}/{}, found {}/{}; rerun `ai-memory show`",
-            terminal_text(&candidate.workspace),
-            terminal_text(&candidate.project),
-            terminal_text(&workspace),
-            terminal_text(&project)
-        );
+            "{}", i18n.format("cli-show-checkout-scope-changed-after-it-was-listed-expected-found-rerun-ai-memory-sh", &[("value0", terminal_text(&candidate.workspace).to_string()), ("value1", terminal_text(&candidate.project).to_string()), ("value2", terminal_text(&workspace).to_string()), ("value3", terminal_text(&project).to_string())]));
     }
     Ok(path)
 }
@@ -545,17 +589,20 @@ fn marker_body(workspace: &str, project: &str) -> String {
 }
 
 fn create_project(
+    i18n: &ai_memory_core::i18n::Localizer,
     parent: &Path,
     name: &str,
     workspace: &str,
     harness: RunHarnessChoice,
+    env: &crate::config::RuntimeEnv,
 ) -> Result<PathBuf> {
-    create_project_with_initializer(parent, name, workspace, |staging| {
-        install_context_files(harness, staging)
+    create_project_with_initializer(i18n, parent, name, workspace, |staging| {
+        install_context_files(i18n, harness, staging, env)
     })
 }
 
 fn create_project_with_initializer(
+    i18n: &ai_memory_core::i18n::Localizer,
     parent: &Path,
     name: &str,
     workspace: &str,
@@ -563,12 +610,17 @@ fn create_project_with_initializer(
 ) -> Result<PathBuf> {
     if !portable_component(name) {
         bail!(
-            "invalid project name {name:?}: use lowercase ASCII letters, digits, dot, dash, or underscore, starting with a letter or digit"
-        );
+            "{}", i18n.format("cli-show-invalid-project-name-name-use-lowercase-ascii-letters-digits-dot-dash-or-und", &[("value0", format!("{:?}", name))]));
     }
     let target = parent.join(name);
     if target.exists() {
-        bail!("project directory already exists: {}", target.display());
+        bail!(
+            "{}",
+            i18n.format(
+                "cli-show-project-directory-already-exists",
+                &[("value0", format!("{}", target.display()))]
+            )
+        );
     }
     let staging = tempfile::Builder::new()
         .prefix(".ai-memory-project-")
@@ -578,12 +630,15 @@ fn create_project_with_initializer(
         &staging.path().join(".ai-memory.toml"),
         marker_body(workspace, name).as_bytes(),
     )
-    .context("writing the staged project marker")?;
+    .context(i18n.text("cli-show-writing-the-staged-project-marker"))?;
     initialize(staging.path())?;
     if target.exists() {
         bail!(
-            "project directory appeared while it was being prepared: {}",
-            target.display()
+            "{}",
+            i18n.format(
+                "cli-show-project-directory-appeared-while-it-was-being-prepared",
+                &[("value0", format!("{}", target.display()))]
+            )
         );
     }
     std::fs::rename(staging.path(), &target)
@@ -591,11 +646,22 @@ fn create_project_with_initializer(
     let target = target
         .canonicalize()
         .with_context(|| format!("canonicalizing new project {}", target.display()))?;
-    println!("created {}", target.display());
+    println!(
+        "{}",
+        i18n.format(
+            "cli-show-created",
+            &[("value0", format!("{}", target.display()))]
+        )
+    );
     Ok(target)
 }
 
-fn install_context_files(harness: RunHarnessChoice, path: &Path) -> Result<()> {
+fn install_context_files(
+    i18n: &ai_memory_core::i18n::Localizer,
+    harness: RunHarnessChoice,
+    path: &Path,
+    env: &crate::config::RuntimeEnv,
+) -> Result<()> {
     let (instruction, agent, skill_root) = match harness {
         RunHarnessChoice::Claude => (
             "CLAUDE.md",
@@ -608,16 +674,20 @@ fn install_context_files(harness: RunHarnessChoice, path: &Path) -> Result<()> {
             path.join(".agents/skills"),
         ),
     };
-    install_instructions::run_quiet(InstallInstructionsArgs {
-        target: Some(path.join(instruction)),
-        print: false,
-        no_skills: false,
-        compact: false,
-        skills_scope: None,
-        skills_agent: Some(agent),
-        skills_target_dir: Some(skill_root),
-        skills_force: false,
-    })
+    install_instructions::run_quiet(
+        i18n,
+        InstallInstructionsArgs {
+            target: Some(path.join(instruction)),
+            print: false,
+            no_skills: false,
+            compact: false,
+            skills_scope: None,
+            skills_agent: Some(agent),
+            skills_target_dir: Some(skill_root),
+            skills_force: false,
+        },
+        env,
+    )
 }
 
 fn humanize_age(timestamp: Option<&str>) -> String {
@@ -636,10 +706,34 @@ pub(super) fn harness_name(harness: RunHarnessChoice) -> String {
         .map_or_else(|| "unknown".to_owned(), |value| value.get_name().to_owned())
 }
 
-pub(super) fn terminal_text(text: &str) -> String {
+pub(crate) fn terminal_text(text: &str) -> String {
+    terminal_body(text).replace(['\n', '\t'], "?")
+}
+
+/// Keep document line breaks and indentation while sanitizing terminal controls.
+pub(crate) fn terminal_body(text: &str) -> String {
     text.chars()
         .map(|character| {
-            if character.is_control() {
+            // Control, direction-override and invisible-format characters all
+            // let a value the CLI only quotes reach the terminal as a
+            // sequence the operator did not read: C0/C1 controls and DEL
+            // (`is_control`), bidi embeddings/overrides/isolates plus the
+            // direction marks, and the zero-width space/word-joiner/BOM
+            // family (#2000). The zero-width joiner and non-joiner (U+200C,
+            // U+200D) stay: emoji sequences and Persian or Indic text need
+            // them, and page bodies and titles print through here.
+            if (character.is_control() && !matches!(character, '\n' | '\t'))
+                || matches!(
+                    character,
+                    '\u{061c}'
+                        | '\u{200b}'
+                        | '\u{200e}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+            {
                 '?'
             } else {
                 character
@@ -665,27 +759,82 @@ pub(super) enum HorizontalDirection {
 
 type HorizontalHandler<'a> = &'a mut dyn FnMut(usize, HorizontalDirection, &mut Choice);
 
-pub(super) fn select(title: &str, choices: &mut [Choice]) -> Result<Option<usize>> {
-    select_inner(title, choices, None, None)
+pub(super) fn select(
+    i18n: &ai_memory_core::i18n::Localizer,
+    title: &str,
+    choices: &mut [Choice],
+) -> Result<Option<usize>> {
+    select_inner(i18n, title, choices, None, None, None)
 }
 
 pub(super) fn select_with_horizontal(
+    i18n: &ai_memory_core::i18n::Localizer,
     title: &str,
     choices: &mut [Choice],
     horizontal_hint: &str,
+    initial_search: Option<&str>,
     on_horizontal: &mut dyn FnMut(usize, HorizontalDirection, &mut Choice),
 ) -> Result<Option<usize>> {
-    select_inner(title, choices, Some(horizontal_hint), Some(on_horizontal))
+    select_inner(
+        i18n,
+        title,
+        choices,
+        Some(horizontal_hint),
+        Some(on_horizontal),
+        Some(initial_search.unwrap_or_default()),
+    )
+}
+
+#[derive(Default)]
+struct PickerSearch {
+    query: String,
+}
+
+impl PickerSearch {
+    fn indices(&self, choices: &[Choice]) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        choices
+            .iter()
+            .enumerate()
+            .filter_map(|(index, choice)| {
+                choice
+                    .label
+                    .to_lowercase()
+                    .contains(&query)
+                    .then_some(index)
+            })
+            .collect()
+    }
+
+    fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        match code {
+            KeyCode::Esc if !self.query.is_empty() => self.query.clear(),
+            KeyCode::Backspace => {
+                self.query.pop();
+            }
+            KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => self.query.clear(),
+            KeyCode::Char(character)
+                if !character.is_control()
+                    && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.query.push(character)
+            }
+            _ => return false,
+        }
+        true
+    }
 }
 
 fn select_inner(
+    i18n: &ai_memory_core::i18n::Localizer,
     title: &str,
     choices: &mut [Choice],
     horizontal_hint: Option<&str>,
     mut on_horizontal: Option<HorizontalHandler<'_>>,
+    initial_search: Option<&str>,
 ) -> Result<Option<usize>> {
     if choices.is_empty() {
-        bail!("nothing to choose from");
+        bail!("{}", i18n.text("cli-picker-empty"));
     }
     terminal::enable_raw_mode().context("entering raw mode")?;
     let _guard = TerminalGuard;
@@ -697,14 +846,45 @@ fn select_inner(
     let mut selected = 0usize;
     let mut offset = 0usize;
     let mut drawn = 0u16;
+    let mut search = PickerSearch {
+        query: initial_search.unwrap_or_default().to_owned(),
+    };
     loop {
+        let indices = search.indices(choices);
+        let visible = if indices.is_empty() {
+            vec![Choice {
+                label: i18n.text("cli-picker-no-match"),
+                detail: String::new(),
+            }]
+        } else {
+            indices
+                .iter()
+                .map(|index| choices[*index].clone())
+                .collect::<Vec<_>>()
+        };
+        selected = selected.min(visible.len() - 1);
+        let title = if initial_search.is_some() {
+            i18n.format(
+                "cli-picker-search-title",
+                &[
+                    ("title", title.to_owned()),
+                    ("matching", indices.len().to_string()),
+                    ("total", choices.len().to_string()),
+                    ("query", search.query.clone()),
+                ],
+            )
+        } else {
+            title.to_owned()
+        };
         drawn = draw(
-            title,
-            choices,
+            i18n,
+            &title,
+            &visible,
             selected,
             &mut offset,
             drawn,
             horizontal_hint,
+            initial_search.is_some(),
         )?;
         let Event::Key(KeyEvent {
             code,
@@ -715,26 +895,48 @@ fn select_inner(
         else {
             continue;
         };
+        if initial_search.is_some() {
+            let previous_query = search.query.clone();
+            if search.handle_key(code, modifiers) {
+                if search.query != previous_query {
+                    selected = 0;
+                    offset = 0;
+                }
+                continue;
+            }
+        }
+        // The resume picker reserves every printable character for search,
+        // including the other pickers' j/k/q shortcuts. Ctrl-C still cancels.
+        if initial_search.is_some()
+            && matches!(code, KeyCode::Char(_))
+            && !(code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL))
+        {
+            continue;
+        }
         if let Some(direction) = horizontal_direction(&code) {
-            if let Some(callback) = on_horizontal.as_mut() {
-                callback(selected, direction, &mut choices[selected]);
+            if let Some(callback) = on_horizontal.as_mut()
+                && let Some(&index) = indices.get(selected)
+            {
+                callback(index, direction, &mut choices[index]);
             }
             continue;
         }
         match code {
             KeyCode::Up | KeyCode::Char('k') => {
-                selected = selected.checked_sub(1).unwrap_or(choices.len() - 1);
+                selected = selected.checked_sub(1).unwrap_or(visible.len() - 1);
             }
-            KeyCode::Down | KeyCode::Char('j') => selected = (selected + 1) % choices.len(),
+            KeyCode::Down | KeyCode::Char('j') => selected = (selected + 1) % visible.len(),
             KeyCode::Home => selected = 0,
-            KeyCode::End => selected = choices.len() - 1,
+            KeyCode::End => selected = visible.len() - 1,
             KeyCode::PageUp => selected = selected.saturating_sub(viewport_rows()),
             KeyCode::PageDown => {
-                selected = (selected + viewport_rows()).min(choices.len() - 1);
+                selected = (selected + viewport_rows()).min(visible.len() - 1);
             }
             KeyCode::Enter => {
-                clear(drawn)?;
-                return Ok(Some(selected));
+                if let Some(&index) = indices.get(selected) {
+                    clear(drawn)?;
+                    return Ok(Some(index));
+                }
             }
             KeyCode::Esc | KeyCode::Char('q') => {
                 clear(drawn)?;
@@ -757,7 +959,10 @@ fn horizontal_direction(code: &KeyCode) -> Option<HorizontalDirection> {
     }
 }
 
-fn prompt_project_name(parent: &Path) -> Result<Option<String>> {
+fn prompt_project_name(
+    i18n: &ai_memory_core::i18n::Localizer,
+    parent: &Path,
+) -> Result<Option<String>> {
     terminal::enable_raw_mode().context("entering raw mode")?;
     let _guard = TerminalGuard;
     execute!(std::io::stdout(), cursor::Hide)?;
@@ -769,7 +974,13 @@ fn prompt_project_name(parent: &Path) -> Result<Option<String>> {
     let mut problem = None;
     let mut drawn = 0u16;
     loop {
-        drawn = draw_prompt("New project name", &name, problem.as_deref(), drawn)?;
+        drawn = draw_prompt(
+            i18n,
+            &i18n.text("cli-picker-project-name"),
+            &name,
+            problem.as_deref(),
+            drawn,
+        )?;
         let Event::Key(KeyEvent {
             code,
             modifiers,
@@ -793,7 +1004,7 @@ fn prompt_project_name(parent: &Path) -> Result<Option<String>> {
                 problem = None;
             }
             KeyCode::Enter => {
-                problem = rejection(parent, &name);
+                problem = rejection(i18n, parent, &name);
                 if problem.is_none() {
                     clear(drawn)?;
                     return Ok(Some(name));
@@ -808,20 +1019,26 @@ fn prompt_project_name(parent: &Path) -> Result<Option<String>> {
     }
 }
 
-fn rejection(parent: &Path, name: &str) -> Option<String> {
+fn rejection(i18n: &ai_memory_core::i18n::Localizer, parent: &Path, name: &str) -> Option<String> {
     if name.is_empty() {
-        return Some("type a name".to_owned());
+        return Some(i18n.text("cli-picker-name-required"));
     }
     if !portable_component(name) {
-        return Some("use lowercase letters, digits, dot, dash, or underscore".to_owned());
+        return Some(i18n.text("cli-picker-name-policy"));
     }
     if parent.join(name).exists() {
-        return Some(format!("{name} already exists here"));
+        return Some(i18n.one("cli-picker-name-exists", name));
     }
     None
 }
 
-fn draw_prompt(title: &str, name: &str, problem: Option<&str>, previous: u16) -> Result<u16> {
+fn draw_prompt(
+    i18n: &ai_memory_core::i18n::Localizer,
+    title: &str,
+    name: &str,
+    problem: Option<&str>,
+    previous: u16,
+) -> Result<u16> {
     let (columns, _) = terminal::size().unwrap_or((80, 24));
     let width = usize::from(columns.max(20)).saturating_sub(1);
     let mut out = std::io::stdout();
@@ -845,7 +1062,7 @@ fn draw_prompt(title: &str, name: &str, problem: Option<&str>, previous: u16) ->
     )?;
     let footer = problem
         .map(|problem| format!("  {}", terminal_text(problem)))
-        .unwrap_or_else(|| "  enter create | esc cancel".to_owned());
+        .unwrap_or_else(|| i18n.text("cli-picker-create-hint"));
     let footer = truncate(&footer, width);
     if problem.is_some() {
         write!(out, "{}\r\n", footer.as_str().red())?;
@@ -886,13 +1103,16 @@ fn truncate(text: &str, width: usize) -> String {
     output
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
+    i18n: &ai_memory_core::i18n::Localizer,
     title: &str,
     choices: &[Choice],
     selected: usize,
     offset: &mut usize,
     previous: u16,
     horizontal_hint: Option<&str>,
+    searchable: bool,
 ) -> Result<u16> {
     let (columns, _) = terminal::size().unwrap_or((80, 24));
     let width = usize::from(columns.max(20)).saturating_sub(1);
@@ -936,14 +1156,19 @@ fn draw(
     let horizontal_hint = horizontal_hint
         .map(|hint| format!(" | {hint}"))
         .unwrap_or_default();
-    let hint = if choices.len() > viewport {
-        format!(
-            "  up/down move{horizontal_hint} | pgup/pgdn page | enter select | esc cancel [{}/{}]",
-            selected + 1,
-            choices.len()
+    let hint = if searchable {
+        i18n.text("cli-picker-search-hint")
+    } else if choices.len() > viewport {
+        i18n.format(
+            "cli-picker-paged-hint",
+            &[
+                ("horizontal", horizontal_hint.clone()),
+                ("selected", (selected + 1).to_string()),
+                ("total", choices.len().to_string()),
+            ],
         )
     } else {
-        format!("  up/down move{horizontal_hint} | enter select | esc cancel")
+        i18n.one("cli-picker-basic-hint", &horizontal_hint)
     };
     write!(out, "{}\r\n", truncate(&hint, width).dark_grey())?;
     out.flush()?;
@@ -966,6 +1191,66 @@ fn clear(drawn: u16) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn search_matches_names_case_insensitively_and_keeps_original_indices() {
+        let choices = ["one", "Fix CHECKOUT", "three", "checkout search"].map(|label| Choice {
+            label: label.into(),
+            detail: "unrelated detail".into(),
+        });
+        let mut search = PickerSearch {
+            query: "checkout".into(),
+        };
+        assert_eq!(search.indices(&choices), [1, 3]);
+        search.query = "missing".into();
+        assert!(search.indices(&choices).is_empty());
+        search.query.clear();
+        assert_eq!(search.indices(&choices), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn typing_searches_immediately_including_navigation_letters() {
+        let mut search = PickerSearch::default();
+        for character in "qjké".chars() {
+            assert!(search.handle_key(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        assert_eq!(search.query, "qjké");
+        assert!(search.handle_key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(search.query, "qjk");
+        assert!(search.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(search.query.is_empty());
+        assert!(search.handle_key(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!search.handle_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(search.query, "q");
+        assert!(search.handle_key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(search.query.is_empty());
+        assert!(!search.handle_key(KeyCode::Esc, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn search_does_not_consume_selection_arrows_or_cancel_shortcuts() {
+        let mut search = PickerSearch {
+            query: "auth".into(),
+        };
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Enter,
+        ] {
+            assert!(!search.handle_key(code, KeyModifiers::NONE));
+        }
+        assert!(!search.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!search.handle_key(KeyCode::Char('q'), KeyModifiers::ALT));
+        assert_eq!(search.query, "auth");
+        assert!(search.handle_key(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert_eq!(search.query, "auth/");
+    }
+
     fn config_at(path: &Path) -> Config {
         Config {
             data_dir: path.to_path_buf(),
@@ -983,6 +1268,39 @@ mod tests {
     #[test]
     fn terminal_text_removes_control_sequences() {
         assert_eq!(terminal_text("safe\n\u{1b}[31mname\r"), "safe??[31mname?");
+    }
+
+    #[test]
+    fn terminal_text_neutralizes_unicode_direction_and_line_controls() {
+        assert_eq!(
+            terminal_text(
+                "café\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{2028}\u{2029}end"
+            ),
+            "café???????????end"
+        );
+    }
+
+    #[test]
+    fn terminal_text_neutralizes_mid_direction_marks_and_zero_width_characters() {
+        assert_eq!(
+            terminal_text("caf\u{200e}\u{200f}\u{61c}\u{200b}\u{2060}\u{2064}\u{feff}é"),
+            "caf???????é"
+        );
+    }
+
+    /// The joiners are part of legitimate text: a ZWJ emoji sequence and a
+    /// Persian word written with a ZWNJ print unchanged, in a quoted value and
+    /// in a page body alike.
+    #[test]
+    fn terminal_text_keeps_the_joiners_that_emoji_and_scripts_need() {
+        for text in [
+            "\u{1f469}\u{200d}\u{1f4bb} notas",
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+            "ação · 日本語 · ~/Projetos/café",
+        ] {
+            assert_eq!(terminal_text(text), text);
+            assert_eq!(terminal_body(text), text);
+        }
     }
 
     #[test]
@@ -1030,9 +1348,13 @@ mod tests {
     #[test]
     fn failed_project_initialization_rolls_back_the_staging_directory() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let result = create_project_with_initializer(tmp.path(), "app", "default", |_path| {
-            bail!("synthetic failure")
-        });
+        let result = create_project_with_initializer(
+            &ai_memory_core::i18n::Localizer::default(),
+            tmp.path(),
+            "app",
+            "default",
+            |_path| bail!("synthetic failure"),
+        );
 
         assert!(result.is_err());
         assert!(!tmp.path().join("app").exists());
@@ -1048,11 +1370,17 @@ mod tests {
     #[test]
     fn created_project_is_published_only_after_initialization() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let path = create_project_with_initializer(tmp.path(), "app", "default", |staging| {
-            assert!(!tmp.path().join("app").exists());
-            std::fs::write(staging.join("AGENTS.md"), b"ready")?;
-            Ok(())
-        })
+        let path = create_project_with_initializer(
+            &ai_memory_core::i18n::Localizer::default(),
+            tmp.path(),
+            "app",
+            "default",
+            |staging| {
+                assert!(!tmp.path().join("app").exists());
+                std::fs::write(staging.join("AGENTS.md"), b"ready")?;
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert_eq!(std::fs::read(path.join("AGENTS.md")).unwrap(), b"ready");
@@ -1064,9 +1392,14 @@ mod tests {
     #[test]
     fn marker_encoding_preserves_an_existing_nonportable_workspace_name() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let path =
-            create_project_with_initializer(tmp.path(), "app", "Team \"One\"", |_staging| Ok(()))
-                .unwrap();
+        let path = create_project_with_initializer(
+            &ai_memory_core::i18n::Localizer::default(),
+            tmp.path(),
+            "app",
+            "Team \"One\"",
+            |_staging| Ok(()),
+        )
+        .unwrap();
 
         let marker = std::fs::read_to_string(path.join(".ai-memory.toml")).unwrap();
         let document = marker.parse::<toml_edit::DocumentMut>().unwrap();

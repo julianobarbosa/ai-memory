@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+
+{% block title %}{{ i18n.text("web-session-agent") }} {{ session_id }} {{ i18n.text("web-ai-memory") }}{% endblock %}
+
+{% block header_search %}{% include "_header_search_scoped.html" %}{% endblock %}
+
+{% block content %}
+<nav aria-label="{{ i18n.text("web-breadcrumb") }}" class="breadcrumbs">
+  <a href="." class="hover:text-green">{{ i18n.text("web-home") }}</a>
+  <span aria-hidden="true">/</span>
+  <a href="{{ project_href }}" class="hover:text-green">{{ workspace }}/{{ project }}</a>
+  <span aria-hidden="true">/</span>
+  <span aria-current="page" class="text-text font-mono text-xs truncate max-w-xs">{{ i18n.text("web-session") }} {{ session_id }}</span>
+</nav>
+
+<p class="section-note"><a href="{{ project_href }}/agents/{{ agent_kind }}">{{ i18n.one("web-session-all-agent-sessions", agent_kind) }}</a> · <a href="{{ retrievals_href }}">{{ i18n.text("web-retrievals") }}</a></p>
+<h1 class="text-3xl font-semibold text-text mb-1">{{ i18n.text("web-session-timeline") }}</h1>
+<p class="mb-1 text-sm text-muted">
+  <span class="badge">{{ agent_kind }}</span>
+  {{ i18n.text("web-started-session") }} <span title="{{ started_at }}">{{ started_at }}</span>{% if ended_at != "" %}{{ i18n.text("web-ended-session") }} <span title="{{ ended_at }}">{{ ended_at }}</span>{% else %}{{ i18n.text("web-still-open") }}{% endif %}
+</p>
+<p class="mb-6 text-xs text-muted">
+  {{ i18n.text("web-captured-observations-in-order-they-were-sanitized-when-captured-and-are-shown-as-pla") }}
+  {% if elided_other_scope > 0 %}{{ i18n.text("web-this-session-also-left") }} {{ elided_other_scope }} {{ i18n.count("web-count-observation", elided_other_scope) }} {{ i18n.text("web-in-another-project-not-shown-here") }}{% endif %}
+</p>
+
+{% include "_usage_panel.html" %}
+
+<nav id="scrubber" aria-label="{{ i18n.text("web-session-scrubber") }}" data-total="{{ total }}" data-limit="{{ limit }}" data-start="{{ shown_start }}"
+     class="sticky top-[4.5rem] z-10 mb-6 flex flex-wrap items-center gap-3 rounded border border-line bg-surface px-3 py-2 text-sm">
+  {% if first_href != "" %}<a href="{{ first_href }}" class="text-green" rel="first">{{ i18n.text("web-first") }}</a>{% else %}<span class="text-line">{{ i18n.text("web-first") }}</span>{% endif %}
+  {% if prev_href != "" %}<a href="{{ prev_href }}" class="text-green" rel="prev" data-scrub="prev">{{ i18n.text("web-prev") }}</a>{% else %}<span class="text-line">{{ i18n.text("web-prev") }}</span>{% endif %}
+  <span class="text-muted">{{ i18n.three("web-range-of-total", shown_start, shown_end, total) }}</span>
+  {% if next_href != "" %}<a href="{{ next_href }}" class="text-green" rel="next" data-scrub="next">{{ i18n.text("web-next-session") }}</a>{% else %}<span class="text-line">{{ i18n.text("web-next-session") }}</span>{% endif %}
+  {% if last_href != "" %}<a href="{{ last_href }}" class="text-green" rel="last">{{ i18n.text("web-last") }}</a>{% else %}<span class="text-line">{{ i18n.text("web-last") }}</span>{% endif %}
+  <form action="{{ session_href }}" method="get" class="flex items-center gap-2 ml-auto">
+    <input type="hidden" name="limit" value="{{ limit }}">
+    <label for="scrub-at" class="text-muted">{{ i18n.text("web-jump-to") }}</label>
+    <input id="scrub-range" type="range" min="1" max="{{ total }}" value="{{ jump_value }}" hidden aria-label="{{ i18n.text("web-scrub-through-the-session") }}" class="w-32 sm:w-48">
+    <input id="scrub-at" name="at" type="number" min="1" max="{{ total }}" value="{{ jump_value }}"
+           class="field-control w-20">
+    <button type="submit" class="secondary-button">{{ i18n.text("web-go") }}</button>
+  </form>
+</nav>
+
+{% if observations.is_empty() %}
+<p class="text-sm text-muted">{{ i18n.text("web-no-observations-on-this-page") }}</p>
+{% else %}
+<ol class="space-y-4">
+  {% for obs in observations %}
+  <li id="obs-{{ obs.position }}" data-position="{{ obs.position }}" tabindex="-1"
+      class="observation-item rounded border border-line bg-surface p-3">
+    <div class="flex flex-wrap items-center gap-2 mb-2 text-xs text-muted">
+      <a href="{{ session_href }}?at={{ obs.position }}&amp;limit={{ limit }}#obs-{{ obs.position }}" class="font-mono text-muted hover:text-green">#{{ obs.position }}</a>
+      <span class="badge">{{ obs.kind }}</span>
+      <span class="font-medium text-text">{{ obs.title }}</span>
+      <span class="ml-auto whitespace-nowrap" title="{{ obs.created_at }}">{{ obs.created_relative }}</span>
+    </div>
+    <pre class="whitespace-pre-wrap break-words text-xs font-mono text-text">{{ obs.body }}</pre>
+  </li>
+  {% endfor %}
+</ol>
+{% endif %}
+
+<script>
+// Progressive enhancement only: the links and the jump form above work
+// without it. Adds a range slider bound to the jump field and j/k (or the
+// arrow keys) to step one observation at a time, crossing page edges.
+(function () {
+  var nav = document.getElementById("scrubber");
+  if (!nav) return;
+  var range = document.getElementById("scrub-range");
+  var at = document.getElementById("scrub-at");
+  var total = parseInt(nav.getAttribute("data-total"), 10) || 0;
+  if (range && at && total > 1) {
+    range.hidden = false;
+    range.addEventListener("input", function () { at.value = range.value; });
+    range.addEventListener("change", function () { at.form.submit(); });
+    at.addEventListener("input", function () { range.value = at.value; });
+  }
+  var items = Array.prototype.slice.call(document.querySelectorAll("li[data-position]"));
+  if (!items.length) return;
+  var current = -1;
+  var wanted = new URLSearchParams(location.search).get("at");
+  var hash = location.hash.replace("#obs-", "");
+  var target = parseInt(hash || wanted || "", 10);
+  if (target) {
+    current = items.findIndex(function (li) {
+      return parseInt(li.getAttribute("data-position"), 10) === target;
+    });
+    if (current >= 0) items[current].focus();
+  }
+  function show(i) {
+    current = i;
+    items[i].focus();
+    items[i].scrollIntoView({ block: "start" });
+    if (at) at.value = items[i].getAttribute("data-position");
+    if (range) range.value = at.value;
+  }
+  function follow(rel, position) {
+    var link = nav.querySelector('a[data-scrub="' + rel + '"]');
+    if (link) location.assign(link.getAttribute("href") + "#obs-" + position);
+  }
+  document.addEventListener("keydown", function (event) {
+    var tag = (event.target && event.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.metaKey || event.ctrlKey || event.altKey) return;
+    var first = parseInt(items[0].getAttribute("data-position"), 10);
+    var last = parseInt(items[items.length - 1].getAttribute("data-position"), 10);
+    if (event.key === "j" || event.key === "ArrowRight") {
+      event.preventDefault();
+      if (current < items.length - 1) show(current + 1); else follow("next", last + 1);
+    } else if (event.key === "k" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      if (current > 0) show(current - 1); else follow("prev", first - 1);
+    }
+  });
+})();
+</script>
+{% include "_dashboard_refresh.html" %}
+{% endblock %}

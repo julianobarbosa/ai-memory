@@ -29,6 +29,7 @@ struct ReclaimLedgerVersionsRequest {
 /// Returns an error when the server is unreachable or returns a non-2xx
 /// response.
 pub async fn run(config: &Config, args: ReclaimLedgerVersionsArgs) -> Result<()> {
+    let i18n = &config.i18n;
     let dry_run = !args.confirm;
 
     let endpoint = ServerEndpoint::from_config_resolving_auth(config).await;
@@ -51,24 +52,39 @@ pub async fn run(config: &Config, args: ReclaimLedgerVersionsArgs) -> Result<()>
     let dropped_latest = report["dropped_latest"].as_bool().unwrap_or(false);
     let compacted = report["compacted"].as_bool().unwrap_or(false);
 
-    if paths == 0 || rows == 0 {
+    if is_empty(paths, rows) {
         println!(
-            "No superseded ledger versions to reclaim. Nothing written by the \
-             pre-2.1.1 indexer is left in this store."
-        );
+            "{}", i18n.text("cli-reclaim-ledger-versions-no-superseded-ledger-versions-to-reclaim-nothing-written-by-the-pre-2-1-1-in"));
         return Ok(());
     }
 
     if dry_run {
         println!(
-            "Would delete {rows} superseded version(s) of the hook event ledger \
-             across {paths} ledger path(s), carrying {} of page body.",
-            human_bytes(body_bytes),
-        );
-        if dropped_latest {
-            println!("  --drop-latest: each ledger's live row would go too.");
+            "{}", i18n.format(if dropped_latest { "cli-reclaim-ledger-versions-would-delete-total" } else { "cli-reclaim-ledger-versions-would-delete-rows-superseded-version-s-of-the-hook-event-ledger-across-paths" }, &[("value0", format!("{}", rows)), ("value1", format!("{}", paths)), ("value2", human_bytes(body_bytes).to_string())]));
+        if let Some(latest) = report["latest_deleted"].as_u64().filter(|_| dropped_latest) {
+            println!(
+                "{}",
+                i18n.format(
+                    "cli-reclaim-ledger-versions-breakdown",
+                    &[
+                        ("value0", rows.saturating_sub(latest).to_string()),
+                        ("value1", latest.to_string())
+                    ]
+                )
+            );
         }
-        println!("Nothing was changed. To apply:");
+        if dropped_latest {
+            println!(
+                "{}",
+                i18n.text(
+                    "cli-reclaim-ledger-versions-drop-latest-each-ledger-s-live-row-would-go-too"
+                )
+            );
+        }
+        println!(
+            "{}",
+            i18n.text("cli-reclaim-ledger-versions-nothing-was-changed-to-apply")
+        );
         let mut flags = String::from("  ai-memory reclaim-ledger-versions --confirm");
         if args.drop_latest {
             flags.push_str(" --drop-latest");
@@ -81,25 +97,58 @@ pub async fn run(config: &Config, args: ReclaimLedgerVersionsArgs) -> Result<()>
     }
 
     println!(
-        "Deleted {rows} superseded ledger version(s) across {paths} ledger \
-         path(s), carrying {} of page body.",
-        human_bytes(body_bytes),
-    );
+        "{}", i18n.format(if dropped_latest { "cli-reclaim-ledger-versions-deleted-total" } else { "cli-reclaim-ledger-versions-deleted-rows-superseded-ledger-version-s-across-paths-ledger-path-s-carrying" }, &[("value0", format!("{}", rows)), ("value1", format!("{}", paths)), ("value2", human_bytes(body_bytes).to_string())]));
+    if let Some(latest) = report["latest_deleted"].as_u64().filter(|_| dropped_latest) {
+        println!(
+            "{}",
+            i18n.format(
+                "cli-reclaim-ledger-versions-breakdown",
+                &[
+                    ("value0", rows.saturating_sub(latest).to_string()),
+                    ("value1", latest.to_string())
+                ]
+            )
+        );
+    }
     if dropped_latest {
-        println!("  Each ledger's live row was dropped as well (--drop-latest).");
+        println!(
+            "{}",
+            i18n.text(
+                "cli-reclaim-ledger-versions-each-ledger-s-live-row-was-dropped-as-well-drop-latest"
+            )
+        );
     }
     if compacted {
         println!(
-            "Reclaimed {} ({} → {}).",
-            human_bytes(n("bytes_reclaimed")),
-            human_bytes(n("bytes_before")),
-            human_bytes(n("bytes_after")),
+            "{}",
+            i18n.format(
+                "cli-reclaim-ledger-versions-reclaimed",
+                &[
+                    ("value0", human_bytes(n("bytes_reclaimed")).to_string()),
+                    ("value1", human_bytes(n("bytes_before")).to_string()),
+                    ("value2", human_bytes(n("bytes_after")).to_string())
+                ]
+            )
         );
     } else {
         println!(
-            "The bytes are free pages now. Run `ai-memory compact --confirm` \
-             to return them to the filesystem."
-        );
+            "{}", i18n.text("cli-reclaim-ledger-versions-the-bytes-are-free-pages-now-run-ai-memory-compact-confirm-to-return-them-to"));
     }
     Ok(())
+}
+
+fn is_empty(_paths: u64, rows: u64) -> bool {
+    rows == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_empty;
+
+    #[test]
+    fn rows_determine_whether_the_report_is_empty() {
+        assert!(!is_empty(0, 1));
+        assert!(!is_empty(1, 1));
+        assert!(is_empty(1, 0));
+    }
 }

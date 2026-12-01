@@ -131,6 +131,59 @@ fn token_path(data_dir: &Path, name: &ProfileName) -> PathBuf {
     data_dir.join(TOKEN_DIR).join(name.as_str())
 }
 
+/// The name under `auth-tokens/` that holds this install's own root bearer
+/// once `init` or `auth enable` provisions one. It shares the profile layout
+/// and parsing rules, so `server add`, `server remove` and `auth enable`
+/// refuse to let a registered profile of the same name share the file.
+pub(crate) const ROOT_TOKEN_NAME: &str = "default";
+
+/// `[auth].bearer_token_file` as `init` and `auth enable` record it: relative,
+/// so it resolves against whichever path the data dir is mounted at.
+pub(crate) const ROOT_TOKEN_RELATIVE: &str = "auth-tokens/default";
+
+/// `<data_dir>/auth-tokens/default`.
+#[must_use]
+pub(crate) fn root_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(TOKEN_DIR).join(ROOT_TOKEN_NAME)
+}
+
+/// Write the root bearer to `path`: the token directory `0700`, the file
+/// `0600`, replaced atomically.
+///
+/// # Errors
+/// Propagates directory creation and write failures.
+pub(crate) fn store_root_token(path: &Path, token: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        crate::commands::path_util::create_private_dir(dir)
+            .context("cannot create the token directory")?;
+    }
+    write_private(path, &format!("{token}\n"))
+}
+
+/// Whether `servers.toml` registers a profile named [`ROOT_TOKEN_NAME`].
+///
+/// # Errors
+/// An unreadable or invalid registry, which cannot prove the name is free.
+pub(crate) fn root_token_name_is_registered(data_dir: &Path) -> Result<bool> {
+    let name = ProfileName(ROOT_TOKEN_NAME.to_owned());
+    Ok(load(data_dir)?.profiles.contains_key(&name))
+}
+
+/// Whether a registered profile would read the same file as the root bearer
+/// at `root_token`: a profile named `default` while the root bearer lives at
+/// `auth-tokens/default`. Its server would then be handed this install's root
+/// credential.
+pub(crate) fn profile_shares_root_token(
+    data_dir: &Path,
+    name: &ProfileName,
+    root_token: Option<&Path>,
+) -> bool {
+    root_token.is_some_and(|path| {
+        crate::marker::absolute_normalized(path)
+            == crate::marker::absolute_normalized(&token_path(data_dir, name))
+    })
+}
+
 /// Load `servers.toml`. A missing file is an empty registry; anything else
 /// that is not exactly the documented shape is an error, so a typo can only
 /// ever make routing refuse, never make it guess.
@@ -214,9 +267,12 @@ fn parse_profile(table: &dyn toml_edit::TableLike) -> Result<Profile> {
 /// slashes — rejected here rather than on every hook request.
 fn validate_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let parsed = reqwest::Url::parse(trimmed).with_context(|| format!("`{raw}` is not a URL"))?;
+    // A URL may carry `user:password@` userinfo; keep it out of the error text,
+    // which lands on stderr/stdout (GHSA-6pmr-q79m-87vp item 4).
+    let shown = crate::commands::render_shared::mask_url_userinfo(raw);
+    let parsed = reqwest::Url::parse(trimmed).with_context(|| format!("`{shown}` is not a URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
-        bail!("`{raw}` is not an http:// or https:// URL with a host");
+        bail!("`{shown}` is not an http:// or https:// URL with a host");
     }
     Ok(trimmed.to_owned())
 }
@@ -252,7 +308,9 @@ pub(crate) fn read_token(data_dir: &Path, name: &ProfileName) -> Option<String> 
 /// `marker_dir` is the directory of the marker that declared the key, in the
 /// same lexical namespace as the hook's cwd (see `marker::absolute_normalized`);
 /// `roots` are compared against it component-wise, so `~/work/team-b` admits
-/// `~/work/team-b/repo` but not `~/work/team-bb`.
+/// `~/work/team-b/repo` but not `~/work/team-bb`. A Windows root folds ASCII
+/// case, since the filesystem does and the cwd a harness reports can differ
+/// in case from the spelling the root was registered with.
 pub(crate) fn resolve(
     data_dir: &Path,
     raw_name: &str,
@@ -275,12 +333,71 @@ pub(crate) fn resolve(
             .roots
             .iter()
             .filter_map(|root| expand_root(root, home))
-            .any(|root| marker_dir.starts_with(&root));
+            .any(|root| crate::marker::path_contains(&root, &marker_dir));
         if !admitted {
             return Err(Rejection::OutsideRoots);
         }
     }
     with_token(data_dir, name, profile)
+}
+
+/// Which server a checkout's events and commands go to (#992, #2016).
+#[derive(Debug)]
+pub(crate) enum Route {
+    /// No marker selects a server: the install's own server (the hook's
+    /// install-time `--server-url`, a command's config), exactly as before
+    /// profiles existed.
+    InstallDefault,
+    /// The marker's profile resolved; its URL and token replace the install's.
+    Profile(ResolvedServer),
+    /// The marker selects a profile that did not resolve. Nothing is sent.
+    Rejected {
+        /// The selected name, when it is a valid one (safe to print).
+        name: Option<ProfileName>,
+        reason: Rejection,
+    },
+}
+
+impl Route {
+    pub(crate) fn profile_name(&self) -> Option<&ProfileName> {
+        match self {
+            Self::InstallDefault => None,
+            Self::Profile(resolved) => Some(&resolved.name),
+            Self::Rejected { name, .. } => name.as_ref(),
+        }
+    }
+
+    /// Label for `--check-capture`. Never a URL, path, or token.
+    pub(crate) fn resolution(&self) -> &'static str {
+        match self {
+            Self::InstallDefault => "install-default",
+            Self::Profile(_) => "marker",
+            Self::Rejected { reason, .. } => reason.as_str(),
+        }
+    }
+}
+
+/// The route for work done in `cwd`: the nearest marker on the walk that
+/// declares `server` decides, through [`resolve`]. Hooks route each event
+/// with it and checkout-scoped commands their requests, so both reach the
+/// same server for the same directory.
+pub(crate) fn route_for_cwd(data_dir: &Path, cwd: &str, home: Option<&Path>) -> Route {
+    let Some(selection) = crate::marker::find_server_selection(cwd, home) else {
+        return Route::InstallDefault;
+    };
+    let Some(raw_name) = selection.name else {
+        return Route::Rejected {
+            name: None,
+            reason: Rejection::UnreadableMarker,
+        };
+    };
+    match resolve(data_dir, &raw_name, &selection.marker_dir, home) {
+        Ok(resolved) => Route::Profile(resolved),
+        Err(reason) => Route::Rejected {
+            name: ProfileName::parse(&raw_name),
+            reason,
+        },
+    }
 }
 
 /// A registered profile's URL and stored token, without the `roots` check.
@@ -348,7 +465,7 @@ pub(crate) fn add(
             table.set_implicit(true);
             toml_edit::Item::Table(table)
         })
-        .as_table_mut()
+        .as_table_like_mut()
         .with_context(|| format!("`servers` in {REGISTRY_FILE} must be a table"))?;
     let mut entry = toml_edit::Table::new();
     entry.insert("url", toml_edit::value(url));
@@ -397,7 +514,8 @@ pub(crate) fn remove(data_dir: &Path, name: &ProfileName) -> Result<bool> {
     Ok(discard_token(data_dir, name)? || existed)
 }
 
-/// Remove every stored profile token, keeping the registry itself.
+/// Remove every stored profile token, keeping the registry itself and the
+/// server's own root bearer.
 ///
 /// `uninstall` removes the hooks, which are the only readers of these
 /// tokens; leaving them on disk would strand live credentials the same way
@@ -405,14 +523,78 @@ pub(crate) fn remove(data_dir: &Path, name: &ProfileName) -> Result<bool> {
 /// survives, so a later reinstall lists each profile with `token: missing`
 /// and refuses its events until a token is stored again.
 ///
+/// `keep` is the file `[auth].bearer_token_file` names. That one is the
+/// server's credential, not a hook's: removing it would leave a server that
+/// refuses to start until `ai-memory auth enable` mints a new one.
+///
 /// # Errors
 /// Propagates IO failures other than "not found".
-pub(crate) fn clear_tokens(data_dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(data_dir.join(TOKEN_DIR)) {
+pub(crate) fn clear_tokens(data_dir: &Path, keep: Option<&Path>) -> std::io::Result<()> {
+    let dir = data_dir.join(TOKEN_DIR);
+    // The root bearer must be recognized at every spelling the configuration
+    // accepts: a file below a subdirectory of `auth-tokens`, or an absolute
+    // setting that reaches the same file through a directory alias (on macOS,
+    // `/var/...` and `/private/var/...` name one file; config load canonicalizes
+    // the data dir but keeps the token setting as supplied). We match by
+    // same-file identity — `canonicalize` on both sides, which resolves the
+    // alias symmetrically — and fall back to lexical normalization when the
+    // keep file is absent so an unresolvable setting still cannot sweep away a
+    // sibling. See #2341.
+    let keep_norm = keep.map(crate::marker::absolute_normalized);
+    let keep_canon = keep.and_then(|path| std::fs::canonicalize(path).ok());
+    let is_keep = |path: &Path| -> bool {
+        if let (Some(canonical), Ok(resolved)) = (keep_canon.as_ref(), std::fs::canonicalize(path))
+            && &resolved == canonical
+        {
+            return true;
+        }
+        keep_norm.as_ref() == Some(&crate::marker::absolute_normalized(path))
+    };
+    let kept = match clear_dir_preserving(&dir, &is_keep) {
+        Ok(kept) => kept,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if kept {
+        return Ok(());
+    }
+    match std::fs::remove_dir(&dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Remove every token file under `dir` except the one `is_keep` matches,
+/// pruning each directory that ends up empty. Returns whether anything was
+/// kept — the keep file, or a directory still holding it at any depth, so a
+/// nested root bearer and its parent survive. Symlinked entries are unlinked,
+/// never followed, so the sweep stays inside `dir`.
+fn clear_dir_preserving(dir: &Path, is_keep: &dyn Fn(&Path) -> bool) -> std::io::Result<bool> {
+    let mut kept = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if is_keep(&path) {
+            kept = true;
+            continue;
+        }
+        let removed = if entry.file_type()?.is_dir() {
+            if clear_dir_preserving(&path, is_keep)? {
+                kept = true;
+                continue;
+            }
+            std::fs::remove_dir(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(kept)
 }
 
 /// Delete a profile's token file. Returns whether one was there.
@@ -613,6 +795,42 @@ mod tests {
         );
     }
 
+    /// Case folding is scoped to Windows roots: on a case-sensitive
+    /// filesystem `work/Team-B` and `work/team-b` are different directories
+    /// and a root over one must not admit the other.
+    #[cfg(unix)]
+    #[test]
+    fn a_posix_root_still_matches_case_sensitively() {
+        let dd = tempfile::tempdir().unwrap();
+        let home = dd.path().join("home");
+        add(
+            dd.path(),
+            &name("b"),
+            "https://b.example",
+            &["~/work/Team-B".to_owned()],
+            Some("tok-b"),
+        )
+        .unwrap();
+        assert!(
+            resolve(
+                dd.path(),
+                "b",
+                &home.join("work").join("Team-B").join("repo"),
+                Some(&home)
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            resolve(
+                dd.path(),
+                "b",
+                &home.join("work").join("team-b").join("repo"),
+                Some(&home)
+            ),
+            Err(Rejection::OutsideRoots)
+        );
+    }
+
     #[test]
     fn add_preserves_other_profiles_and_comments_and_remove_deletes_the_token() {
         let dd = tempfile::tempdir().unwrap();
@@ -645,6 +863,82 @@ mod tests {
         assert!(read_token(dd.path(), &name("b")).is_none());
         assert_eq!(load(dd.path()).unwrap().profiles.len(), 1);
         assert!(!remove(dd.path(), &name("b")).unwrap());
+    }
+
+    #[test]
+    fn add_to_an_inline_registry_preserves_the_other_profile() {
+        let dd = tempfile::tempdir().unwrap();
+        let root_a = under(dd.path(), "a");
+        let root_b = under(dd.path(), "b");
+        let encoded_root = toml_edit::Value::from(root_a.clone());
+        std::fs::write(
+            registry_path(dd.path()),
+            format!(
+                "# managed by hand\nservers = {{ a = {{ url = \"https://a.example\", roots = [{encoded_root}] }} }}\n"
+            ),
+        )
+        .unwrap();
+        store_token(dd.path(), &name("a"), "tok-a").unwrap();
+        let before = load(dd.path()).unwrap();
+
+        add(
+            dd.path(),
+            &name("b"),
+            "https://b.example",
+            &[root_b],
+            Some("tok-b"),
+        )
+        .unwrap();
+
+        let after = load(dd.path()).unwrap();
+        assert_eq!(after.profiles.len(), 2);
+        assert_eq!(after.profiles[&name("a")], before.profiles[&name("a")]);
+        assert_eq!(read_token(dd.path(), &name("a")).as_deref(), Some("tok-a"));
+        assert_eq!(read_token(dd.path(), &name("b")).as_deref(), Some("tok-b"));
+        let text = std::fs::read_to_string(registry_path(dd.path())).unwrap();
+        assert!(text.contains("# managed by hand"), "{text}");
+        assert!(!text.contains("tok-a") && !text.contains("tok-b"), "{text}");
+        assert!(remove(dd.path(), &name("b")).unwrap());
+        assert_eq!(load(dd.path()).unwrap(), before);
+        assert!(read_token(dd.path(), &name("b")).is_none());
+    }
+
+    #[test]
+    fn inline_profile_updates_keep_roots_and_retire_only_replaced_url_tokens() {
+        for changed_url in [false, true] {
+            for replacement in [None, Some("tok-new")] {
+                let dd = tempfile::tempdir().unwrap();
+                let root = under(dd.path(), "a");
+                let encoded_root = toml_edit::Value::from(root.clone());
+                std::fs::write(
+                    registry_path(dd.path()),
+                    format!(
+                        "servers = {{ a = {{ url = \"https://old.example\", roots = [{encoded_root}] }} }}\n"
+                    ),
+                )
+                .unwrap();
+                store_token(dd.path(), &name("a"), "tok-old").unwrap();
+                assert_eq!(load(dd.path()).unwrap().profiles.len(), 1);
+                let url = if changed_url {
+                    "https://new.example"
+                } else {
+                    "https://old.example"
+                };
+
+                let outcome = add(dd.path(), &name("a"), url, &[], replacement).unwrap();
+
+                let profile = &load(dd.path()).unwrap().profiles[&name("a")];
+                assert_eq!(profile.url, url);
+                assert_eq!(profile.roots, [root]);
+                assert!(outcome.roots_kept);
+                assert_eq!(
+                    outcome.token_discarded,
+                    changed_url && replacement.is_none()
+                );
+                let expected = replacement.or_else(|| (!changed_url).then_some("tok-old"));
+                assert_eq!(read_token(dd.path(), &name("a")).as_deref(), expected);
+            }
+        }
     }
 
     /// Moving a profile to a new URL without a new token must not pair the
@@ -751,7 +1045,7 @@ mod tests {
         )
         .unwrap();
 
-        clear_tokens(dd.path()).unwrap();
+        clear_tokens(dd.path(), None).unwrap();
         assert!(!dd.path().join(TOKEN_DIR).exists());
         assert_eq!(read_token(dd.path(), &name("a")), None);
         assert_eq!(read_token(dd.path(), &name("b")), None);
@@ -762,7 +1056,131 @@ mod tests {
             "the profile is still registered, only its token is gone"
         );
 
-        clear_tokens(dd.path()).expect("clearing an already-clear store is not an error");
+        clear_tokens(dd.path(), None).expect("clearing an already-clear store is not an error");
+    }
+
+    /// The root bearer `[auth].bearer_token_file` names is the server's own
+    /// credential: uninstall clears every profile token around it and keeps
+    /// it, or the next `serve` would refuse to start.
+    #[test]
+    fn clear_tokens_keeps_the_root_bearer_and_removes_profile_tokens() {
+        let dd = tempfile::tempdir().unwrap();
+        let root = root_token_path(dd.path());
+        store_root_token(&root, "root-secret").unwrap();
+        add(
+            dd.path(),
+            &name("b"),
+            "https://b.example",
+            &[],
+            Some("tok-b"),
+        )
+        .unwrap();
+
+        clear_tokens(dd.path(), Some(&root)).unwrap();
+        assert_eq!(
+            read_token(dd.path(), &name("b")),
+            None,
+            "profile token removed"
+        );
+        assert_eq!(
+            crate::config::read_trimmed_secret(&root).as_deref(),
+            Some("root-secret"),
+            "the root bearer survives"
+        );
+
+        // Control: without a configured root bearer the same file is just a
+        // token in the directory, and goes with the rest.
+        clear_tokens(dd.path(), None).unwrap();
+        assert!(!dd.path().join(TOKEN_DIR).exists());
+    }
+
+    /// #2341: a root bearer configured below a subdirectory of `auth-tokens`
+    /// must survive uninstall. The flat sweep used to `remove_dir_all` the
+    /// enclosing subdirectory because it only compared top-level entries.
+    #[test]
+    fn clear_tokens_keeps_a_nested_root_bearer() {
+        let dd = tempfile::tempdir().unwrap();
+        let root = dd.path().join(TOKEN_DIR).join("nested").join("root");
+        store_root_token(&root, "root-secret").unwrap();
+        add(
+            dd.path(),
+            &name("b"),
+            "https://b.example",
+            &[],
+            Some("tok-b"),
+        )
+        .unwrap();
+
+        clear_tokens(dd.path(), Some(&root)).unwrap();
+        assert_eq!(
+            read_token(dd.path(), &name("b")),
+            None,
+            "profile token removed"
+        );
+        assert_eq!(
+            crate::config::read_trimmed_secret(&root).as_deref(),
+            Some("root-secret"),
+            "the nested root bearer survives"
+        );
+
+        // Control: the same nested file is swept when it is not the configured
+        // root bearer.
+        clear_tokens(dd.path(), None).unwrap();
+        assert!(!dd.path().join(TOKEN_DIR).exists());
+    }
+
+    /// #2341: an absolute `bearer_token_file` that reaches the root through a
+    /// directory alias (the macOS `/var` → `/private/var` symlink) names the
+    /// same file as the canonicalized data dir. Same-file identity, not a
+    /// lexical string match, must keep it.
+    #[cfg(unix)]
+    #[test]
+    fn clear_tokens_keeps_a_root_bearer_reached_through_a_directory_alias() {
+        let dd = tempfile::tempdir().unwrap();
+        let real = dd.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = dd.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let root = root_token_path(&real);
+        store_root_token(&root, "root-secret").unwrap();
+        store_token(&real, &name("b"), "tok-b").unwrap();
+
+        // `keep` arrives through the alias; the files on disk live under `real`.
+        let keep_via_alias = root_token_path(&alias);
+        clear_tokens(&real, Some(&keep_via_alias)).unwrap();
+        assert_eq!(read_token(&real, &name("b")), None, "profile token removed");
+        assert_eq!(
+            crate::config::read_trimmed_secret(&root).as_deref(),
+            Some("root-secret"),
+            "the aliased root bearer survives"
+        );
+    }
+
+    #[test]
+    fn a_default_profile_shares_the_root_bearer_only_at_its_path() {
+        let dd = tempfile::tempdir().unwrap();
+        let root = root_token_path(dd.path());
+        assert!(profile_shares_root_token(
+            dd.path(),
+            &name("default"),
+            Some(&root)
+        ));
+        assert!(!profile_shares_root_token(
+            dd.path(),
+            &name("team-b"),
+            Some(&root)
+        ));
+        assert!(!profile_shares_root_token(
+            dd.path(),
+            &name("default"),
+            None
+        ));
+        assert!(!profile_shares_root_token(
+            dd.path(),
+            &name("default"),
+            Some(&dd.path().join("elsewhere"))
+        ));
     }
 
     #[test]

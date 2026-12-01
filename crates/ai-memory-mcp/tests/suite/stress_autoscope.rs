@@ -95,10 +95,12 @@ impl Harness {
         // Seed N distinct projects, each with a unique marker page so MCP
         // reads can verify they resolved into the right active_project.
         //
-        // The FTS5 tokenizer is `unicode61 ... tokenchars '/_-'`, so
-        // `_` is part of a token (NOT a separator). A body like
-        // "PROJ_1_BODY" tokenizes as a single token and a `PROJ` query
-        // misses it. Use space-separated words instead: a shared word
+        // The FTS5 tokenizer is `unicode61 ... tokenchars '_-'`, so
+        // `_` is part of a token (NOT a separator) and "PROJ_1_BODY"
+        // tokenizes as a single token. Since V100 the `*_parts` columns index
+        // the same text with `-`/`_` turned into spaces, so a `PROJ` query
+        // would reach it — but these markers still use space-separated words
+        // so the seed does not depend on that: a shared word
         // "markerstream" that every marker carries, plus a per-project
         // unique english-number word so we can both find any marker and
         // tell which project it came from.
@@ -124,6 +126,7 @@ impl Harness {
                     expires_at: None,
                     entities: Vec::new(),
                     evidence: Vec::new(),
+                    trust_class: None,
                 })
                 .await
                 .expect("seed page");
@@ -140,7 +143,7 @@ impl Harness {
             move || Ok(server.clone()),
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default()
-                .with_stateful_mode(false)
+                .with_legacy_session_mode(false)
                 .with_json_response(true),
         );
 
@@ -161,17 +164,31 @@ impl Harness {
                 DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
             )),
             ingest_gates: ai_memory_hooks::IngestGates::default(),
+            session_agents: ai_memory_hooks::SessionAgents::default(),
+            project_briefs: ai_memory_hooks::ProjectBriefs::default(),
+            cwd_probes: ai_memory_hooks::CwdProbes::default(),
             consolidate_on_session_end: false,
             session_consolidation_notify: None,
+            profile_notify: None,
             capture_assistant_enabled: false,
+            assistant_excerpt_max_bytes: ai_memory_hooks::ASSISTANT_EXCERPT_MAX_BYTES,
+            claim_handoff_on_session_start: true,
+            deliver_handoff_on_session_start: true,
+            deliver_recovery_on_session_start: true,
+            create_handoff_on_session_end: true,
             per_user_slots: false,
             mid_session_routing: ai_memory_core::MidSessionRouting::default(),
+            profile: ai_memory_core::profile::ProfileSettings::default(),
+            ingest_drop_list: ai_memory_hooks::IngestDropList::default(),
+            record_tool_names: false,
+            skip_wiki_checkpoints: false,
             subagent_sessions: Arc::new(tokio::sync::Mutex::new(SubagentSessionSet::default())),
             ingest_rate: Arc::new(tokio::sync::Mutex::new(
                 ai_memory_hooks::IngestRateLimiter::disabled(),
             )),
             home_dir: None,
             trusted_proxy_identity: false,
+            index_file_paths: false,
         });
 
         let router = Router::new()
@@ -678,11 +695,17 @@ async fn burst_above_max_entries_does_not_corrupt() {
         h.await.expect("burst hook join");
     }
 
-    // Settle: every spawned process_envelope must drain.
-    for _ in 0..50 {
+    // The hook response is deliberately fire-and-forget: 202 can arrive before
+    // any spawned `process_envelope` publishes the shared fallback. Poll the
+    // invariant this test later relies on instead of racing a fixed sleep on
+    // slower Windows runners.
+    for _ in 0..200 {
+        if h.active_project.get().is_some() {
+            break;
+        }
         tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Now BURST_SIZE parallel reads. Every read must return a JSON-RPC
     // 200 — no panic, no 500. The CONTENT may be any of the projects

@@ -406,6 +406,9 @@ pub struct AutoImproveRejectionSummary {
     pub created_at: i64,
 }
 
+pub(crate) const EVAL_GATE_REJECTION_REASONS: [&str; 3] =
+    ["eval_gate_failed", "eval_gate_timeout", "eval_gate_error"];
+
 /// Aggregate telemetry for auto-improvement runs in one scope.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AutoImproveTelemetryAggregate {
@@ -427,6 +430,9 @@ pub struct AutoImproveTelemetryAggregate {
     pub top_targets: Vec<AutoImproveTelemetryCount>,
     /// Rejection counts by reason.
     pub rejections_by_reason: Vec<AutoImproveTelemetryCount>,
+    /// Eval-gate rejections in the window, independent of the top-N limit.
+    #[serde(default)]
+    pub eval_gate_rejections: usize,
     /// Repeated rejection fingerprints.
     pub repeated_rejection_fingerprints: Vec<AutoImproveTelemetryCount>,
     /// Most common rejected targets.
@@ -470,6 +476,10 @@ pub struct FailAutoImproveProposal {
     pub proposal_id: AutoImproveProposalId,
     /// What went wrong.
     pub reason: String,
+    /// Also record `reason` in `auto_improve_rejections`, which later review
+    /// runs read as patterns to avoid. `false` when the failure says nothing
+    /// about the proposal itself, such as an unreachable admission webhook.
+    pub record_rejection: bool,
     /// Actor attribution for the decision event.
     pub actor: ActorContext,
     /// Deciding user, when identified.
@@ -554,6 +564,10 @@ pub fn ensure_scheduler_state(
 /// scope's initialization, so enabling the pass never re-digests
 /// history) and returns the count together with the anchor instant.
 ///
+/// A session whose auto-improve claim is parked by the abandoned-session
+/// sweep is not counted: the sweep closed it, not a real `SessionEnd`, and
+/// the experience pass would digest a session nobody actually finished.
+///
 /// # Errors
 /// Returns an error when the underlying SQLite statements fail.
 pub fn experience_pass_due(
@@ -574,8 +588,20 @@ pub fn experience_pass_due(
         return Ok((0, 0));
     };
     let newer: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sessions          WHERE workspace_id = ?1 AND project_id = ?2            AND ended_at IS NOT NULL AND ended_at > ?3",
-        params![workspace_id.as_bytes(), project_id.as_bytes(), anchor],
+        "SELECT COUNT(*) FROM sessions s \
+         WHERE s.workspace_id = ?1 AND s.project_id = ?2 \
+           AND s.ended_at IS NOT NULL AND s.ended_at > ?3 \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM auto_improve_scheduler_claims c \
+               WHERE c.session_id = s.id \
+                 AND c.last_error = ?4 \
+           )",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            anchor,
+            ABANDONED_SWEEP_CLAIM_ERROR,
+        ],
         |row| row.get(0),
     )?;
     Ok((u64::try_from(newer).unwrap_or(0), anchor))
@@ -606,6 +632,40 @@ pub fn mark_experience_pass_run(
 /// deterministic failure — a proposal the reviewer cannot stage, say — stops
 /// costing a review every tick.
 pub const AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS: u32 = 3;
+
+/// The `last_error` a claim parked by the abandoned-session sweep carries, as
+/// opposed to a failed scheduled review.
+///
+/// A sweep-closed session was never reviewed, so its parked claim is not a
+/// review failure and must not look like one: a real `SessionEnd` with new
+/// observations un-parks it (see `end_session_row`), while a `SessionEnd`
+/// without new observations answers `AlreadyEnded` and leaves it parked. Manual
+/// auto-improve stays available for the session either way.
+pub const ABANDONED_SWEEP_CLAIM_ERROR: &str =
+    "parked by the abandoned-session sweep; no scheduled review was run";
+
+/// The `last_error` a claim parked at startup carries when a previous server
+/// exited or crashed mid-review before recording an `auto_improve_runs` row.
+///
+/// The scheduler claims a session before awaiting the LLM and writes the run
+/// row only after the review completes, so an abrupt shutdown leaves a bare
+/// claim (`last_failed_at IS NULL`, no `auto_improve_runs` row). Parking it on
+/// the next exclusively-locked startup surfaces it in
+/// `auto_improve_parked_claims` instead of leaving it silently skipped forever,
+/// while manual `ai-memory auto-improve --session-id <id>` remains available.
+pub const INTERRUPTED_REVIEW_CLAIM_ERROR: &str = "interrupted by server shutdown or crash before a review run was recorded; rerun manually with ai-memory auto-improve --session-id <id>";
+
+/// A scheduler claim parked at startup because a prior server process was
+/// interrupted mid-review before recording an `auto_improve_runs` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedAutoImproveClaim {
+    /// Owning workspace.
+    pub workspace_id: WorkspaceId,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Session whose in-flight review was interrupted.
+    pub session_id: SessionId,
+}
 
 /// Atomically claim one ended session for background review. Returns `true`
 /// only for the first claimer: the insert requires the session to be past
@@ -725,6 +785,75 @@ pub fn record_claim_failure(
         |row| row.get(0),
     )?;
     Ok(attempts)
+}
+
+/// Park any in-flight scheduler claims left behind by a previous server
+/// shutdown or crash before a review run was recorded.
+///
+/// Selects and updates in a single transaction every row in
+/// `auto_improve_scheduler_claims` where `last_failed_at IS NULL` and no
+/// matching `auto_improve_runs` row exists, setting
+/// `attempts = AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS`, `last_failed_at = now`, and
+/// `last_error = INTERRUPTED_REVIEW_CLAIM_ERROR`.
+///
+/// Callers must invoke this only while holding the exclusive serve lock so a
+/// second unguarded process cannot park an active sibling's in-flight claim.
+///
+/// # Errors
+/// Returns an error when the underlying SQLite statements fail.
+pub fn park_interrupted_claims(
+    conn: &mut Connection,
+    now: Timestamp,
+) -> StoreResult<Vec<InterruptedAutoImproveClaim>> {
+    let now_us = now.as_microsecond();
+    let tx = conn.transaction()?;
+    let parked: Vec<InterruptedAutoImproveClaim> = {
+        let mut stmt = tx.prepare(
+            "SELECT c.workspace_id, c.project_id, c.session_id \
+             FROM auto_improve_scheduler_claims c \
+             WHERE c.last_failed_at IS NULL \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM auto_improve_runs r \
+                   WHERE r.workspace_id = c.workspace_id \
+                     AND r.project_id = c.project_id \
+                     AND r.session_id = c.session_id \
+               ) \
+             ORDER BY c.claimed_at ASC, c.session_id ASC",
+        )?;
+        stmt.query_map([], |row| {
+            Ok(InterruptedAutoImproveClaim {
+                workspace_id: WorkspaceId::from_slice(&row.get::<_, Vec<u8>>(0)?)
+                    .map_err(to_sql_err)?,
+                project_id: ProjectId::from_slice(&row.get::<_, Vec<u8>>(1)?)
+                    .map_err(to_sql_err)?,
+                session_id: SessionId::from_slice(&row.get::<_, Vec<u8>>(2)?)
+                    .map_err(to_sql_err)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    if !parked.is_empty() {
+        tx.execute(
+            "UPDATE auto_improve_scheduler_claims \
+             SET attempts = ?1, last_failed_at = ?2, last_error = ?3 \
+             WHERE last_failed_at IS NULL \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM auto_improve_runs r \
+                   WHERE r.workspace_id = auto_improve_scheduler_claims.workspace_id \
+                     AND r.project_id = auto_improve_scheduler_claims.project_id \
+                     AND r.session_id = auto_improve_scheduler_claims.session_id \
+               )",
+            params![
+                AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS,
+                now_us,
+                INTERRUPTED_REVIEW_CLAIM_ERROR,
+            ],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(parked)
 }
 
 /// Persist one review run and stage its proposals as `pending`, all in one
@@ -998,8 +1127,9 @@ fn stage_run_impl(
     })
 }
 
-/// Mark a pending proposal `failed`, record the rejection fingerprint, and
-/// append a `failed` event.
+/// Mark a pending proposal `failed`, record the rejection fingerprint when
+/// [`FailAutoImproveProposal::record_rejection`] is set, and append a
+/// `failed` event.
 ///
 /// # Errors
 /// Returns [`StoreError::InvalidState`] when the proposal is not pending in
@@ -1028,7 +1158,9 @@ pub fn fail_proposal(conn: &mut Connection, input: &FailAutoImproveProposal) -> 
             "auto-improve proposal is not pending or not in scope".into(),
         ));
     }
-    insert_rejection_for_proposal_in_tx(&tx, input.proposal_id, &input.reason, now)?;
+    if input.record_rejection {
+        insert_rejection_for_proposal_in_tx(&tx, input.proposal_id, &input.reason, now)?;
+    }
     insert_event_in_tx(
         &tx,
         input.proposal_id,

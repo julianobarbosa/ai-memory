@@ -36,6 +36,12 @@ fn command_with_home(home: &Path) -> Command {
         .env("AI_MEMORY_HOME", home)
         .env("AI_MEMORY_DATA_DIR", home.join(".ai-memory-data"))
         .env("AI_MEMORY_EMBEDDING_PROVIDER", "none")
+        // libgit2 on Windows finds the home through HOMEDRIVE + HOMEPATH before
+        // HOME, so the host's global git excludes (Claude Code adds
+        // `**/.claude/settings.local.json` there) would leak into the
+        // project-scope ignore check.
+        .env_remove("HOMEDRIVE")
+        .env_remove("HOMEPATH")
         .env_remove("AI_MEMORY_SERVER_URL")
         .env_remove("AI_MEMORY_AUTH_TOKEN")
         // A host-level KIMI_CODE_HOME would pull uninstall's kimi-code
@@ -133,6 +139,223 @@ fn install_then_uninstall_round_trip_claude_hooks() {
             "{ours} should be removed"
         );
     }
+}
+
+/// `--scope project` writes the checkout's gitignored
+/// `.claude/settings.local.json` (at the git root from any subdirectory; in
+/// the launch directory on Windows) and leaves the user-level file alone, and
+/// keeps its backup out of the checkout. `uninstall` from inside the checkout
+/// sweeps exactly our entries; from anywhere else it leaves the file untouched.
+#[test]
+fn project_scope_install_then_uninstall_round_trip_claude_hooks() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let status = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(project.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git init failed");
+    let sub = project.path().join("crates").join("x");
+    std::fs::create_dir_all(&sub).unwrap();
+    // Claude Code reads the launch directory on Windows, the git root elsewhere.
+    let local = if cfg!(windows) {
+        sub.as_path()
+    } else {
+        project.path()
+    }
+    .join(".claude")
+    .join("settings.local.json");
+    // Pre-seed a third-party hook we must NOT touch.
+    write_file(
+        &local,
+        r#"{"hooks":{"Notification":[{"matcher":"","hooks":[{"type":"command","command":"/usr/bin/n.sh"}]}]}}"#,
+    );
+    let install = |cwd: &Path| {
+        command_with_home(home.path())
+            .args([
+                "install-hooks",
+                "--agent",
+                "claude-code",
+                "--scope",
+                "project",
+                "--apply",
+            ])
+            .current_dir(cwd)
+            .output()
+            .unwrap()
+    };
+
+    let output = install(&sub);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "install-hooks failed: {stderr}");
+    assert!(
+        stderr.contains("is not ignored by git"),
+        "no ignore rule exists yet, so the installer must warn: {stderr}"
+    );
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&local).unwrap()).unwrap();
+    assert!(
+        after["hooks"]["Notification"].is_array(),
+        "third-party hook must survive"
+    );
+    assert!(
+        after["hooks"]["SessionStart"].is_array(),
+        "our hooks must land in the project file: {after}"
+    );
+    assert!(
+        !home.path().join(".claude").join("settings.json").exists(),
+        "project scope must not touch the user-level settings"
+    );
+    // The pre-seeded file was updated, so a backup exists, and it must sit
+    // under the data dir: Claude Code's ignore rule does not cover a sibling
+    // `.bak-<ts>`, which would carry the hook commands into `git status`.
+    let backups = home
+        .path()
+        .join(".ai-memory-data")
+        .join("backups")
+        .join("claude-settings-local");
+    let no_backup_in_checkout = |when: &str| {
+        let leaked: Vec<_> = std::fs::read_dir(local.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".bak-"))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "{when}: backup left in the checkout: {leaked:?}"
+        );
+    };
+    no_backup_in_checkout("install");
+    let saved: Vec<_> = std::fs::read_dir(&backups).unwrap().flatten().collect();
+    assert_eq!(saved.len(), 1, "one backup under {}", backups.display());
+    assert!(
+        std::fs::read_to_string(saved[0].path())
+            .unwrap()
+            .contains("/usr/bin/n.sh"),
+        "the backup holds the prior file"
+    );
+
+    // With an ignore rule in place the warning goes away.
+    write_file(
+        &project.path().join(".gitignore"),
+        "**/.claude/settings.local.json\n",
+    );
+    let output = install(&sub);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "re-apply failed: {stderr}");
+    assert!(!stderr.contains("is not ignored by git"), "{stderr}");
+
+    // Uninstall from an unrelated directory never reaches into this checkout.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let output = run_uninstall(
+        elsewhere.path(),
+        home.path(),
+        &["uninstall", "--apply", "--only", "hooks", "--yes"],
+    );
+    assert!(
+        output.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let untouched: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&local).unwrap()).unwrap();
+    assert!(
+        untouched["hooks"]["SessionStart"].is_array(),
+        "uninstall elsewhere must leave the project file alone"
+    );
+
+    // From inside the checkout (any subdirectory) it sweeps exactly our entries.
+    let output = run_uninstall(
+        &sub,
+        home.path(),
+        &["uninstall", "--apply", "--only", "hooks", "--yes"],
+    );
+    assert!(
+        output.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    no_backup_in_checkout("uninstall");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("used `install-hooks --scope project`"),
+        "uninstall must point at the checkouts it cannot reach"
+    );
+    let swept: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&local).unwrap()).unwrap();
+    assert!(
+        swept["hooks"]["Notification"].is_array(),
+        "third-party hook must survive uninstall"
+    );
+    for ours in [
+        "SessionStart",
+        "SessionEnd",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+        "PreCompact",
+        "UserPromptSubmit",
+    ] {
+        assert!(
+            swept["hooks"].get(ours).is_none(),
+            "{ours} should be removed: {swept}"
+        );
+    }
+}
+
+/// A print-only preview of a project-scoped install must not hand the operator
+/// a bearer to paste into the checkout, and since GHSA-6pmr-q79m-87vp item 1
+/// the user-level preview masks its inline bearer too (it used to embed it
+/// verbatim), so the live token is never left in the terminal scrollback.
+#[test]
+fn project_scope_preview_withholds_the_bearer_token() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let preview = |scope: &str| {
+        let output = command_with_home(home.path())
+            .args([
+                "install-hooks",
+                "--agent",
+                "claude-code",
+                "--scope",
+                scope,
+                "--auth-token",
+                "SEKRIT-PREVIEW",
+            ])
+            .current_dir(project.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "preview failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let project_scoped = preview("project");
+    assert!(
+        !project_scoped.contains("SEKRIT-PREVIEW"),
+        "the project preview must not embed the bearer: {project_scoped}"
+    );
+    assert!(project_scoped.contains("NOT embedded"), "{project_scoped}");
+
+    let global = preview("global");
+    assert!(
+        !global.contains("SEKRIT-PREVIEW"),
+        "the user-level preview must not embed the raw bearer (GHSA-6pmr item 1): {global}"
+    );
+    assert!(
+        global.contains("[REDACTED]"),
+        "the user-level preview masks the bearer: {global}"
+    );
+    assert!(
+        !home.path().join(".claude").exists() && !project.path().join(".claude").exists(),
+        "a preview writes nothing"
+    );
 }
 
 #[test]
@@ -437,6 +660,66 @@ fn only_hooks_preserves_mcp_in_same_file() {
     );
 }
 
+/// install-hooks wires Gemini CLI's BeforeAgent and AfterAgent beside a hook
+/// of the user's own, and uninstall takes ours out of both and leaves theirs.
+#[test]
+fn gemini_round_trip_wires_and_removes_before_and_after_agent() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join(".gemini/settings.json");
+    write_file(
+        &settings,
+        r#"{"mcpServers":{"other":{"httpUrl":"https://other.example/mcp"}},"hooks":{"BeforeAgent":[{"matcher":"","hooks":[{"type":"command","command":"/usr/local/bin/prompt-guard.sh"}]}]}}"#,
+    );
+
+    let install = command_with_home(home.path())
+        .args(["install-hooks", "--agent", "gemini-cli", "--apply"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "install-hooks failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let wired: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    let before = wired["hooks"]["BeforeAgent"].as_array().unwrap();
+    assert_eq!(before.len(), 2, "{wired}");
+    let prompt = before[1]["hooks"][0]["command"].as_str().unwrap();
+    assert!(
+        prompt.contains("--event user-prompt-submit") && prompt.contains("--agent gemini-cli"),
+        "{wired}"
+    );
+    let stop = wired["hooks"]["AfterAgent"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        stop.contains("--event stop") && stop.contains("--agent gemini-cli"),
+        "{wired}"
+    );
+
+    let uninstall = command_with_home(home.path())
+        .args(["uninstall", "--apply", "--only", "hooks", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    let unwired = std::fs::read_to_string(&settings).unwrap();
+    assert!(!unwired.contains("--agent gemini-cli"), "{unwired}");
+    let unwired: serde_json::Value = serde_json::from_str(&unwired).unwrap();
+    assert_eq!(
+        unwired["hooks"]["BeforeAgent"][0]["hooks"][0]["command"],
+        "/usr/local/bin/prompt-guard.sh"
+    );
+    assert_eq!(
+        unwired["mcpServers"]["other"]["httpUrl"],
+        "https://other.example/mcp"
+    );
+}
+
 #[test]
 fn uninstall_preserves_user_opencode_plugin_at_ai_memory_path() {
     let _guard = cli_test_lock();
@@ -735,6 +1018,79 @@ fn uninstall_antigravity_hooks_preserves_user_entries() {
     assert!(after.get("other-group").is_some());
 }
 
+/// WorkBuddy stores its native hooks under the `hooks` key of
+/// `~/.workbuddy/settings.json` (Claude Code-shaped, no script bundle, no
+/// `SessionEnd`). Installing then uninstalling withdraws every ai-memory event
+/// while the user's own hook and sibling settings survive.
+#[test]
+fn workbuddy_install_hooks_then_uninstall_withdraws_capture_and_keeps_user_config() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let workbuddy = home.path().join(".workbuddy");
+    std::fs::create_dir_all(&workbuddy).unwrap();
+    // Pre-seed a third-party hook and an unrelated setting we must NOT touch.
+    std::fs::write(
+        workbuddy.join("settings.json"),
+        r#"{"model":"workbuddy-pro","hooks":{"Notification":[{"matcher":"","hooks":[{"type":"command","command":"/usr/bin/n.sh"}]}]}}"#,
+    )
+    .unwrap();
+
+    let status = command_with_home(home.path())
+        .args(["install-hooks", "--agent", "workbuddy", "--apply"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "install-hooks failed");
+
+    // Install populated our six events (WorkBuddy fires no SessionEnd).
+    let installed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(workbuddy.join("settings.json")).unwrap())
+            .unwrap();
+    for ours in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PreCompact",
+        "Stop",
+    ] {
+        assert!(
+            installed["hooks"].get(ours).is_some(),
+            "{ours} should be installed"
+        );
+    }
+    assert!(
+        installed["hooks"].get("SessionEnd").is_none(),
+        "WorkBuddy fires no SessionEnd, so none should be installed"
+    );
+
+    let status = command_with_home(home.path())
+        .args(["uninstall", "--apply", "--only", "hooks", "--yes"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "uninstall failed");
+
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(workbuddy.join("settings.json")).unwrap())
+            .unwrap();
+    // Sibling setting and third-party hook survived.
+    assert_eq!(after["model"], "workbuddy-pro");
+    assert!(after["hooks"]["Notification"].is_array());
+    // None of our events remain.
+    for ours in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PreCompact",
+        "Stop",
+    ] {
+        assert!(
+            after["hooks"].get(ours).is_none(),
+            "{ours} should be removed"
+        );
+    }
+}
+
 #[test]
 fn uninstall_mcp_custom_url_removes_antigravity_only_by_endpoint() {
     let _guard = cli_test_lock();
@@ -820,6 +1176,190 @@ fn zcode_mcp_install_and_uninstall_round_trip_preserves_siblings() {
     assert_eq!(
         removed["mcp"]["servers"]["other"]["url"], "https://other.example/mcp",
         "uninstall must preserve sibling servers"
+    );
+}
+
+/// GHSA-qmg7-f7fg-rg4x: `install-hooks --agent zcode` writes capture under
+/// `hooks.events` in `~/.zcode/cli/config.json`, and `uninstall --only hooks`
+/// must withdraw every ai-memory entry while the user's own hook, model and
+/// hook-level settings survive. Before the fix, uninstall skipped this shape
+/// entirely: it exited 0 reporting nothing to remove while all generated
+/// capture hooks stayed live.
+#[test]
+fn zcode_install_hooks_then_uninstall_withdraws_capture_and_keeps_user_config() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".zcode/cli/config.json");
+    // Seed a pre-existing third-party SessionStart hook plus hook-level
+    // settings the uninstall must not touch.
+    write_file(
+        &config,
+        r#"{
+            "model": "fixture-model",
+            "hooks": {
+                "enabled": true,
+                "maxOutputBytes": 65536,
+                "events": {
+                    "SessionStart": [
+                        {"hooks": [{"type": "command", "command": "printf unrelated", "statusMessage": "unrelated hook"}]}
+                    ],
+                    "PermissionRequest": []
+                }
+            }
+        }"#,
+    );
+
+    let install = command_with_home(home.path())
+        .args(["install-hooks", "--agent", "zcode", "--apply"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // After install our capture hooks are present.
+    let count_ours = |path: &Path| -> usize {
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let events = v["hooks"]["events"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        events
+            .values()
+            .filter_map(|slot| slot.as_array())
+            .flat_map(|groups| groups.iter())
+            .filter_map(|group| group["hooks"].as_array())
+            .flat_map(|hooks| hooks.iter())
+            .filter(|hook| {
+                hook["statusMessage"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("ai-memory"))
+            })
+            .count()
+    };
+    assert!(
+        count_ours(&config) > 0,
+        "install must write ai-memory capture hooks"
+    );
+
+    let uninstall = command_with_home(home.path())
+        .args(["uninstall", "--apply", "--only", "hooks", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+
+    // Every ai-memory capture hook is gone.
+    assert_eq!(
+        count_ours(&config),
+        0,
+        "uninstall --only hooks must withdraw every ai-memory ZCode hook"
+    );
+    // The user's own hook, model and hook-level settings survive.
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(after["model"], "fixture-model", "model must survive");
+    assert_eq!(
+        after["hooks"]["enabled"], true,
+        "hook-level settings must survive"
+    );
+    assert_eq!(after["hooks"]["maxOutputBytes"], 65536);
+    let session_start = after["hooks"]["events"]["SessionStart"]
+        .as_array()
+        .expect("SessionStart must survive for the unrelated hook");
+    let unrelated_survives = session_start
+        .iter()
+        .filter_map(|group| group["hooks"].as_array())
+        .flat_map(|hooks| hooks.iter())
+        .any(|hook| hook["statusMessage"].as_str() == Some("unrelated hook"));
+    assert!(
+        unrelated_survives,
+        "the third-party hook must survive: {after}"
+    );
+    assert_eq!(
+        after["hooks"]["events"]["PermissionRequest"],
+        serde_json::json!([]),
+        "events ai-memory never wrote must survive: {after}"
+    );
+}
+
+/// Factory Droid (#1240): `install-mcp` and `install-hooks` merge into
+/// `~/.factory/mcp.json` and the bare `~/.factory/hooks.json` event map
+/// around the user's own entries, and `uninstall` removes only ai-memory's.
+#[test]
+fn droid_install_and_uninstall_round_trip_preserves_user_entries() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let mcp = home.path().join(".factory/mcp.json");
+    let hooks = home.path().join(".factory/hooks.json");
+    write_file(
+        &mcp,
+        r#"{"mcpServers":{"other":{"type":"http","url":"https://other.example/mcp"}}}"#,
+    );
+    write_file(
+        &hooks,
+        r#"{"PreToolUse":[{"matcher":"Execute","hooks":[{"type":"command","command":"/usr/local/bin/guard.sh"}]}]}"#,
+    );
+
+    for args in [
+        &["install-mcp", "--client", "droid", "--apply"][..],
+        &["install-hooks", "--agent", "droid", "--apply"][..],
+    ] {
+        let out = command_with_home(home.path()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let installed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+    assert_eq!(installed["mcpServers"]["ai-memory"]["type"], "http");
+    assert_eq!(
+        installed["mcpServers"]["other"]["url"],
+        "https://other.example/mcp"
+    );
+    let wired: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks).unwrap()).unwrap();
+    let pre = wired["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 2, "{wired}");
+    assert!(
+        pre[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--agent droid"),
+        "{wired}"
+    );
+    assert!(wired["SessionEnd"].is_array(), "{wired}");
+
+    let uninstall = command_with_home(home.path())
+        .args(["uninstall", "--apply", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    let removed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+    assert!(removed["mcpServers"].get("ai-memory").is_none());
+    assert_eq!(
+        removed["mcpServers"]["other"]["url"],
+        "https://other.example/mcp"
+    );
+    let unwired = std::fs::read_to_string(&hooks).unwrap();
+    assert!(!unwired.contains("--agent droid"), "{unwired}");
+    let unwired: serde_json::Value = serde_json::from_str(&unwired).unwrap();
+    assert_eq!(
+        unwired["PreToolUse"][0]["hooks"][0]["command"],
+        "/usr/local/bin/guard.sh"
     );
 }
 
@@ -1048,6 +1588,88 @@ fn install_skills_then_uninstall_only_skills_round_trips() {
         !project.path().join(".agents/skills").exists(),
         "empty .agents skills root should be removed"
     );
+}
+
+/// `install-skills --scope global --agent antigravity` writes the managed
+/// skills into both roots Antigravity reads, `~/.gemini/config/skills` (App
+/// and IDE) and `~/.gemini/antigravity-cli/skills` (CLI), and not into
+/// `~/.agents/skills`. A re-run changes nothing, and `uninstall --only skills`
+/// takes the skills back out of both roots while the user's own skill and
+/// Antigravity's MCP config beside them stay.
+#[test]
+fn antigravity_global_skills_install_idempotently_and_uninstall_from_both_roots() {
+    let _guard = cli_test_lock();
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let roots = [
+        home.path().join(".gemini/config/skills"),
+        home.path().join(".gemini/antigravity-cli/skills"),
+    ];
+    let user_skill = roots[0].join("user-skill/SKILL.md");
+    write_file(&user_skill, "---\nname: user-skill\n---\nkeep me\n");
+    let mcp_config = home.path().join(".gemini/config/mcp_config.json");
+    write_file(&mcp_config, "{}\n");
+
+    let install = || {
+        command_with_home(home.path())
+            .args([
+                "install-skills",
+                "--scope",
+                "global",
+                "--agent",
+                "antigravity",
+            ])
+            .current_dir(project.path())
+            .output()
+            .unwrap()
+    };
+    let first = install();
+    assert!(
+        first.status.success(),
+        "install-skills failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    for root in &roots {
+        for skill in MANAGED_SKILLS {
+            assert!(
+                root.join(skill.relative_path).is_file(),
+                "{}",
+                root.join(skill.relative_path).display()
+            );
+        }
+    }
+    assert!(!home.path().join(".agents/skills").exists());
+
+    let second = install();
+    assert!(
+        second.status.success(),
+        "re-run failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert_eq!(
+        stdout.matches("already up to date").count(),
+        roots.len() * MANAGED_SKILLS.len(),
+        "{stdout}"
+    );
+
+    let uninstall = run_uninstall(
+        project.path(),
+        home.path(),
+        &["uninstall", "--only", "skills", "--apply", "--yes"],
+    );
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    for root in &roots {
+        for skill in MANAGED_SKILLS {
+            assert!(!root.join(skill.relative_path).exists());
+        }
+    }
+    assert!(user_skill.exists(), "the user's own skill must survive");
+    assert!(mcp_config.exists(), "Antigravity's MCP config must survive");
 }
 
 #[test]
@@ -2025,4 +2647,327 @@ fn uninstall_keeps_the_hook_bearer_unless_hooks_are_removed() {
             path.display()
         );
     }
+}
+
+fn assert_uninstall_preserves_configured_root_token(
+    only: Option<&str>,
+    root_name: &str,
+    absolute: bool,
+) {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let data = home.path().join(".ai-memory-data");
+    std::fs::create_dir_all(&data).unwrap();
+    let data = data.canonicalize().unwrap();
+    let relative = Path::new("auth-tokens").join(root_name);
+    let root = data.join(&relative);
+    let setting = if absolute { root.clone() } else { relative };
+    let config = format!(
+        "[auth]\nbearer_token_file = {}\n",
+        serde_json::to_string(&setting.to_string_lossy()).unwrap()
+    );
+    write_file(&data.join("config.toml"), &config);
+    write_file(&root, "persistent-root-token\n");
+    let installed = command_with_home(home.path())
+        .args(["install-hooks", "--agent", "claude-code", "--apply"])
+        .current_dir(project.path())
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let profile = data.join("auth-tokens/remote");
+    write_file(&profile, "profile-token\n");
+    write_file(&data.join("auth-token"), "stored-hook-token\n");
+    write_file(
+        &data.join("auth-header"),
+        "Authorization: Bearer stored-hook-token\n",
+    );
+    let mut command = command_with_home(home.path());
+    command
+        .env("AI_MEMORY_AUTH_TOKEN", "temporary-uninstall-token")
+        .args(["uninstall", "--apply", "--yes"])
+        .current_dir(project.path());
+    if let Some(only) = only {
+        command.args(["--only", only]);
+    }
+    let removed = command.output().unwrap();
+    assert!(
+        removed.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&root).ok().as_deref(),
+        Some("persistent-root-token\n"),
+        "an environment override must not delete the server's configured token"
+    );
+    assert_eq!(
+        std::fs::read_to_string(data.join("config.toml")).unwrap(),
+        config
+    );
+    assert!(
+        !profile.exists(),
+        "a profile credential must still be removed"
+    );
+    for file in ["auth-token", "auth-header"] {
+        assert!(
+            !data.join(file).exists(),
+            "the hooks' {file} must be removed"
+        );
+    }
+}
+
+#[test]
+fn full_uninstall_keeps_relative_root_token_with_environment_override() {
+    assert_uninstall_preserves_configured_root_token(None, "default", false);
+}
+
+#[test]
+fn hooks_uninstall_keeps_relative_root_token_with_environment_override() {
+    assert_uninstall_preserves_configured_root_token(Some("hooks"), "default", false);
+}
+
+#[test]
+fn uninstall_keeps_custom_relative_root_token_with_environment_override() {
+    assert_uninstall_preserves_configured_root_token(None, "custom-root", false);
+}
+
+#[test]
+fn full_uninstall_keeps_absolute_root_token_with_environment_override() {
+    assert_uninstall_preserves_configured_root_token(None, "custom-root", true);
+}
+
+#[test]
+fn hooks_uninstall_keeps_absolute_root_token_with_environment_override() {
+    assert_uninstall_preserves_configured_root_token(Some("hooks"), "custom-root", true);
+}
+
+/// `install-mcp --apply --auth-token` for Claude Code stores the key where the
+/// hooks keep theirs and writes the bridge entry without it, so the stored
+/// key is the bridge's too: `--only hooks` keeps it while that entry remains,
+/// and the full uninstall still removes it.
+#[test]
+fn an_explicit_bridge_key_is_stored_and_outlives_only_hooks_removal() {
+    const KEY: &str = "aim_bridge_key_0123456789";
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = command_with_home(home.path())
+            .args(args)
+            .current_dir(project.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&[
+        "install-mcp",
+        "--client",
+        "claude-code",
+        "--session-aware",
+        "--auth-token",
+        KEY,
+        "--apply",
+    ]);
+    run(&["install-hooks", "--agent", "claude-code", "--apply"]);
+    let claude = std::fs::read_to_string(home.path().join(".claude.json")).unwrap();
+    assert!(
+        !claude.contains(KEY),
+        "the key stayed in ~/.claude.json: {claude}"
+    );
+    assert!(claude.contains("mcp-bridge"), "{claude}");
+    let stored = home.path().join(".ai-memory-data").join("auth-token");
+    assert_eq!(std::fs::read_to_string(&stored).unwrap().trim(), KEY);
+
+    run(&["uninstall", "--only", "hooks", "--apply", "--yes"]);
+    assert!(
+        stored.exists(),
+        "--only hooks stranded the bridge without its key"
+    );
+
+    run(&["uninstall", "--apply", "--yes"]);
+    assert!(!stored.exists(), "the full uninstall must remove the key");
+}
+
+/// FreeBuff's entry is always the session-less `mcp-bridge`, so
+/// `install-mcp --client freebuff --apply --auth-token` stores the key where
+/// the hooks keep theirs and writes `~/.agents/mcp.json` without an `env`
+/// token, the same redirect Claude Code's and Muse's bridge entries get.
+#[test]
+fn an_explicit_freebuff_bridge_key_is_stored_outside_the_client_config() {
+    const KEY: &str = "aim_freebuff_key_0123456789";
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = command_with_home(home.path())
+            .args(args)
+            .current_dir(project.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&[
+        "install-mcp",
+        "--client",
+        "freebuff",
+        "--auth-token",
+        KEY,
+        "--apply",
+    ]);
+    let config = home.path().join(".agents").join("mcp.json");
+    let written = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        !written.contains(KEY),
+        "the key stayed in ~/.agents/mcp.json: {written}"
+    );
+    assert!(written.contains("mcp-bridge"), "{written}");
+    let entry: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let entry = &entry["mcpServers"]["ai-memory"];
+    assert_eq!(
+        entry["env"].get("AI_MEMORY_AUTH_TOKEN"),
+        None,
+        "the entry still carries an env token: {written}"
+    );
+    let data_dir = home.path().join(".ai-memory-data");
+    let stored = data_dir.join("auth-token");
+    assert_eq!(std::fs::read_to_string(&stored).unwrap().trim(), KEY);
+    let args: Vec<&str> = entry["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    let canonical = std::fs::canonicalize(&data_dir).unwrap();
+    assert!(
+        args.windows(2).any(|pair| pair[0] == "--data-dir"
+            && std::fs::canonicalize(pair[1]).is_ok_and(|named| named == canonical)),
+        "the entry does not name the data dir the key went into: {args:?}"
+    );
+}
+
+/// Without `--apply` nothing is stored and nothing is written. Since
+/// GHSA-6pmr-q79m-87vp item 1 the printed snippet masks the inline bearer
+/// instead of carrying it verbatim, so the live key is not left in the
+/// terminal; `--apply` still stores the real key (the test above). This is the
+/// guard that keeps the store redirect above from reaching the print path.
+#[test]
+fn a_printed_freebuff_snippet_masks_the_key_and_stores_nothing() {
+    const KEY: &str = "aim_freebuff_printed_0123456789";
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let output = command_with_home(home.path())
+        .args(["install-mcp", "--client", "freebuff", "--auth-token", KEY])
+        .current_dir(project.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snippet = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !snippet.contains(KEY),
+        "the printed snippet leaked the live bearer: {snippet}"
+    );
+    assert!(
+        snippet.contains("[REDACTED]"),
+        "the printed snippet did not mask the bearer: {snippet}"
+    );
+    assert!(
+        !home
+            .path()
+            .join(".ai-memory-data")
+            .join("auth-token")
+            .exists(),
+        "printing stored the key"
+    );
+    assert!(
+        !home.path().join(".agents").join("mcp.json").exists(),
+        "printing wrote the client config"
+    );
+}
+
+/// Meta Muse Code: `install-mcp` and `install-hooks` both merge into
+/// `$XDG_CONFIG_HOME/muse/settings.json` around the user's own server and
+/// hook, keeping `schema_version` and unknown keys, the MCP entry goes under
+/// the legacy `mcp_servers` map the file already uses (never a second map),
+/// and `uninstall` removes only ai-memory's entries.
+#[test]
+fn muse_install_and_uninstall_round_trip_preserves_user_entries() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join(".config/muse/settings.json");
+    write_file(
+        &settings,
+        r#"{"schema_version":1,"theme":"dark","mcp_servers":{"other":{"transport":"stdio","command":"other-mcp","mode":"optional"}},"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":"/usr/local/bin/guard.sh","timeout":5}]}]}}"#,
+    );
+
+    for args in [
+        &["install-mcp", "--client", "muse", "--apply"][..],
+        &["install-hooks", "--agent", "muse", "--apply"][..],
+    ] {
+        let out = command_with_home(home.path()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let installed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(installed["schema_version"], 1);
+    assert_eq!(installed["theme"], "dark");
+    assert!(installed.get("mcpServers").is_none(), "{installed}");
+    let ours = &installed["mcp_servers"]["ai-memory"];
+    assert_eq!(ours["transport"], "stdio", "{installed}");
+    assert_eq!(ours["mode"], "optional");
+    assert_eq!(ours["args"][1], "--agent");
+    assert_eq!(ours["args"][2], "muse");
+    assert_eq!(installed["mcp_servers"]["other"]["command"], "other-mcp");
+    let pre = installed["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 2, "{installed}");
+    assert!(
+        pre[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--agent muse"),
+        "{installed}"
+    );
+    assert!(installed["hooks"]["SessionEnd"].is_array(), "{installed}");
+
+    let uninstall = command_with_home(home.path())
+        .args(["uninstall", "--apply", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(!text.contains("--agent muse"), "{text}");
+    assert!(!text.contains("mcp-bridge"), "{text}");
+    let removed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(removed["schema_version"], 1);
+    assert_eq!(removed["theme"], "dark");
+    assert_eq!(removed["mcp_servers"]["other"]["command"], "other-mcp");
+    assert_eq!(
+        removed["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "/usr/local/bin/guard.sh"
+    );
 }

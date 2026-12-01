@@ -6,13 +6,16 @@
 //! guard read `process.env` while the rest of the codebase used
 //! `getMergedEnv()`, masking the bug for weeks).
 
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ai_memory_llm::{
-    AuthRequirement, Candidate, EmbedderChoice, EmbedderConfig, ExtraHeaders, FallbackLlmProvider,
-    LlmError, LlmProvider, LlmResult, OPENCODE_DEFAULT_MODEL, ProviderAuth, ProviderChoice,
-    ProviderConfig, ReasoningEffort, build_provider,
+    AuthRequirement, CURSOR_DEFAULT_MODEL, Candidate, CredentialSource, CursorAuth, EmbedderChoice,
+    EmbedderConfig, ExtraHeaders, FallbackLlmProvider, LlmError, LlmProvider, LlmProviders,
+    LlmResult, LlmWorkload, OPENCODE_DEFAULT_MODEL, ProviderAuth, ProviderChoice, ProviderConfig,
+    ReasoningEffort, build_provider, cursor_executable,
 };
 use anyhow::{Context, Result};
 use figment::{
@@ -33,6 +36,9 @@ pub const DEFAULT_TCP_KEEPALIVE_SECS: u64 = 60;
 
 /// Default base URL used by thin-client CLI subcommands.
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:49374";
+
+/// Default number of failed hook-spool drain passes before dropping an event.
+pub const DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS: u32 = 8;
 
 /// Placeholder credential that lets `Config::load` validate a fallback
 /// profile whose `api_key_env` is absent from this process. Never reaches a
@@ -100,6 +106,11 @@ pub struct DecaySettings {
     pub observation_retention_days: i64,
     /// Observation rows deleted per prune transaction.
     pub observation_prune_batch: usize,
+    /// Age, in whole UTC calendar months after a month ends, past which the
+    /// forget sweep deletes that month's hook event ledger
+    /// (`log-YYYY-MM.md`). `0` disables the pass; nothing is deleted until an
+    /// operator opts in. The current and the previous month are never deleted.
+    pub ledger_retention_months: i64,
     /// A2 extractive tier-down (`[decay] compact_cold_episodic`). When `true`,
     /// the forget sweep COMPACTS a cold episodic page — keeping its L0 abstract,
     /// an L1 summary and the L2 keep-token set, dropping the prose — instead of
@@ -139,6 +150,7 @@ impl Default for DecaySettings {
             breadth_weight: 0.0,
             observation_retention_days: 0,
             observation_prune_batch: ai_memory_consolidate::DEFAULT_OBSERVATION_PRUNE_BATCH,
+            ledger_retention_months: 0,
             compact_cold_episodic: false,
             dedup_cold_clusters: false,
             dedup_min_pts: 0,
@@ -197,6 +209,15 @@ impl DecaySettings {
         }
     }
 
+    /// Opt-in event ledger age bound consumed by the forget sweep. Disabled
+    /// (`months == 0`) unless `[decay] ledger_retention_months` is positive.
+    #[must_use]
+    pub fn ledger_retention(self) -> ai_memory_consolidate::LedgerRetention {
+        ai_memory_consolidate::LedgerRetention {
+            months: self.ledger_retention_months,
+        }
+    }
+
     /// A3 cold-cluster dedup options for the M8 sweep.
     ///
     /// `embedding` is the running server's configured embedder coordinate, or
@@ -218,7 +239,8 @@ impl DecaySettings {
 
 /// One `[[llm_fallbacks]]` entry: an ordered LLM provider tried only after
 /// the primary (`llm_provider`) fails a transient call
-/// (`LlmError::is_transient()`). See `docs/llm-provider-fallback.md`.
+/// (`LlmError::is_transient()`) or reports exhausted credit/quota
+/// (`LlmError::is_quota_exhausted()`). See `docs/llm-provider-fallback.md`.
 ///
 /// `Config::load` validates every profile and resolves its credential once,
 /// at startup — a missing/empty provider or model, an unknown provider, or
@@ -241,6 +263,43 @@ pub struct FallbackProfile {
     pub api_key_env: Option<String>,
 }
 
+/// Provider and exclusive fallback chain for one LLM workload.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaskLlmSettings {
+    pub provider: String,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub fallbacks: Vec<FallbackProfile>,
+}
+
+/// Load-time provider settings, including credentials, never serialized.
+#[derive(Debug, Clone)]
+pub struct ResolvedTaskLlm {
+    pub primary: ProviderConfig,
+    pub fallbacks: Vec<ProviderConfig>,
+}
+
+/// The `exposure` the generated Pi extension gives each bridged MCP tool.
+///
+/// Pi documents five values; only the two that keep every tool reachable by
+/// the model are offered. `model-only` would stop codemode scripts calling the
+/// tools, `deferred` hides them from codemode's own listing, and `hidden`
+/// withdraws them. See
+/// <https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md#tool-exposure>.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PiToolExposure {
+    /// Pi's default: declared to the model while active. The generated file
+    /// omits the property, so it stays byte-identical to earlier releases.
+    #[default]
+    Direct,
+    /// Callable whenever registered and listed by Pi's `codemode` tool, but
+    /// not declared to the model unless activated explicitly.
+    Codemode,
+}
+
 /// Top-level runtime configuration.
 ///
 /// `deny_unknown_fields` is intentionally NOT set: figment's
@@ -251,8 +310,24 @@ pub struct FallbackProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Language for human-facing messages; protocol fields stay unchanged.
+    pub language: ai_memory_core::i18n::Language,
+    /// Embedded presentation catalogs, resolved once at startup.
+    #[serde(skip)]
+    pub i18n: ai_memory_core::i18n::Localizer,
     /// Root data directory holding `wiki/`, `raw/`, `db/`, `models/`, `logs/`.
     pub data_dir: PathBuf,
+    /// Whether `--data-dir`, `AI_MEMORY_DATA_DIR` or the config file's
+    /// `data_dir` key chose [`Self::data_dir`], including an explicit value
+    /// equal to the platform default.
+    ///
+    /// Loader provenance, like [`Self::server_url_explicit`]. `install-mcp`
+    /// names the data dir in the bridge entries it writes only when it was
+    /// chosen, so a bridge installed against a non-default data dir reads the
+    /// same config and token as the hooks of that install, while a default
+    /// install keeps resolving its data dir when the bridge starts.
+    #[serde(skip)]
+    pub data_dir_explicit: bool,
     /// HTTP bind address used by `ai-memory serve`.
     pub bind: String,
     /// Idle-time (seconds) before the OS starts probing an accepted `serve`
@@ -264,7 +339,31 @@ pub struct Config {
     /// with `AI_MEMORY_TCP_KEEPALIVE_SECS`.
     pub tcp_keepalive_secs: u64,
     /// Base URL used by thin-client CLI commands to contact the running server.
+    ///
+    /// When neither this file nor `AI_MEMORY_SERVER_URL` sets it, the loader
+    /// derives it from [`Self::bind`] so a thin client reaches the server this
+    /// same config starts (#1269); see [`Self::server_url_derived_from_bind`].
     pub server_url: String,
+    /// Whether `server_url` was derived from `bind` rather than set by the
+    /// config file or the environment (#1269).
+    ///
+    /// Kept separate from `server_url` itself so
+    /// [`Self::server_url_configured`] can keep answering "did the operator
+    /// choose the URL" -- the question `install-hooks` / `install-mcp` ask --
+    /// without a derived value being mistaken for a deliberate one.
+    ///
+    /// Not deserialized from the file: it describes what the loader did, not
+    /// something an operator states.
+    #[serde(skip)]
+    pub server_url_derived_from_bind: bool,
+    /// Whether the operator explicitly set `server_url` in config or the
+    /// process environment, including an explicit value equal to the default.
+    ///
+    /// This is loader provenance, not persisted configuration. Comparing the
+    /// loaded value with [`DEFAULT_SERVER_URL`] loses this distinction and can
+    /// make installers overwrite an intentional default URL (#1269 follow-up).
+    #[serde(skip)]
+    pub server_url_explicit: bool,
     /// Optional override for the GitHub Releases base URL used by
     /// `ai-memory upgrade` (archive + `.sha256` download). Empty/unset
     /// means `https://github.com/akitaonrails/ai-memory/releases`. Set via
@@ -276,10 +375,9 @@ pub struct Config {
     /// CLI commands prepend it to every `/admin/*` request so deployments
     /// hosted behind a reverse proxy under a subpath don't 404. Settable via
     /// `AI_MEMORY_BASE_PATH`. Empty for root-mounted deployments (the
-    /// default). The `serve` subcommand reads the same env var via clap and
-    /// nests its router accordingly; this field is what the thin-client
-    /// path needs to discover the same prefix without a second
-    /// `std::env::var` call (invariant: one config-read path).
+    /// default). The `serve` subcommand uses this value unless an explicit
+    /// flag or env override wins, so it mounts the same prefix thin clients
+    /// resolve without another environment read (invariant: one config-read path).
     #[serde(default)]
     pub base_path: String,
     /// Operator home directory, captured once here (the single config-read
@@ -305,6 +403,20 @@ pub struct Config {
     /// already supplies its own schema. Set
     /// `AI_MEMORY_LLM_COMPAT_STRICT=false` for an incompatible endpoint.
     pub llm_compat_strict: bool,
+    /// OpenAI-compat only: send
+    /// `chat_template_kwargs: {"enable_thinking": false}` with every chat
+    /// request, for thinking-capable local engines (vLLM / SGLang serving
+    /// Qwen3-class models): the engine otherwise spends the output budget
+    /// on a reasoning pass before the structured payload and can truncate
+    /// it mid-JSON. Ignored by every other provider; off by default. Set
+    /// with `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING` (or
+    /// `llm_compat_disable_thinking = true` in `config.toml`).
+    pub llm_compat_disable_thinking: bool,
+    /// Optional `stream` field sent by the `openai-compat` Chat Completions
+    /// transport. Unset preserves omission; only `false` is supported.
+    /// `true` is rejected before any request. Set with
+    /// `AI_MEMORY_LLM_COMPAT_STREAM`.
+    pub llm_compat_stream: Option<bool>,
     /// Per-request timeout (seconds) applied to every chat
     /// completion request and to the Copilot token exchange; the
     /// openai-oauth token refresh keeps the built-in default ceiling
@@ -315,6 +427,20 @@ pub struct Config {
     /// ceiling (observed with free aggregator tiers). Set with
     /// `AI_MEMORY_LLM_TIMEOUT_SECS`.
     pub llm_timeout_secs: u64,
+    /// OpenAI-compat only: add the `x-ai-memory-*` request metadata headers
+    /// (the operation's workload, and the workspace, project and username it
+    /// names when it has exactly one) to every chat attempt, so a gateway
+    /// can attribute and limit traffic. Values are identifiers, never page
+    /// content. Ignored by every other provider; off by default. Set with
+    /// `AI_MEMORY_LLM_REQUEST_METADATA_HEADERS`.
+    pub llm_request_metadata_headers: bool,
+    /// How many live `bootstrap` runs may call the LLM at once, across
+    /// projects. A second run for the same project always waits for the
+    /// first. Defaults to 1 (strictly one at a time); raise it when the
+    /// provider batches concurrent requests, as a local vLLM or llama.cpp
+    /// server does, to keep it busy while many repositories bootstrap.
+    /// Set with `AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT`.
+    pub bootstrap_max_concurrent: usize,
     /// Optional reasoning / thinking effort. Omitted when unset so the
     /// model default applies. Env: `AI_MEMORY_LLM_REASONING_EFFORT`.
     /// Values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
@@ -323,6 +449,14 @@ pub struct Config {
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
     /// `output_config.effort`, Codex `reasoning.effort`).
     pub llm_reasoning_effort: Option<ReasoningEffort>,
+    /// OpenAI-compat only: read the API key from this file instead of
+    /// `LLM_API_KEY`, for gateways whose bearer token rotates under a running
+    /// server (a login CLI or secrets agent rewriting the file). The file is
+    /// read on first use and re-read once after the endpoint answers `401`;
+    /// ai-memory never writes it. A relative path resolves against the data
+    /// dir. Wins over an ambient `LLM_API_KEY`, which is then ignored. Set
+    /// with `AI_MEMORY_LLM_API_KEY_FILE`.
+    pub llm_api_key_file: Option<PathBuf>,
     /// Extra HTTP headers attached to every LLM chat request, as
     /// `Name: Value` (or `Name=Value`) entries. Empty by default.
     ///
@@ -330,9 +464,10 @@ pub struct Config {
     /// OpenCode asks callers for `x-opencode-session` plus a specific
     /// `User-Agent` and reports traffic carrying neither as an unknown
     /// client. Set with
-    /// `AI_MEMORY_LLM_HEADERS=x-opencode-session=…,user-agent=…` (comma
-    /// separated, so a header *value* cannot contain a comma — use
-    /// `llm_headers` in `config.toml` for those) or `llm_headers = [...]`.
+    /// `AI_MEMORY_LLM_HEADERS='["x-opencode-session=…","user-agent=…"]'` (a
+    /// JSON array of `Name: Value` / `Name=Value` strings; a bare comma
+    /// separated string is rejected at config load) or
+    /// `llm_headers = [...]` in `config.toml`.
     ///
     /// Headers ai-memory sets itself (`authorization`, `content-type`,
     /// `x-api-key`, …) are refused at startup: `reqwest` appends rather than
@@ -340,7 +475,8 @@ pub struct Config {
     /// overriding it. Values are never logged.
     pub llm_headers: Vec<String>,
     /// Ordered LLM fallback chain, tried after the primary provider only on
-    /// a transient failure (`LlmError::is_transient()`); empty by default
+    /// a transient failure (`LlmError::is_transient()`) or exhausted
+    /// credit/quota (`LlmError::is_quota_exhausted()`); empty by default
     /// (no behavior change). See [`FallbackProfile`] and
     /// `docs/llm-provider-fallback.md`. Configure via TOML:
     /// ```toml
@@ -356,6 +492,10 @@ pub struct Config {
     /// per-profile credential names into one env var would be ambiguous.
     #[serde(default)]
     pub llm_fallbacks: Vec<FallbackProfile>,
+    /// Per-workload provider overrides.
+    pub llm: BTreeMap<String, TaskLlmSettings>,
+    #[serde(skip)]
+    pub llm_task_configs: BTreeMap<String, ResolvedTaskLlm>,
     /// Validated [`ProviderConfig`] for each `llm_fallbacks` entry
     /// (credentials included), resolved once by `Config::load` in
     /// declaration order. Not a config-file key — see
@@ -373,6 +513,12 @@ pub struct Config {
     /// server's credentials (#762). Same `pub` rationale as above.
     #[serde(skip)]
     pub llm_fallback_unresolved: Vec<String>,
+    /// Seconds a fallback-chain candidate that reported exhausted credit,
+    /// quota or billing is skipped before the next call probes it again.
+    /// Only used when `llm_fallbacks` is non-empty. Defaults to 900
+    /// (`ai_memory_llm::DEFAULT_QUOTA_COOLDOWN`); accepted range 30–86400.
+    /// Set with `AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS`.
+    pub llm_quota_cooldown_secs: u64,
     /// Opt-in: run LLM consolidation on SessionEnd (in addition to the
     /// always-written heuristic session page), when an LLM provider is
     /// configured. Off by default. Provider work is durably queued after the
@@ -389,6 +535,10 @@ pub struct Config {
     /// `install-hooks --capture-assistant`. Set with
     /// `AI_MEMORY_CAPTURE_ASSISTANT=true`.
     pub capture_assistant: bool,
+    /// Byte cap on the assistant excerpt stored when `capture_assistant` is on
+    /// (#2118). Defaults to 2,000; clamped to 16 KiB where it is applied. Set
+    /// with `AI_MEMORY_ASSISTANT_EXCERPT_MAX_BYTES`.
+    pub assistant_excerpt_max_bytes: usize,
     /// On by default. When the project's ai-memory store is brand new (empty),
     /// the SessionStart hook triggers a one-time, bounded import of this
     /// project's existing local harness session history so installing hooks
@@ -406,16 +556,36 @@ pub struct Config {
     /// per harness and config home. Turn off with `AI_MEMORY_RUN_AUTOWIRE=false` /
     /// `run_autowire = false`, or per launch with `ai-memory run --no-autowire`.
     pub run_autowire: bool,
-    /// Off by default. When true, a Claude `ai-memory run --yolo` additionally
-    /// applies [`apply_claude_true_yolo`](ai_memory_workstream::apply_claude_true_yolo),
-    /// injecting `--settings` that forces `bypassPermissions` over any
-    /// settings `defaultMode`. It never turns a launch without `--yolo` into a
-    /// bypassing one, and it cannot silence the user's own `ask` rules, which
-    /// Claude Code enforces in every mode. No-op for every other harness. Best
-    /// paired with ai-jail (see `docs/design-yolo-safety-ai-jail.md`). Set with
-    /// `AI_MEMORY_CLAUDE_TRUE_YOLO=true` or `claude_true_yolo = true` in
-    /// config.toml; `ai-memory run --true-yolo` requests it per launch.
+    /// Managed-launch settings, including the exit menu and named, env-only
+    /// presets for `ai-memory run --profile NAME`.
+    /// Profiles deliberately do not carry executable paths, native argv, or
+    /// permission-bypass flags. Configure them under `[run.profiles.<name>.env]`.
+    #[serde(default)]
+    pub run: RunSettings,
+    /// Deprecated and ignored since 3.4.3: a Claude `ai-memory run --yolo`
+    /// now always forces `bypassPermissions` (what this key used to add), so
+    /// there is nothing left to opt into. Still parsed so a config.toml or
+    /// `AI_MEMORY_CLAUDE_TRUE_YOLO` from an older release keeps loading; when
+    /// true, `ai-memory run` prints a terminal note asking to remove it.
     pub claude_true_yolo: bool,
+    /// How the generated Pi extension exposes ai-memory's MCP tools to the
+    /// model (#1988). `direct` (the default) declares every tool, as before;
+    /// `codemode` registers them with Pi's `exposure: "codemode"`, so Pi's
+    /// codemode tool lists and calls them without their schemas being sent on
+    /// every request. Read by `install-hooks --agent pi`, preview and
+    /// `--apply` alike, so regenerating the extension keeps the choice. Set
+    /// with `AI_MEMORY_PI_TOOL_EXPOSURE` or `pi_tool_exposure` in config.toml.
+    pub pi_tool_exposure: PiToolExposure,
+    /// Optional allowlist of ai-memory MCP tool names kept directly exposed in
+    /// the generated Pi extension while all other ai-memory tools are
+    /// registered as `exposure: "deferred"` and Pi's `tool_search` is
+    /// activated on `session_start` (#2428). Unset (`None`, the default) keeps
+    /// the generated extension byte-identical to `pi_tool_exposure` alone.
+    /// An empty list (`Some([])`) defers every ai-memory tool and activates
+    /// `tool_search`. Mutually exclusive with `pi_tool_exposure = "codemode"`.
+    /// Set with `AI_MEMORY_PI_DIRECT_TOOLS` or `pi_direct_tools` in
+    /// `config.toml`.
+    pub pi_direct_tools: Option<Vec<String>>,
     /// Strip root-level `anyOf`/`oneOf`/`allOf` from MCP tool input
     /// schemas (e.g. `memory_read_page`'s "exactly one of path/query"
     /// contract) on every `tools/list`, regardless of client or `?flavor=`
@@ -441,14 +611,18 @@ pub struct Config {
     /// `?flavor=gemini` marker on the MCP URL is the equivalent opt-in for one
     /// client.
     pub gemini_safe_schemas: bool,
-    /// Opt-in post-RRF reranker for `memory_query`. Only `"llm"` is
-    /// supported: LLM-as-judge over the configured LLM provider, so it
-    /// requires `AI_MEMORY_LLM_PROVIDER` too. Off by default — it puts
-    /// an LLM call on the search hot path, trading latency for recall
-    /// at the top of the ranking. On any error or timeout the query
-    /// preserves the fused, authority-adjusted order. Set with
-    /// `AI_MEMORY_RERANKER=llm`.
+    /// Opt-in post-RRF reranker for `memory_query`.
+    /// `llm` uses the configured generative provider; `decisions-choice` uses
+    /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model.
+    /// Off by default; any failure preserves the fused, authority-adjusted order.
+    /// Set with `AI_MEMORY_RERANKER`.
     pub reranker: Option<String>,
+    /// Wall-clock budget, in seconds, for one rerank call before the search
+    /// answers from the pre-rerank order. Defaults to
+    /// `ai_memory_llm::reranker::RERANK_TIMEOUT` (20s). Raise it when the
+    /// LLM chain falls back across slow free-tier candidates (a hosted 503
+    /// can take ~20s alone). Set with `AI_MEMORY_RERANK_TIMEOUT_SECS`.
+    pub rerank_timeout_secs: u64,
     /// Optional embedding provider (`openai`, `voyage`, `google` / `gemini`,
     /// or `openai-compat`).
     pub embedding_provider: Option<String>,
@@ -508,6 +682,8 @@ pub struct Config {
     pub decay: DecaySettings,
     /// Server-side scheduled maintenance. Jobs run outside hook latency.
     pub maintenance: MaintenanceSettings,
+    /// Server-side session lifecycle (idle auto-end tick).
+    pub sessions: SessionsSettings,
     /// Lower edge (inclusive) of `memory_lint`'s A5 zero-LLM
     /// contradiction-detection cosine-similarity band. Two cold pages whose
     /// embeddings sit in `[contradiction_band_min, contradiction_band_max)`
@@ -543,11 +719,27 @@ pub struct Config {
     /// LLM consolidation prompt limits. Defaults are sized for a model with a
     /// 200k-token context window.
     pub consolidation: ConsolidationSettings,
+    /// Optional context admission for query answer synthesis.
+    pub query_answer: QueryAnswerSettings,
     /// Auto-improvement reviewer. The scheduler launches background review for
     /// newly completed sessions; manual CLI/admin/MCP runs remain available.
     /// Both approve validated proposals by default unless `require_approval` is
     /// set. The SessionEnd trigger stays off by default.
     pub auto_improve: AutoImproveSettings,
+    /// Session-start handoff delivery (design: #959). Default keeps today's
+    /// automatic-claim behavior unchanged.
+    pub handoff: HandoffSettings,
+    /// Session-start unfinished-session recovery delivery. Default keeps
+    /// today's automatic delivery unchanged.
+    pub recovery: RecoverySettings,
+    /// `[profile]` — the cross-project profile: how this user usually works,
+    /// delivered to every project as defaults below the repository's rules
+    /// file (`docs/design-cross-project-profile.md`,
+    /// `docs/cross-project-profile.md`). `enabled = "auto"` (the default)
+    /// turns it on for a single-operator server, shared across every
+    /// workspace, and leaves it off for a multi-user one. Settable via
+    /// `AI_MEMORY_PROFILE__<KEY>` (for example `AI_MEMORY_PROFILE__SHARE`).
+    pub profile: ai_memory_core::profile::ProfileSettings,
     /// Privacy-strip tuning. Built-in patterns always run; this section
     /// lets the operator extend or punch holes in them.
     pub sanitize: ai_memory_core::SanitizeConfig,
@@ -558,16 +750,21 @@ pub struct Config {
     /// `AI_MEMORY_AUTH_TOKEN` env var or `[auth].bearer_token` in
     /// config.toml.
     pub auth: AuthSettings,
-    /// `[auto_scope]` — opt-in isolation of the hook-published "current
-    /// project" pointer used by MCP tools that omit `workspace`/`project`.
-    /// Default `single` mode preserves the legacy global slot; `per_session`
-    /// and `per_actor` are for shared installs. See [`AutoScopeSettings`]
+    /// `[auto_scope]` — isolation of the hook-published "current project"
+    /// pointer used by MCP tools that omit `workspace`/`project`. The default
+    /// `per_actor` mode keys it by whatever coordinate the caller has;
+    /// `per_session` keys by `session_id`, and `single` keeps the pre-v1.39
+    /// global slot. See [`AutoScopeSettings`]
     /// and [`ai_memory_core::ActiveProjectMode`].
     pub auto_scope: AutoScopeSettings,
     /// `[routing]` — how mid-session events whose cwd moved are attributed.
     /// Default `follow-cwd` preserves the historical per-event resolution;
     /// `sticky` keeps the session's project. See [`RoutingSettings`].
     pub routing: RoutingSettings,
+    /// Client-side hook spool retry policy.
+    pub hook_spool: HookSpoolSettings,
+    /// `[ingest]` — server-side drop list for tool events (#1241).
+    pub ingest: IngestSettings,
     /// Env-backed alias for hook ingest tokens per second per source.
     pub hook_rate_per_sec: f64,
     /// Env-backed alias for hook ingest burst tokens per source.
@@ -617,6 +814,29 @@ pub struct Config {
     pub runtime_env: RuntimeEnv,
 }
 
+#[derive(Clone, Default)]
+struct CapturedProcessEnv(Vec<(OsString, OsString)>);
+
+impl std::fmt::Debug for CapturedProcessEnv {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CapturedProcessEnv")
+            .field("entries", &self.0.len())
+            .finish()
+    }
+}
+
+/// Whether a captured environment key names `name`: exactly, or ignoring
+/// ASCII case where the platform's environment is case-insensitive (Windows).
+fn env_name_matches(key: &std::ffi::OsStr, name: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        key.to_str()
+            .is_some_and(|key| key.eq_ignore_ascii_case(name))
+    } else {
+        key == name
+    }
+}
+
 /// Environment-only values captured once by [`Config::load`].
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeEnv {
@@ -625,13 +845,18 @@ pub struct RuntimeEnv {
     platform_home: Option<PathBuf>,
     codex_home: Option<PathBuf>,
     codex_executable: Option<PathBuf>,
+    cursor_executable: Option<PathBuf>,
+    temp_dir: Option<PathBuf>,
     server_url: Option<String>,
     auth_token: Option<String>,
     host_cwd: Option<String>,
     scope_cwd: Option<String>,
     ignore_marker: bool,
     project_strategy: Option<String>,
+    process_env: CapturedProcessEnv,
+    capture_owner_active: bool,
     claude_code_session_id: Option<String>,
+    muse_session_id: Option<String>,
     anthropic_api_key: Option<SecretString>,
     anthropic_oauth_token: Option<SecretString>,
     openai_api_key: Option<SecretString>,
@@ -645,11 +870,19 @@ pub struct RuntimeEnv {
     copilot_client_id: Option<String>,
     voyage_api_key: Option<SecretString>,
     opencode_api_key: Option<SecretString>,
+    google_application_credentials: Option<PathBuf>,
+    cloudsdk_config: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    google_cloud_project: Option<String>,
+    google_cloud_location: Option<String>,
+    hook_spool_max_attempts: Option<String>,
+    run_require_server: Option<String>,
 }
 
 impl RuntimeEnv {
-    fn from_process() -> Self {
+    pub(crate) fn from_process() -> Self {
         let platform_home = dirs::home_dir();
+        let process_env = CapturedProcessEnv(std::env::vars_os().collect());
         Self {
             data_dir: env_path("AI_MEMORY_DATA_DIR"),
             home_dir: resolve_operator_home(
@@ -661,6 +894,8 @@ impl RuntimeEnv {
             platform_home,
             codex_home: env_path("CODEX_HOME"),
             codex_executable: env_path("AI_MEMORY_CODEX_EXECUTABLE"),
+            cursor_executable: env_path("AI_MEMORY_CURSOR_AGENT"),
+            temp_dir: Some(std::env::temp_dir()),
             server_url: env_string("AI_MEMORY_SERVER_URL"),
             auth_token: env_string("AI_MEMORY_AUTH_TOKEN"),
             host_cwd: env_string("AI_MEMORY_HOST_CWD"),
@@ -673,10 +908,15 @@ impl RuntimeEnv {
             // --project-strategy` bakes into the generated hook commands.
             // Consulted only when a marker does not pin one.
             project_strategy: env_string("AI_MEMORY_PROJECT_STRATEGY"),
+            process_env,
+            capture_owner_active: env_string("AI_MEMORY_CAPTURE_OWNER")
+                .is_some_and(|value| !value.trim().is_empty()),
             claude_code_session_id: env_string("CLAUDE_CODE_SESSION_ID"),
+            muse_session_id: env_string("MUSE_SESSION_ID"),
             anthropic_api_key: env_secret("ANTHROPIC_API_KEY"),
-            // CLAUDE_CODE_OAUTH_TOKEN is what `claude setup-token` writes;
-            // ANTHROPIC_OAUTH_TOKEN is our canonical name — accept both.
+            // CLAUDE_CODE_OAUTH_TOKEN is the name Claude Code reads the
+            // `claude setup-token` token from; ANTHROPIC_OAUTH_TOKEN is our
+            // canonical name — accept both.
             anthropic_oauth_token: env_secret("ANTHROPIC_OAUTH_TOKEN")
                 .or_else(|| env_secret("CLAUDE_CODE_OAUTH_TOKEN")),
             openai_api_key: env_secret("OPENAI_API_KEY"),
@@ -697,7 +937,26 @@ impl RuntimeEnv {
             copilot_client_id: env_string("AI_MEMORY_COPILOT_CLIENT_ID"),
             voyage_api_key: env_secret("VOYAGE_API_KEY"),
             opencode_api_key: env_secret("OPENCODE_API_KEY"),
+            // The names Google's own SDKs and `gcloud` read, so a machine already
+            // set up for Vertex AI needs nothing ai-memory-specific.
+            google_application_credentials: env_path("GOOGLE_APPLICATION_CREDENTIALS"),
+            cloudsdk_config: env_path("CLOUDSDK_CONFIG"),
+            appdata: env_path("APPDATA"),
+            google_cloud_project: env_string("GOOGLE_CLOUD_PROJECT"),
+            google_cloud_location: env_string("GOOGLE_CLOUD_LOCATION"),
+            hook_spool_max_attempts: std::env::var("AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS").ok(),
+            // A flat env var (not `AI_MEMORY_RUN__REQUIRE_SERVER`, which
+            // figment's `__` split would map onto `run.require_server`) so it
+            // reads the same way as `AI_MEMORY_RUN_AUTOWIRE`; applied in
+            // `load_with_runtime_env` instead of figment for that reason.
+            run_require_server: std::env::var("AI_MEMORY_RUN_REQUIRE_SERVER").ok(),
         }
+    }
+
+    /// Data directory captured from the process environment, if present.
+    #[must_use]
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
     }
 
     /// Host cwd forwarded by the docker wrapper, if present.
@@ -725,10 +984,43 @@ impl RuntimeEnv {
         self.ignore_marker
     }
 
+    /// `AI_MEMORY_SERVER_URL` from the process environment: an explicit
+    /// per-invocation server that outranks a marker's server profile.
+    #[must_use]
+    pub(crate) fn server_url(&self) -> Option<&str> {
+        self.server_url.as_deref()
+    }
+
     /// Install-wide `--project-strategy` default baked into the environment.
     #[must_use]
     pub fn project_strategy(&self) -> Option<&str> {
         self.project_strategy.as_deref()
+    }
+
+    /// Complete process environment captured by the single config-read path.
+    #[must_use]
+    pub fn process_env(&self) -> &[(OsString, OsString)] {
+        &self.process_env.0
+    }
+
+    /// One variable of the captured process environment. Third-party harness
+    /// homes (`CODEX_HOME`, `COPILOT_HOME`, ...) are read through here so a
+    /// command never re-reads the live environment (invariant #1) and tests
+    /// can inject them. Names match case-insensitively on Windows, as
+    /// `std::env::var_os` does there.
+    #[must_use]
+    pub(crate) fn var_os(&self, name: &str) -> Option<OsString> {
+        self.process_env
+            .0
+            .iter()
+            .find(|(key, _)| env_name_matches(key, name, cfg!(windows)))
+            .map(|(_, value)| value.clone())
+    }
+
+    /// Whether this invocation delegates native capture to an external producer.
+    #[must_use]
+    pub fn capture_owner_active(&self) -> bool {
+        self.capture_owner_active
     }
 
     /// Claude Code lifecycle session id inherited by an stdio MCP subprocess.
@@ -737,10 +1029,87 @@ impl RuntimeEnv {
         self.claude_code_session_id.as_deref()
     }
 
+    /// Meta Muse Code session id, which Muse sets for its stdio MCP servers
+    /// and hooks.
+    #[must_use]
+    pub fn muse_session_id(&self) -> Option<&str> {
+        self.muse_session_id.as_deref()
+    }
+
+    /// Hook-spool attempt override captured from the process environment.
+    #[must_use]
+    pub fn hook_spool_max_attempts(&self) -> Option<&str> {
+        self.hook_spool_max_attempts.as_deref()
+    }
+
+    /// Managed-launch fail-closed override captured from the process
+    /// environment.
+    #[must_use]
+    pub fn run_require_server(&self) -> Option<&str> {
+        self.run_require_server.as_deref()
+    }
+
     #[cfg(test)]
     pub fn with_host_cwd_for_tests(host_cwd: impl Into<String>) -> Self {
         Self {
             host_cwd: Some(host_cwd.into()),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_host_cwd_and_home_for_tests(
+        host_cwd: impl Into<String>,
+        home_dir: impl Into<String>,
+    ) -> Self {
+        Self {
+            host_cwd: Some(host_cwd.into()),
+            home_dir: Some(home_dir.into()),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_checkout_tests(
+        host_cwd: impl Into<String>,
+        home_dir: impl Into<String>,
+        server_url: Option<&str>,
+        ignore_marker: bool,
+    ) -> Self {
+        Self {
+            host_cwd: Some(host_cwd.into()),
+            home_dir: Some(home_dir.into()),
+            server_url: server_url.map(str::to_owned),
+            ignore_marker,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_session_ids_for_tests(claude_code: Option<&str>, muse: Option<&str>) -> Self {
+        Self {
+            claude_code_session_id: claude_code.map(str::to_owned),
+            muse_session_id: muse.map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_process_env_for_tests(pairs: &[(&str, &str)]) -> Self {
+        // Derive the typed capture-owner flag from the simulated process env
+        // exactly as `from_process` does, so a test that sets
+        // AI_MEMORY_CAPTURE_OWNER gets the same external-capture behavior.
+        let capture_owner_active = pairs
+            .iter()
+            .any(|(key, value)| *key == "AI_MEMORY_CAPTURE_OWNER" && !value.trim().is_empty());
+        Self {
+            process_env: CapturedProcessEnv(
+                pairs
+                    .iter()
+                    .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+                    .collect(),
+            ),
+            capture_owner_active,
             ..Self::default()
         }
     }
@@ -784,6 +1153,21 @@ pub struct AuthSettings {
     /// `Authorization: Bearer <token>`. Generate one with
     /// `ai-memory generate-auth-token`.
     pub bearer_token: Option<String>,
+    /// File holding the shared bearer token, one line, owner-only. A relative
+    /// path resolves against the data dir, so a container that mounts the data
+    /// dir at `/data` and a host client that sees it at its host path read the
+    /// same file. `ai-memory init` on a fresh data dir and `ai-memory auth
+    /// enable` set this to `auth-tokens/default`.
+    ///
+    /// Read once by [`Config::load`] into [`Self::bearer_token`].
+    /// `AI_MEMORY_AUTH_TOKEN` still wins over it; setting it together with
+    /// `bearer_token` is refused as ambiguous. A token read from here is never
+    /// written into a harness config (see [`Self::renderable_bearer_token`]).
+    pub bearer_token_file: Option<PathBuf>,
+    /// Where `bearer_token_file` resolved to and whether it held a token. Set
+    /// by [`Config::load`]; never read from or written to a config file.
+    #[serde(skip)]
+    pub(crate) token_file: Option<ResolvedTokenFile>,
     /// Create every new project `restricted` rather than `open` (#708).
     ///
     /// Off by default: a new project is open to every authenticated user, as
@@ -862,6 +1246,8 @@ impl std::fmt::Debug for AuthSettings {
                 "bearer_token",
                 &self.bearer_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("bearer_token_file", &self.bearer_token_file)
+            .field("token_file", &self.token_file)
             .field("secure_cookie", &self.secure_cookie)
             .field("root_username", &self.root_username)
             .field("root_issuer", &self.root_issuer)
@@ -889,10 +1275,192 @@ impl std::fmt::Debug for AuthSettings {
     }
 }
 
+/// `[auth].bearer_token_file` after [`Config::load`] resolved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedTokenFile {
+    /// Absolute path the token was read from.
+    pub(crate) path: PathBuf,
+    /// Whether the file held a non-blank token. A configured file that is
+    /// missing or blank leaves [`AuthSettings::bearer_token`] unset, and
+    /// `serve` refuses to start rather than run open.
+    pub(crate) loaded: bool,
+    /// Whether [`discover_root_token`] found it rather than the config naming
+    /// it, so a credential this install chose can outrank it.
+    pub(crate) discovered: bool,
+}
+
+impl AuthSettings {
+    /// The bearer an installer may write into a harness config or print in a
+    /// snippet: one the operator supplied inline (`[auth].bearer_token` or
+    /// `AI_MEMORY_AUTH_TOKEN`). A token read from `bearer_token_file` is
+    /// `None` here, because that file exists to keep the secret out of
+    /// harness configs (#552); those installs reach it through `ai-memory
+    /// mcp-bridge`, an env-var reference, or the hook credential files.
+    #[must_use]
+    pub fn renderable_bearer_token(&self) -> Option<&str> {
+        if self.token_file.as_ref().is_some_and(|file| file.loaded) {
+            return None;
+        }
+        self.bearer_token.as_deref()
+    }
+
+    /// The token file this install's bearer comes from, when it comes from
+    /// one (loaded or not).
+    #[must_use]
+    pub(crate) fn token_file_path(&self) -> Option<&Path> {
+        self.token_file.as_ref().map(|file| file.path.as_path())
+    }
+
+    /// The bearer the environment, the inline key or `[auth].bearer_token_file`
+    /// supplied, leaving out a root token only [`discover_root_token`] found.
+    #[must_use]
+    pub(crate) fn configured_bearer_token(&self) -> Option<&str> {
+        if self.token_file.as_ref().is_some_and(|file| file.discovered) {
+            return None;
+        }
+        self.bearer_token.as_deref()
+    }
+
+    /// The configured token file when it could not supply a token.
+    #[must_use]
+    pub(crate) fn missing_token_file(&self) -> Option<&Path> {
+        self.token_file
+            .as_ref()
+            .filter(|file| !file.loaded)
+            .map(|file| file.path.as_path())
+    }
+
+    /// Record a token read from `path`, the way [`Config::load`] would have.
+    /// For `auth enable`, which provisions the file after config was loaded and
+    /// re-renders wiring in the same process.
+    pub(crate) fn adopt_token_file(&mut self, path: PathBuf, token: String) {
+        self.bearer_token = Some(token);
+        self.token_file = Some(ResolvedTokenFile {
+            path,
+            loaded: true,
+            discovered: false,
+        });
+    }
+}
+
+/// Parse `AI_MEMORY_ADMISSION_WEBHOOKS_JSON`: the same webhook list a
+/// `[[admission_webhooks]]` table holds, as one JSON array.
+fn parse_admission_webhooks_json(raw: &str) -> Result<Vec<ai_memory_wiki::WebhookConfig>> {
+    serde_json::from_str(raw).with_context(|| {
+        "parsing AI_MEMORY_ADMISSION_WEBHOOKS_JSON (must be a JSON array of \
+         {name,url,timeout_ms?,failure_policy?,events,blocking?,projects?,headers?})"
+    })
+}
+
+/// Resolve each webhook header's relative `value_file` against the data dir.
+///
+/// Only the path is resolved here. The file holds a secret only the server
+/// sends, and every hook and thin client loads this same config, so it is
+/// read once by `AdmissionChain::new` when `serve` builds the chain; a missing
+/// file then stops the server, not the hooks.
+fn resolve_admission_header_files(webhooks: &mut [ai_memory_wiki::WebhookConfig], data_dir: &Path) {
+    for header in webhooks.iter_mut().flat_map(|hook| hook.headers.iter_mut()) {
+        if header.value_file.is_relative() {
+            header.value_file = data_dir.join(&header.value_file);
+        }
+    }
+}
+
+/// What [`apply_bearer_token_file`] needs to know about the load.
+struct TokenFileContext<'a> {
+    data_dir: &'a Path,
+    /// `AI_MEMORY_AUTH_TOKEN` was set (it already replaced `bearer_token`).
+    env_token: bool,
+    /// A config file exists at the path this load read.
+    config_file_exists: bool,
+    server_url: &'a str,
+}
+
+/// Resolve `[auth].bearer_token_file` against the final data dir and read it.
+///
+/// `AI_MEMORY_AUTH_TOKEN` already replaced `bearer_token` and wins here too,
+/// exactly as it wins over the inline key. Both keys set in config is
+/// refused: which one the server enforces must never be a guess.
+///
+/// With no key at all, see [`discover_root_token`].
+fn apply_bearer_token_file(auth: &mut AuthSettings, ctx: &TokenFileContext<'_>) -> Result<()> {
+    if ctx.env_token {
+        return Ok(());
+    }
+    let Some(raw) = auth
+        .bearer_token_file
+        .as_ref()
+        .filter(|path| !path.as_os_str().is_empty())
+    else {
+        discover_root_token(auth, ctx);
+        return Ok(());
+    };
+    if non_empty(auth.bearer_token.as_deref()).is_some() {
+        anyhow::bail!(
+            "[auth].bearer_token and [auth].bearer_token_file are both set; keep only one"
+        );
+    }
+    let path = if raw.is_absolute() {
+        raw.clone()
+    } else {
+        ctx.data_dir.join(raw)
+    };
+    let token = read_trimmed_secret(&path);
+    auth.token_file = Some(ResolvedTokenFile {
+        path,
+        loaded: token.is_some(),
+        discovered: false,
+    });
+    auth.bearer_token = token;
+    Ok(())
+}
+
+/// Find this install's root bearer when the config this command loaded does
+/// not name it.
+///
+/// A packaged install keeps its config outside the data dir (`init --config
+/// ~/.config/ai-memory/config.toml`, the systemd unit passes the same path),
+/// while `install-mcp`, `status` and the bridge run without `--config` and so
+/// read no config file at all. They still need the token `init` minted at
+/// `<data_dir>/auth-tokens/default`. It is used, as a file-sourced token, only
+/// when every one of these holds:
+///
+/// - no bearer is configured any other way (env, inline key, file key);
+/// - no config file exists where this load looked, so no config chose to run
+///   without one (an existing install with a config keeps its behaviour);
+/// - the server URL is loopback, so the token can only reach this machine;
+/// - no server profile named `default` is registered, whose token file this
+///   would be (#992).
+fn discover_root_token(auth: &mut AuthSettings, ctx: &TokenFileContext<'_>) {
+    if non_empty(auth.bearer_token.as_deref()).is_some()
+        || ctx.config_file_exists
+        || !crate::http_client::is_loopback_url(ctx.server_url)
+    {
+        return;
+    }
+    let path = crate::server_profiles::root_token_path(ctx.data_dir);
+    let Some(token) = read_trimmed_secret(&path) else {
+        return;
+    };
+    // An unreadable registry cannot prove the name is free.
+    let profile_named_default =
+        crate::server_profiles::root_token_name_is_registered(ctx.data_dir).unwrap_or(true);
+    if profile_named_default {
+        return;
+    }
+    auth.token_file = Some(ResolvedTokenFile {
+        path,
+        loaded: true,
+        discovered: true,
+    });
+    auth.bearer_token = Some(token);
+}
+
 /// `[auto_scope]` — controls how the hook-published "currently active
-/// project" pointer is shared across concurrent callers. The legacy default
-/// is `single` (process-wide slot, last-write-wins). Opt-in modes isolate
-/// concurrent agent runs and/or operators.
+/// project" pointer is shared across concurrent callers. The default is
+/// `per_actor` (since v1.39), which keys the pointer by whatever coordinate the
+/// caller has; `per_session` keys by `session_id`, and `single` keeps the
+/// pre-v1.39 process-wide slot (last-write-wins).
 ///
 /// Set under `[auto_scope]` in `config.toml` or via the
 /// `AI_MEMORY_AUTO_SCOPE__MODE`, `AI_MEMORY_AUTO_SCOPE__SESSION_TTL_SECS`,
@@ -900,7 +1468,7 @@ impl std::fmt::Debug for AuthSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoScopeSettings {
-    /// `single` (default), `per_session`, or `per_actor`. See
+    /// `per_actor` (default), `per_session`, or `single`. See
     /// [`ai_memory_core::ActiveProjectMode`] for full semantics.
     pub mode: ai_memory_core::ActiveProjectMode,
     /// TTL (seconds) for per-key entries in `per_session`/`per_actor`
@@ -932,15 +1500,105 @@ pub struct RoutingSettings {
     /// `follow-cwd` (default) or `sticky`. See
     /// [`ai_memory_core::MidSessionRouting`] for full semantics.
     pub mid_session: ai_memory_core::MidSessionRouting,
+    /// Opt-in (default `false`): a mid-session event that resolves through a
+    /// `.ai-memory.toml` marker to a project other than the session's own gets
+    /// that project's core brief (pinned, `_rules/`, `_slots/`) once per
+    /// project per session (#2103).
+    pub brief_on_project_change: bool,
 }
+
+/// `[ingest]`: tool events the server drops whatever the client sends
+/// (#1241). The tool lists and the event-kind list are all empty by default
+/// and apply to every project on the server. Validated once by
+/// [`Config::load`] into [`Self::drop_list`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IngestSettings {
+    /// Drop a tool event whose `tool_use_id` starts with one of these.
+    pub drop_tool_use_id_prefixes: Vec<String>,
+    /// Drop a tool event whose tool name equals one of these exactly.
+    pub drop_tool_names: Vec<String>,
+    /// Drop whole hook event kinds, whatever the client sends. Each value is a
+    /// hook event kind (e.g. `pre-tool-use`); a matching event is acknowledged
+    /// and discarded before it is stored. Empty by default (nothing dropped).
+    ///
+    /// `session-start` and `session-end` are rejected at load: the router uses
+    /// them to open and close a session, so dropping them would strand the
+    /// session state machine. Accepts either a TOML/JSON sequence
+    /// (`["pre-tool-use"]`) or a comma-separated env string
+    /// (`AI_MEMORY_INGEST__DROP_EVENTS=pre-tool-use`).
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub drop_events: Vec<String>,
+    /// Name each tool call in its observation: `tool non-file: Bash` instead
+    /// of `tool non-file`, plus the skill (`Skill`) or subagent type
+    /// (`Agent`) a Claude Code call ran. Only identifiers are kept, never a
+    /// tool's arguments, and a call a capture policy reduced to metadata stays
+    /// unnamed. Off by default (`AI_MEMORY_INGEST__RECORD_TOOL_NAMES`).
+    pub record_tool_names: bool,
+    /// Store the checkout-relative path of the one file a kept file-tool
+    /// call named, and count why the others got none (#1843). Off by default
+    /// (`AI_MEMORY_INGEST__INDEX_FILE_PATHS`).
+    pub index_file_paths: bool,
+    /// The validated list the hook router checks. Set by [`Config::load`];
+    /// never read from or written to a config file. Kept off the `Config`
+    /// stack frame because that value is constructed in short-stack CLI
+    /// entry points on Windows.
+    #[serde(skip)]
+    pub drop_list: Box<ai_memory_hooks::IngestDropList>,
+}
+
+/// Client-side hook spool retry policy.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HookSpoolSettings {
+    /// Failed drain passes before an event is dropped; zero disables this limit.
+    #[serde(
+        default = "default_hook_spool_max_attempts",
+        deserialize_with = "deserialize_hook_spool_max_attempts"
+    )]
+    pub max_attempts: u32,
+}
+
+impl Default for HookSpoolSettings {
+    fn default() -> Self {
+        Self {
+            max_attempts: default_hook_spool_max_attempts(),
+        }
+    }
+}
+
+const fn default_hook_spool_max_attempts() -> u32 {
+    DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS
+}
+
+fn deserialize_hook_spool_max_attempts<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS))
+}
+
+/// Lower bound for `llm_quota_cooldown_secs`: the transient circuit floor.
+const MIN_LLM_QUOTA_COOLDOWN_SECS: u64 = ai_memory_llm::CIRCUIT_COOLDOWN.as_secs();
+/// Upper bound for `llm_quota_cooldown_secs`: one day.
+const MAX_LLM_QUOTA_COOLDOWN_SECS: u64 = 24 * 60 * 60;
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            language: ai_memory_core::i18n::Language::English,
+            i18n: ai_memory_core::i18n::Localizer::default(),
             data_dir: default_data_dir(),
+            data_dir_explicit: false,
             bind: DEFAULT_BIND.into(),
             tcp_keepalive_secs: DEFAULT_TCP_KEEPALIVE_SECS,
             server_url: DEFAULT_SERVER_URL.into(),
+            server_url_derived_from_bind: false,
+            server_url_explicit: false,
             release_base_url: None,
             base_path: String::new(),
             home_dir: None,
@@ -949,20 +1607,33 @@ impl Default for Config {
             llm_model: None,
             llm_base_url: None,
             llm_compat_strict: true,
+            llm_compat_disable_thinking: false,
+            llm_compat_stream: None,
             llm_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
+            llm_request_metadata_headers: false,
+            bootstrap_max_concurrent: 1,
             llm_reasoning_effort: None,
+            llm_api_key_file: None,
             llm_headers: Vec::new(),
             llm_fallbacks: Vec::new(),
+            llm: BTreeMap::new(),
+            llm_task_configs: BTreeMap::new(),
             llm_fallback_configs: Vec::new(),
             llm_fallback_unresolved: Vec::new(),
+            llm_quota_cooldown_secs: ai_memory_llm::DEFAULT_QUOTA_COOLDOWN.as_secs(),
             consolidate_on_session_end: false,
             capture_assistant: false,
+            assistant_excerpt_max_bytes: ai_memory_hooks::ASSISTANT_EXCERPT_MAX_BYTES,
             backfill_on_start: true,
             run_autowire: true,
+            run: RunSettings::default(),
             claude_true_yolo: false,
+            pi_tool_exposure: PiToolExposure::default(),
+            pi_direct_tools: None,
             strip_root_combinators: false,
             gemini_safe_schemas: false,
             reranker: None,
+            rerank_timeout_secs: ai_memory_llm::reranker::RERANK_TIMEOUT.as_secs(),
             embedding_provider: None,
             embedding_model: None,
             embedding_dim: None,
@@ -971,6 +1642,7 @@ impl Default for Config {
             embedding_document_prefix: None,
             decay: DecaySettings::default(),
             maintenance: MaintenanceSettings::default(),
+            sessions: SessionsSettings::default(),
             contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
             contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
             dream: DreamSettings::default(),
@@ -978,11 +1650,17 @@ impl Default for Config {
             search: SearchSettings::default(),
             slots: SlotSettings::default(),
             consolidation: ConsolidationSettings::default(),
+            query_answer: QueryAnswerSettings::default(),
             auto_improve: AutoImproveSettings::default(),
+            handoff: HandoffSettings::default(),
+            recovery: RecoverySettings::default(),
+            profile: ai_memory_core::profile::ProfileSettings::default(),
             sanitize: ai_memory_core::SanitizeConfig::default(),
             auth: AuthSettings::default(),
             auto_scope: AutoScopeSettings::default(),
             routing: RoutingSettings::default(),
+            hook_spool: HookSpoolSettings::default(),
+            ingest: IngestSettings::default(),
             hook_rate_per_sec: 0.0,
             hook_rate_burst: 0.0,
             allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
@@ -993,10 +1671,122 @@ impl Default for Config {
     }
 }
 
+/// `[run]` settings for the managed harness launcher.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunSettings {
+    /// Offer the switch/rerun menu after a successful interactive session.
+    /// On by default; `AI_MEMORY_RUN_EXIT_PROMPT=false` or
+    /// `run --no-exit-prompt` disables it.
+    pub exit_prompt: bool,
+    /// Persisted env-only launch profiles, selected with `run --profile`.
+    pub profiles: BTreeMap<String, RunProfile>,
+    /// Fail a managed launch when the server is unreachable instead of
+    /// degrading to a serverless launch (`docs/managed-workstreams.md`).
+    /// Off by default; the `--require-server` flag and
+    /// `AI_MEMORY_RUN_REQUIRE_SERVER=true` request it per launch or per
+    /// environment.
+    pub require_server: bool,
+}
+
+impl Default for RunSettings {
+    fn default() -> Self {
+        Self {
+            exit_prompt: true,
+            profiles: BTreeMap::new(),
+            require_server: false,
+        }
+    }
+}
+
+/// One named managed-launch preset.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunProfile {
+    /// Environment overrides applied before `--env-file` and `--env`.
+    pub env: BTreeMap<String, String>,
+}
+
+/// A blank `[sanitize] allowlist` entry is a substring of every match, so it
+/// would exempt everything from redaction. The sanitizer ignores such entries
+/// too; dropping them here is where the operator hears about it.
+fn drop_blank_sanitize_allowlist_entries(sanitize: &mut ai_memory_core::SanitizeConfig) {
+    let before = sanitize.allowlist.len();
+    sanitize.allowlist.retain(|entry| !entry.trim().is_empty());
+    let dropped = before - sanitize.allowlist.len();
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            "ignoring blank [sanitize] allowlist entries: an empty entry would \
+             exempt every match from redaction"
+        );
+    }
+}
+
+fn validate_run_profiles(run: &RunSettings) -> Result<()> {
+    const MAX_PROFILES: usize = 128;
+    const MAX_PROFILE_NAME: usize = 64;
+    const MAX_ENV_PER_PROFILE: usize = 128;
+    const MAX_ENV_KEY: usize = 256;
+    const MAX_ENV_VALUE: usize = 64 * 1024;
+
+    if run.profiles.len() > MAX_PROFILES {
+        anyhow::bail!("run.profiles may contain at most {MAX_PROFILES} profiles");
+    }
+    for (name, profile) in &run.profiles {
+        if name.is_empty()
+            || name.len() > MAX_PROFILE_NAME
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            anyhow::bail!(
+                "invalid run profile name {name:?}; use 1-{MAX_PROFILE_NAME} ASCII letters, digits, '.', '_' or '-'"
+            );
+        }
+        if profile.env.len() > MAX_ENV_PER_PROFILE {
+            anyhow::bail!(
+                "run profile {name:?} may contain at most {MAX_ENV_PER_PROFILE} environment entries"
+            );
+        }
+        let mut folded = HashSet::with_capacity(profile.env.len());
+        for (key, value) in &profile.env {
+            if key.is_empty() || key.len() > MAX_ENV_KEY || key.contains(['=', '\0']) {
+                anyhow::bail!("run profile {name:?} has invalid environment key {key:?}");
+            }
+            if value.len() > MAX_ENV_VALUE || value.contains('\0') {
+                anyhow::bail!(
+                    "run profile {name:?} environment value for {key:?} is invalid or exceeds {MAX_ENV_VALUE} bytes"
+                );
+            }
+            if !folded.insert(key.to_ascii_uppercase()) {
+                anyhow::bail!(
+                    "run profile {name:?} repeats environment key {key:?} with different ASCII case"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Optional query-answer context admission. Omitted means unlimited admission.
+/// The limit counts each UTF-8 input byte as one estimated token and reserves
+/// schema, 1024 envelope units and the requested output token allowance.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueryAnswerSettings {
+    /// Conservative combined context target; not a tokenizer-exact guarantee.
+    pub max_context_tokens: Option<usize>,
+}
+
 /// `[consolidation]` LLM consolidation prompt sizing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConsolidationSettings {
+    /// Add bounded literal diagnostics from observations omitted or truncated
+    /// by the normal projection. Off by default because it widens the subset
+    /// of captured text sent to the configured provider.
+    pub verbatim_residue: bool,
     /// Approximate token target for the entire consolidation prompt:
     /// observation dump, current page body, system prompt, page conventions,
     /// slot snapshots, and the structured-output schema.
@@ -1016,15 +1806,107 @@ pub struct ConsolidationSettings {
     /// the effective char budget (default 0.8); lower it further for a corpus
     /// that is mostly non-English or code. (#884)
     pub input_token_safety_margin: f64,
+    /// Natural language for generated memory PROSE — session summaries,
+    /// cross-session lessons, dream merges, and auto-improvement proposals.
+    ///
+    /// `None` (default) keeps the existing behavior: generated prose follows
+    /// the dominant natural language of the input. Set to a language name such
+    /// as `"English"` to force every generation pass to write prose in that
+    /// language regardless of the input language. Evidence quotes, code,
+    /// identifiers, file paths, and raw session history always stay verbatim in
+    /// their original language. (#2185)
+    pub output_language: Option<String>,
 }
 
 impl Default for ConsolidationSettings {
     fn default() -> Self {
         Self {
+            verbatim_residue: false,
             max_input_tokens: ai_memory_consolidate::DEFAULT_CONSOLIDATION_MAX_INPUT_TOKENS,
             max_output_tokens: ai_memory_consolidate::DEFAULT_CONSOLIDATION_MAX_OUTPUT_TOKENS,
             input_token_safety_margin:
                 ai_memory_consolidate::DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN,
+            output_language: None,
+        }
+    }
+}
+
+/// `[handoff]` session handoff delivery and creation settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandoffSettings {
+    /// When `true` (default — unchanged behavior), a `SessionStart` that
+    /// finds a pending handoff claims it automatically, exactly as before
+    /// this setting existed.
+    ///
+    /// When `false`, `SessionStart` does not claim the handoff. It instead
+    /// renders a non-consuming notice naming the exact `handoff_id`, the
+    /// `from_agent`, and its age — mirroring the existing inbox notice
+    /// (`render_inbox_notice`): metadata only, never the stored summary
+    /// text, since a handoff's summary is written by whatever agent or
+    /// operator ended the prior session and a non-consuming notice cannot be
+    /// deliberately skipped the way `memory_handoff_accept` can be left
+    /// uncalled. The agent (or operator) picks it up explicitly with
+    /// `memory_handoff_accept` using that id. This fixes an unrelated next
+    /// session (or a non-interactive launch) silently consuming a baton
+    /// meant for a different session (#959).
+    ///
+    /// Server-wide: applies to every operator on this server. A per-project
+    /// override is intentionally left for a follow-up change.
+    pub claim_on_session_start: bool,
+    /// When `true` (default — unchanged behavior), a session-start fetch
+    /// delivers and claims a pending handoff.
+    ///
+    /// When `false`, the server delivers no handoff and posts no continuity
+    /// notice for a request that does not name `handoff`. The baton stays
+    /// open for `memory_handoff_accept`. A project's `.ai-memory.toml`
+    /// `[handoff] deliver_on_session_start` still overrides the server default
+    /// in either direction: an explicit `true` opts that project back in.
+    ///
+    /// Server-wide: applies to every operator on this server.
+    pub deliver_on_session_start: bool,
+    /// When `true` (default — unchanged behavior), ending an unmanaged session
+    /// creates an automatic open handoff for the next session.
+    ///
+    /// When `false`, `SessionEnd` writes the session summary page and
+    /// enqueues consolidation as usual, but does not create an automatic
+    /// handoff (#1043). Explicit handoffs created via `memory_handoff_begin`
+    /// and managed runs are unaffected.
+    ///
+    /// Server-wide: applies to every operator on this server.
+    pub create_on_session_end: bool,
+}
+
+impl Default for HandoffSettings {
+    fn default() -> Self {
+        Self {
+            claim_on_session_start: true,
+            deliver_on_session_start: true,
+            create_on_session_end: true,
+        }
+    }
+}
+
+/// `[recovery]` unfinished-session recovery delivery settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecoverySettings {
+    /// When `true` (default — unchanged behavior), a session start renders the
+    /// bounded unfinished-session recovery snapshot and its backfill marker.
+    ///
+    /// When `false`, the server skips that snapshot for a request that does
+    /// not name `recovery`. The source session stays open and every other
+    /// startup block — handoffs, managed context, the brief, the profile
+    /// digest, the inbox notice — is delivered as usual. A project's
+    /// `.ai-memory.toml` `[recovery] deliver_on_session_start` still overrides
+    /// the server default in either direction.
+    pub deliver_on_session_start: bool,
+}
+
+impl Default for RecoverySettings {
+    fn default() -> Self {
+        Self {
+            deliver_on_session_start: true,
         }
     }
 }
@@ -1042,8 +1924,9 @@ pub struct AutoImproveSettings {
     /// proposals are staged for audit and immediately approved through the
     /// normal wiki write path.
     pub require_approval: bool,
-    /// Whether SessionEnd should schedule a reviewer run. Defaults off so hooks
-    /// stay cheap and fire-and-forget.
+    /// Accepted so existing configs keep loading; it has no effect. Session-end
+    /// triggering stays off (`docs/auto-improvement-loop.md`, upgrade contract):
+    /// `[auto_improve.scheduler]` reviews completed sessions outside hook latency.
     pub on_session_end: bool,
     /// Minimum observations before a session is worth reviewing.
     pub min_observations: usize,
@@ -1051,7 +1934,7 @@ pub struct AutoImproveSettings {
     pub min_session_duration_secs: u64,
     /// Minimum model confidence accepted by validation.
     pub min_confidence: f32,
-    /// Approximate chars/4 prompt budget for review input.
+    /// Approximate bytes/4 budget for the complete reviewer input.
     pub max_input_tokens: usize,
     /// Maximum validated proposals returned from one run.
     pub max_proposals_per_run: usize,
@@ -1086,6 +1969,10 @@ pub struct AutoImproveSettings {
     pub max_procedure_page_tokens: usize,
     /// Whether future reviewers may include raw observation fallback details.
     pub include_raw_fallback: bool,
+    /// List the reserved `_global` scope's page titles to the reviewer,
+    /// read-only, and refuse a full-page proposal that reuses one of their
+    /// paths or titles. Off by default (#1212).
+    pub include_global_titles: bool,
     /// Synthetic actor used for autonomous proposal provenance.
     pub proposal_actor: String,
     /// Wiki-relative folder for non-indexed pending proposal sidecars.
@@ -1100,6 +1987,9 @@ pub struct AutoImproveEvalSettings {
     pub enabled: bool,
     /// Executable command plus whitespace-separated args. Executed directly, not through a shell.
     pub command: String,
+    /// Built-in scorer, run in-process. `structure` is the only one; it is
+    /// mutually exclusive with `command` (#1638).
+    pub builtin: String,
     /// Timeout per proposal eval command.
     pub timeout_secs: u64,
     /// Wiki path prefixes that require eval when enabled.
@@ -1113,6 +2003,7 @@ impl Default for AutoImproveEvalSettings {
         Self {
             enabled: false,
             command: String::new(),
+            builtin: String::new(),
             timeout_secs: 120,
             targets: ai_memory_consolidate::default_auto_improve_eval_targets(),
             min_delta: 0.0,
@@ -1193,6 +2084,7 @@ impl Default for AutoImproveSettings {
             max_procedure_page_tokens:
                 ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_PROCEDURE_PAGE_TOKENS,
             include_raw_fallback: false,
+            include_global_titles: false,
             proposal_actor: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_PROPOSAL_ACTOR.into(),
             pending_path: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_PENDING_PATH.into(),
         }
@@ -1251,11 +2143,18 @@ pub struct MaintenanceSettings {
     /// persist cadence across restarts; overdue work starts after a bounded
     /// startup delay.
     pub lint_interval_secs: u64,
+    /// Interval for lint with the LLM contradiction pass (#2021). `0` (the
+    /// default) disables this job, because each run makes one `[llm.lint]`
+    /// provider call per project with enough semantic pages. Without a lint
+    /// provider the job is skipped with one startup warning. Cadence persists
+    /// like `lint_interval_secs`, and while it is on the rule-based run keeps
+    /// the last LLM findings in `_lint/report.md`.
+    pub lint_llm_interval_secs: u64,
     /// Interval for embedding backfill. `0` disables this job.
     /// Defaults to off because it may call a paid provider.
     pub embedding_backfill_interval_secs: u64,
     /// Opt-in reconcile-delete safety net (#929). When `true`, the watcher's
-    /// 30s reconcile pass tombstones (`is_latest = 0` + `superseded_at`, never
+    /// 300s reconcile pass tombstones (`is_latest = 0` + `superseded_at`, never
     /// a filesystem touch or a BLOCKING admission dispatch) an OKF-imported
     /// content page (session summary pages are excluded — a same-workspace
     /// `move-session` re-home can leave one with a correct row and no file, a
@@ -1288,10 +2187,26 @@ impl Default for MaintenanceSettings {
             enabled: true,
             forget_sweep_interval_secs: 86_400,
             lint_interval_secs: 86_400,
+            lint_llm_interval_secs: 0,
             embedding_backfill_interval_secs: 0,
             reconcile_tombstones_deleted_pages: false,
         }
     }
+}
+
+/// `[sessions]` server-side session lifecycle.
+///
+/// Env form: `AI_MEMORY_SESSIONS__IDLE_END_AFTER_HOURS=24`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionsSettings {
+    /// Hours of silence after which the maintenance tick ends an open
+    /// session that never received a `SessionEnd` (crashed harness, closed
+    /// terminal, timed-out hook): summary page + consolidation job, no
+    /// handoff. `0` (the default) disables the tick — the explicit
+    /// `finalize-on-exit` / `repair-backfill-timestamps` path stays the only
+    /// end for sessions an operator may still come back to.
+    pub idle_end_after_hours: u32,
 }
 
 /// `[dream]` — the opt-in LLM dream pass (docs/design-memory-aging.md §B2–B4).
@@ -1365,6 +2280,7 @@ impl DreamSettings {
     pub fn dream_config(
         self,
         embedding: Option<ai_memory_consolidate::EmbeddingCoord>,
+        output_language: Option<String>,
     ) -> ai_memory_consolidate::DreamConfig {
         ai_memory_consolidate::DreamConfig {
             enabled: self.enabled,
@@ -1374,16 +2290,19 @@ impl DreamSettings {
             max_clusters_per_run: self.max_clusters_per_run,
             min_cold_pages: self.min_cold_pages,
             idle_window_secs: self.idle_window_secs,
+            output_language,
         }
     }
 }
 
-/// `[retrieval]` opt-in ranking signals layered on the RRF fusion in
-/// `memory_query`. Every default leaves ranking byte-identical to a store
+/// `[retrieval]` ranking signals layered on the RRF fusion in
+/// `memory_query`. Only `observation_stream` is on by default; with it
+/// turned off, every other default leaves ranking byte-identical to a store
 /// that never heard of this section.
 ///
 /// Env form: `AI_MEMORY_RETRIEVAL__QUERY_INTENT=true`,
-/// `AI_MEMORY_RETRIEVAL__ABSTRACT_VECTORS=true`.
+/// `AI_MEMORY_RETRIEVAL__ABSTRACT_VECTORS=true`,
+/// `AI_MEMORY_RETRIEVAL__OBSERVATION_STREAM=false`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RetrievalSettings {
@@ -1405,6 +2324,44 @@ pub struct RetrievalSettings {
     /// `confidence` into its authority factor, inside the existing bounds.
     /// OFF by default: enabling it is gated on a positive R2 delta.
     pub belief_authority_weight: f64,
+    /// Add the observation-evidence stream (R1) to the RRF fusion: matching
+    /// observation bodies vote, once per session, for that session's latest
+    /// `sessions/<id>.md` page in the same project. Read-only; the wiki is
+    /// not enlarged. ON by default; `false` restores the previous ranking.
+    pub observation_stream: bool,
+    /// Weight subtracted from the authority factor of a page whose current
+    /// version carries open `stale`/`wrong` feedback (#1941). `0.0` (the
+    /// default) is inert. Positive demotes the flagged page inside the
+    /// existing authority bounds until a rewrite clears the feedback.
+    pub feedback_demotion: f64,
+    /// Weight of the query-scoped implicit-signal boost (#1941): a page that
+    /// was read (or marked `helpful`) after a similar earlier query gains up
+    /// to `weight * similarity` in authority. `0.0` (the default) is inert —
+    /// nothing is captured and nothing is boosted.
+    pub query_signal_weight: f64,
+    /// Default number of hits `memory_query` returns when a call gives no
+    /// explicit `limit` and the queried project carries no stored
+    /// `default_result_limit` of its own (#2038). `None` (the default) keeps
+    /// the built-in default of 10. A per-project marker value and an explicit
+    /// per-call `limit` both override this; all three are clamped to `1..=100`.
+    pub default_result_limit: Option<usize>,
+    /// Lowest calibrated reranker relevance a `memory_query` hit may have when
+    /// a call gives no explicit `min_relevance` and the queried project carries
+    /// no stored `min_relevance` of its own (#2038). `None` (the default)
+    /// applies no floor. A per-project marker value and an explicit per-call
+    /// `min_relevance` both override this; all three are bounded to `0.0..=1.0`.
+    /// The threshold needs a configured reranker — a query that sets it with
+    /// none available is rejected, never silently applied to the RRF rank.
+    pub min_relevance: Option<f32>,
+    /// Record each single-project `memory_query` call to a per-session
+    /// retrieval history a read-only `/web` dashboard renders, so retrieval
+    /// accuracy can be inspected and noisy results debugged (#2038). `false`
+    /// (the default) records nothing; turning it off never disables retrieval.
+    pub record_history: bool,
+    /// Newest-N retrieval records kept per `(workspace, project, session)` when
+    /// `record_history` is on (#2038). `None` (the default) keeps the built-in
+    /// cap; a value is floored to 1 so recording is never silently inert.
+    pub history_retention_per_session: Option<usize>,
 }
 
 impl Default for RetrievalSettings {
@@ -1415,6 +2372,13 @@ impl Default for RetrievalSettings {
             session_recall_bonus: base.session_recall_bonus,
             abstract_vectors: base.abstract_vectors,
             belief_authority_weight: base.belief_authority_weight,
+            observation_stream: base.observation_stream,
+            feedback_demotion: base.feedback_demotion,
+            query_signal_weight: base.query_signal_weight,
+            default_result_limit: None,
+            min_relevance: None,
+            record_history: false,
+            history_retention_per_session: None,
         }
     }
 }
@@ -1431,6 +2395,12 @@ impl RetrievalSettings {
             // supported pages; clamp it out so misconfiguration is inert, not
             // inverted.
             belief_authority_weight: self.belief_authority_weight.max(0.0),
+            observation_stream: self.observation_stream,
+            // Same clamp for the two feedback-informed weights: a negative
+            // demotion would *promote* flagged pages and a negative signal
+            // weight would penalize confirmed ones.
+            feedback_demotion: self.feedback_demotion.max(0.0),
+            query_signal_weight: self.query_signal_weight.max(0.0),
         }
     }
 }
@@ -1475,7 +2445,8 @@ pub struct SearchSettings {
 #[serde(default)]
 pub struct FtsSettings {
     /// Words dropped from a bare (non-explicit-syntax) natural-language FTS
-    /// query before the OR-join
+    /// query, and from the bag-of-words fallback for syntax that does not
+    /// parse, before the OR-join
     /// (`ai_memory_store::fts_query::prepare_fts5_query`).
     ///
     /// - **Absent** (the default, `None`): the built-in English list —
@@ -1497,7 +2468,8 @@ pub struct FtsSettings {
     /// `"não"`. Also note the filter matches whitespace-split raw tokens
     /// before any punctuation handling, so an entry never matches a token
     /// with attached punctuation (`"de,"`, `"que?"`) — the same limitation
-    /// English stopwords have always had.
+    /// English stopwords have always had. The fallback for syntax that does
+    /// not parse strips quotes and parens first, and keeps quoted words.
     ///
     /// A non-English or mixed-language wiki should set this to that
     /// language's function words, or to `[]`: left unset, only the built-in
@@ -1572,6 +2544,82 @@ impl FtsSettings {
     }
 }
 
+/// Point `server_url` at the server `bind` starts, when nothing named one
+/// (#1269).
+///
+/// Only runs when neither the config file nor `AI_MEMORY_SERVER_URL` set
+/// `server_url` (`explicit_server_url`), even to the default URL itself.
+///
+/// Rules, matching the reporter's proposal:
+/// - an unspecified address becomes loopback, because it is not itself a
+///   reachable target (`0.0.0.0` -> `127.0.0.1`, `[::]` -> `[::1]`);
+/// - any other host is used as given, hostname included, since the server may
+///   bind a name this process cannot resolve the same way;
+/// - a `bind` that does not parse as `host:port` leaves the default URL alone
+///   rather than building one out of a fragment. `serve` still rejects the bad
+///   bind at startup, so the operator sees the real error there.
+///
+/// The default `bind` derives exactly [`DEFAULT_SERVER_URL`], so an install
+/// that never touched either key is byte-identical to before.
+fn derive_server_url_from_bind(config: &mut Config, explicit_server_url: bool) {
+    if explicit_server_url || config.server_url != DEFAULT_SERVER_URL {
+        return;
+    }
+    // A bind that differs from the default is the case this exists for; the
+    // default derives the same URL, so skip the parse entirely for it.
+    if config.bind == DEFAULT_BIND {
+        return;
+    }
+    let Some(url) = server_url_for_bind(&config.bind) else {
+        return;
+    };
+    // A bind that resolves to the default URL anyway (a container's
+    // `0.0.0.0:49374`) changes nothing, so it is not marked derived.
+    if url == DEFAULT_SERVER_URL {
+        return;
+    }
+    config.server_url = url;
+    config.server_url_derived_from_bind = true;
+}
+
+/// The client URL for one `bind` value, or `None` when it is not a
+/// `host:port` this can turn into a URL.
+///
+/// Parsed by hand rather than with `SocketAddr` so a HOSTNAME survives: a
+/// server may bind `memory.lan:9000`, and resolving it here would both change
+/// which address the client dials and fail outright on a host this process
+/// cannot resolve but the server can.
+fn server_url_for_bind(bind: &str) -> Option<String> {
+    let bind = bind.trim();
+    // Split on the LAST colon so an IPv6 literal in brackets, which contains
+    // colons of its own, keeps its host in one piece.
+    let (host, port) = bind.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    // Port 0 asks the OS for any free port, so no client can know it in
+    // advance; keep the default URL.
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let host = if host == "0.0.0.0" {
+        "127.0.0.1".to_string()
+    } else if host == "[::]" {
+        "[::1]".to_string()
+    } else if host.starts_with('[') {
+        // An IPv6 literal must carry its brackets into the URL.
+        if !host.ends_with(']') {
+            return None;
+        }
+        host.to_string()
+    } else if host.contains(':') {
+        // A bare IPv6 literal, or a bracketed one split wrong. Rejecting is
+        // safer than emitting a URL whose host cannot be read back.
+        return None;
+    } else {
+        host.to_string()
+    };
+    Some(format!("http://{host}:{port}"))
+}
+
 /// Parse the `AI_MEMORY_SEARCH_FTS_STOPWORDS` env override into
 /// `config.search.fts.stopwords`, following the CSV-string convention
 /// `deserialize_string_or_vec` already uses for `allowed_hosts` /
@@ -1604,15 +2652,49 @@ fn apply_fts_stopwords_env(config: &mut Config, raw: Option<&str>) {
     );
 }
 
+fn apply_hook_spool_max_attempts_env(config: &mut Config, raw: Option<&str>) {
+    let Some(raw) = raw else { return };
+    config.hook_spool.max_attempts = raw
+        .trim()
+        .parse()
+        .unwrap_or(DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS);
+}
+
+/// `AI_MEMORY_RUN_REQUIRE_SERVER` only ever turns the fail-closed behavior
+/// on: an absent, blank, or non-truthy value leaves whatever `config.toml`
+/// selected, and only an explicit truthy spelling overrides it to on.
+fn apply_run_require_server_env(config: &mut Config, raw: Option<&str>) {
+    let Some(raw) = raw else { return };
+    if crate::marker::is_truthy(raw) {
+        config.run.require_server = true;
+    }
+}
+
+/// Configured post-fusion reranking backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RerankerBackend {
+    /// Judge candidates through the configured generative provider.
+    Llm,
+    /// Compare candidates with one direct OpenAI Decisions Choice request.
+    DecisionsChoice,
+}
+
 impl Config {
     /// Load the merged configuration: defaults → file → env → CLI.
     ///
     /// # Errors
     /// Returns an error if the config file is malformed or any required
     /// field is missing.
+    #[cfg(test)]
     pub fn load(config_path: Option<&Path>, cli_data_dir: Option<PathBuf>) -> Result<Self> {
-        let runtime_env = RuntimeEnv::from_process();
+        Self::load_with_runtime_env(config_path, cli_data_dir, RuntimeEnv::from_process())
+    }
 
+    pub(crate) fn load_with_runtime_env(
+        config_path: Option<&Path>,
+        cli_data_dir: Option<PathBuf>,
+        runtime_env: RuntimeEnv,
+    ) -> Result<Self> {
         // Figure out where the config file *would* live so we can read it
         // before knowing the final data dir. CLI > env > default.
         let probe_data_dir = cli_data_dir
@@ -1652,6 +2734,17 @@ impl Config {
         if let Some(token) = runtime_env.auth_token.clone() {
             config.auth.bearer_token = Some(token);
         }
+        // Whether the file or the environment named a server URL. `server_url`
+        // is the one key #1269 derives rather than only defaulting, and the
+        // derivation must not fire when either source set it, even to the
+        // default URL itself, so the file is asked for the key rather than
+        // the loaded value being compared against the default.
+        let explicit_server_url = runtime_env.server_url.is_some()
+            || (resolved_config_path.exists()
+                && Figment::from(Toml::file(&resolved_config_path))
+                    .find_value("server_url")
+                    .is_ok());
+        config.server_url_explicit = explicit_server_url;
         if let Some(server_url) = runtime_env.server_url.clone() {
             config.server_url = server_url;
         }
@@ -1664,12 +2757,7 @@ impl Config {
         if let Ok(raw) = std::env::var("AI_MEMORY_ADMISSION_WEBHOOKS_JSON")
             && !raw.trim().is_empty()
         {
-            let parsed: Vec<ai_memory_wiki::WebhookConfig> = serde_json::from_str(&raw)
-                .with_context(|| {
-                    "parsing AI_MEMORY_ADMISSION_WEBHOOKS_JSON (must be a JSON array of \
-                     {name,url,timeout_ms?,failure_policy?,events})"
-                })?;
-            config.admission_webhooks = parsed;
+            config.admission_webhooks = parse_admission_webhooks_json(&raw)?;
         }
         // FTS stopword list (issue #953): CSV env override, applied as data
         // (see `apply_fts_stopwords_env`'s doc comment for why this can't go
@@ -1680,6 +2768,16 @@ impl Config {
                 .ok()
                 .as_deref(),
         );
+        apply_hook_spool_max_attempts_env(&mut config, runtime_env.hook_spool_max_attempts());
+        apply_run_require_server_env(&mut config, runtime_env.run_require_server());
+        // The flat spelling would otherwise resolve to `run_exit_prompt`,
+        // not `run.exit_prompt`, through figment's `__` split.
+        if let Some(raw) = runtime_env.var_os("AI_MEMORY_RUN_EXIT_PROMPT") {
+            config.run.exit_prompt = raw
+                .to_str()
+                .and_then(|value| value.trim().parse().ok())
+                .context("AI_MEMORY_RUN_EXIT_PROMPT must be true or false")?;
+        }
 
         // Home is captured once in RuntimeEnv (config-read-path invariant);
         // threaded to the resolver guard and startup heal so neither reads the
@@ -1689,6 +2787,14 @@ impl Config {
         // so the #103 catch-all guard is not inert there.
         config.home_dir = runtime_env.home_dir.as_deref().and_then(normalize_home_dir);
 
+        // As with `server_url`, the file is asked for the key: a chosen dir
+        // equal to the default still counts as chosen.
+        config.data_dir_explicit = cli_data_dir.is_some()
+            || runtime_env.data_dir.is_some()
+            || (resolved_config_path.exists()
+                && Figment::from(Toml::file(&resolved_config_path))
+                    .find_value("data_dir")
+                    .is_ok());
         // CLI override always wins (figment doesn't see it because clap has
         // already parsed the flag into `cli_data_dir`).
         if let Some(dir) = cli_data_dir {
@@ -1698,7 +2804,50 @@ impl Config {
         }
 
         config.data_dir = canonicalise_or_keep(&config.data_dir);
+        // #1269: with neither the file nor the environment naming a server
+        // URL, reach the server this same config starts rather than the
+        // compiled-in default. A thin client that ignored `bind` either failed
+        // (nothing on the default port) or, worse, operated on whatever
+        // server WAS on the default port -- which is how the reporter wrote
+        // test pages into their real store.
+        derive_server_url_from_bind(&mut config, explicit_server_url);
+        // After the data dir is final, as for the bearer token file below.
+        resolve_admission_header_files(&mut config.admission_webhooks, &config.data_dir);
+        config.llm_api_key_file = config
+            .llm_api_key_file
+            .take()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| config.data_dir.join(path));
+        apply_bearer_token_file(
+            &mut config.auth,
+            &TokenFileContext {
+                data_dir: &config.data_dir,
+                env_token: runtime_env.auth_token.is_some(),
+                config_file_exists: resolved_config_path.exists(),
+                server_url: &config.server_url,
+            },
+        )?;
+        config.i18n = ai_memory_core::i18n::Localizer::new(config.language);
         config.runtime_env = runtime_env;
+
+        validate_run_profiles(&config.run)?;
+        if config.profile.max_output_tokens == 0 {
+            anyhow::bail!("profile.max_output_tokens must be at least 1");
+        }
+        drop_blank_sanitize_allowlist_entries(&mut config.sanitize);
+
+        // The idle auto-end tick turns `idle_end_after_hours` into a
+        // microsecond cutoff: a value above a year is a configuration
+        // mistake (a typo of minutes for days), and a huge value would also
+        // push the cutoff microsecond arithmetic toward `i64` overflow.
+        // Bound it at load rather than at 3am inside the tick.
+        if config.sessions.idle_end_after_hours > 8760 {
+            anyhow::bail!(
+                "sessions.idle_end_after_hours must be 0 (off) or at most 8760 hours \
+                 (one year); got {}",
+                config.sessions.idle_end_after_hours
+            );
+        }
 
         if !config.decay.breadth_weight.is_finite() || config.decay.breadth_weight < 0.0 {
             anyhow::bail!(
@@ -1739,6 +2888,14 @@ impl Config {
         if config.decay.observation_prune_batch == 0 {
             anyhow::bail!("decay.observation_prune_batch must be greater than zero");
         }
+        // The same fail-closed rule for the opt-in ledger sweep: a negative
+        // age is not a cutoff, and this pass deletes files.
+        if config.decay.ledger_retention_months < 0 {
+            anyhow::bail!(
+                "decay.ledger_retention_months must be greater than or equal to zero \
+                 (0 disables ledger deletion)"
+            );
+        }
         // A5 zero-LLM contradiction band (`memory_lint`): both edges must be
         // finite and inside cosine similarity's own range, and the band must
         // be non-empty. An inverted or out-of-range band would either
@@ -1767,6 +2924,66 @@ impl Config {
         if let Err(message) = config.search.fts.validate() {
             anyhow::bail!("{message}");
         }
+        // The default result count is the same `1..=100` window `memory_query`
+        // clamps a per-call `limit` to (#2038). Reject an out-of-range global
+        // default at startup rather than silently clamping a `0` to `1` or a
+        // `500` to `100` and running queries no one asked for.
+        if let Some(limit) = config.retrieval.default_result_limit
+            && !(1..=100).contains(&limit)
+        {
+            anyhow::bail!(
+                "retrieval.default_result_limit must be between 1 and 100 (got {limit}); it sets \
+                 how many hits memory_query returns when a call gives no explicit limit"
+            );
+        }
+        // The relevance floor is a calibrated `0.0..=1.0` reranker score (#2038).
+        // Reject an out-of-range global default at startup (NaN included, since
+        // it fails the range check) rather than silently ignoring a value the
+        // operator clearly meant.
+        if let Some(min_relevance) = config.retrieval.min_relevance
+            && !(0.0..=1.0).contains(&min_relevance)
+        {
+            anyhow::bail!(
+                "retrieval.min_relevance must be between 0 and 1 (got {min_relevance}); it sets the \
+                 lowest calibrated reranker relevance a memory_query hit may have when a call gives \
+                 no explicit min_relevance"
+            );
+        }
+        // A zero retention cap would delete every record the moment it was
+        // written, making an opted-in dashboard silently empty. Reject it loudly
+        // rather than ship a feature that looks on but keeps nothing (#2038).
+        if let Some(0) = config.retrieval.history_retention_per_session {
+            anyhow::bail!(
+                "retrieval.history_retention_per_session must be at least 1 (got 0); it caps how \
+                 many retrieval records are kept per session when retrieval.record_history is on"
+            );
+        }
+        config.ingest.drop_list = Box::new(
+            ai_memory_hooks::IngestDropList::new(
+                config.ingest.drop_tool_use_id_prefixes.clone(),
+                config.ingest.drop_tool_names.clone(),
+                &config.ingest.drop_events,
+            )
+            .map_err(|message| anyhow::anyhow!(message))?,
+        );
+        // One scorer per gate: an operator who set both meant one of them, and
+        // silently ignoring the builtin (as the gate does) would leave a config
+        // that reads as if it ran both (#1638).
+        let eval = &config.auto_improve.eval;
+        if !eval.builtin.trim().is_empty() && !eval.command.trim().is_empty() {
+            anyhow::bail!(
+                "auto_improve.eval.builtin and auto_improve.eval.command are mutually exclusive; \
+                 remove one (builtin `structure` runs in-process, a command runs your own scorer)"
+            );
+        }
+        let builtin = eval.builtin.trim();
+        if !builtin.is_empty() && builtin != "structure" {
+            anyhow::bail!(
+                "auto_improve.eval.builtin `{builtin}` is not a known scorer; the only one is \
+                 `structure`"
+            );
+        }
+
         // A4 entropy filter thresholds: reject an unusable threshold at startup
         // rather than silently ignoring it on the first experience pass.
         if let Err(message) = config
@@ -1778,16 +2995,77 @@ impl Config {
             anyhow::bail!("auto_improve.scheduler.experience_{message}");
         }
 
+        // The language name is interpolated into an LLM system prompt, so keep
+        // it to a short single-line name (#2185).
+        const MAX_OUTPUT_LANGUAGE_CHARS: usize = 40; // keep in sync with the message below
+        config.consolidation.output_language = config
+            .consolidation
+            .output_language
+            .take()
+            .map(|lang| lang.trim().to_owned())
+            .filter(|lang| !lang.is_empty());
+        if let Some(lang) = &config.consolidation.output_language
+            && (lang.chars().count() > MAX_OUTPUT_LANGUAGE_CHARS
+                || lang.chars().any(char::is_control))
+        {
+            anyhow::bail!(
+                "consolidation.output_language must be a single-line language name of at most \
+                 40 characters with no control characters"
+            );
+        }
+
+        // The safety margin scales the input budget, so a non-positive value
+        // would starve every prompt and one above 1.0 would loosen the budget
+        // past the nominal token limit it is meant to tighten (#884). NaN also
+        // fails every comparison below, so it is rejected here too.
+        //
+        // Validated before the floor check below, which needs a trustworthy
+        // margin to compute the effective budget.
+        let safety_margin = config.consolidation.input_token_safety_margin;
+        if !(safety_margin > 0.0 && safety_margin <= 1.0) {
+            anyhow::bail!(
+                "consolidation.input_token_safety_margin must be in (0.0, 1.0] \
+                 (got {safety_margin}); it scales the approximate input-token budget"
+            );
+        }
+
         // Fail at startup rather than shipping a prompt that is all scaffolding
         // and no observations: below this floor the fixed system prompt and page
         // conventions consume the entire budget, so every consolidation would
         // either be evidence-free or rejected by the provider.
+        //
+        // The floor is a *character* budget -- what the builders actually need
+        // to hold the fixed prompts plus MIN_OBSERVATION_RESERVE_CHARS of
+        // evidence -- expressed in tokens at the default margin. Comparing the
+        // configured budget against it therefore has to put both sides on the
+        // same footing: the configured budget at ITS margin, the requirement at
+        // the DEFAULT margin.
+        //
+        // Scoring the configured side at the default margin instead would make
+        // the check a no-op, because the margin cancels out of both sides and
+        // it collapses back to `max_input_tokens < MIN_CONSOLIDATION_MAX_INPUT_TOKENS`
+        // -- the raw-count comparison this replaced. Doing it this way is what
+        // makes a lowered margin demand more tokens, which is the point: the
+        // margin exists to buy headroom on dense corpora (#884), and buying it
+        // by shrinking the budget below what the prompt needs is exactly the
+        // case that used to pass and then omit every observation (#1234).
         let min_input_tokens = ai_memory_consolidate::MIN_CONSOLIDATION_MAX_INPUT_TOKENS;
-        if config.consolidation.max_input_tokens < min_input_tokens {
+        let required_input_chars = ai_memory_consolidate::effective_input_chars(
+            min_input_tokens,
+            ai_memory_consolidate::DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN,
+        );
+        let effective_input_chars = ai_memory_consolidate::effective_input_chars(
+            config.consolidation.max_input_tokens,
+            safety_margin,
+        );
+        if effective_input_chars < required_input_chars {
             anyhow::bail!(
-                "consolidation.max_input_tokens must be at least {min_input_tokens} \
-                 (got {}); below that the system prompt and page conventions leave \
-                 no room for observations",
+                "consolidation.max_input_tokens must leave at least {required_input_chars} \
+                 characters for the prompt ({min_input_tokens} tokens at the default \
+                 input_token_safety_margin) (got {}, which is {effective_input_chars} at \
+                 input_token_safety_margin = {safety_margin}); below that the system \
+                 prompt and page conventions leave no room for observations. Raise \
+                 max_input_tokens, or raise input_token_safety_margin towards 1.0",
                 config.consolidation.max_input_tokens
             );
         }
@@ -1799,21 +3077,6 @@ impl Config {
                 config.consolidation.max_output_tokens
             );
         }
-        // The safety margin scales the input budget, so a non-positive value
-        // would starve every prompt and one above 1.0 would loosen the budget
-        // past the nominal token limit it is meant to tighten (#884). NaN also
-        // fails every comparison below, so it is rejected here too.
-        let safety_margin = config.consolidation.input_token_safety_margin;
-        if !(safety_margin > 0.0 && safety_margin <= 1.0) {
-            anyhow::bail!(
-                "consolidation.input_token_safety_margin must be in (0.0, 1.0] \
-                 (got {safety_margin}); it scales the approximate input-token budget"
-            );
-        }
-        // The safety margin scales the input budget, so a non-positive value
-        // would starve every prompt and one above 1.0 would loosen the budget
-        // past the nominal token limit it is meant to tighten (#884). NaN also
-        // fails every comparison below, so it is rejected here too.
         // Zero (or a sub-second remainder rounded down) would cut every
         // provider request off before it is sent.
         if config.llm_timeout_secs == 0 {
@@ -1823,6 +3086,36 @@ impl Config {
                 config.llm_timeout_secs
             );
         }
+        // Zero would admit no bootstrap run at all: every request would
+        // wait forever for a slot.
+        if config.bootstrap_max_concurrent == 0 {
+            anyhow::bail!(
+                "bootstrap_max_concurrent must be at least 1 (got 0); \
+                 AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT counts concurrent runs"
+            );
+        }
+        // Below the transient circuit floor a quota-exhausted primary would be
+        // re-probed more often than a merely rate-limited one; above a day it
+        // would outlive any provider's quota window.
+        if !(MIN_LLM_QUOTA_COOLDOWN_SECS..=MAX_LLM_QUOTA_COOLDOWN_SECS)
+            .contains(&config.llm_quota_cooldown_secs)
+        {
+            anyhow::bail!(
+                "llm_quota_cooldown_secs must be between {MIN_LLM_QUOTA_COOLDOWN_SECS} and \
+                 {MAX_LLM_QUOTA_COOLDOWN_SECS} seconds (got {}); \
+                 AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS is read in seconds",
+                config.llm_quota_cooldown_secs
+            );
+        }
+        // Zero would time out every rerank before the provider is called,
+        // silently turning reranking off while it still reports as enabled.
+        if config.rerank_timeout_secs == 0 {
+            anyhow::bail!(
+                "rerank_timeout_secs must be at least 1 second (got {}); \
+                 AI_MEMORY_RERANK_TIMEOUT_SECS is read in seconds",
+                config.rerank_timeout_secs
+            );
+        }
         // Parsed (and discarded) here so a malformed header list is rejected
         // at startup rather than on the first consolidation pass. The typed
         // value is rebuilt by `llm_provider_config`: `ExtraHeaders` is not
@@ -1830,7 +3123,8 @@ impl Config {
         config
             .llm_extra_headers()
             .context("parsing AI_MEMORY_LLM_HEADERS / llm_headers")?;
-        validate_auth_secrets(&config.auth)?;
+        validate_auth_settings(&config.auth)?;
+        validate_pi_direct_tools(config.pi_tool_exposure, config.pi_direct_tools.as_deref())?;
 
         // Validated and resolved eagerly, unlike the primary provider (which
         // stays lazily checked at `serve` startup): a fallback can otherwise
@@ -1844,48 +3138,73 @@ impl Config {
         // `ai-memory status`. It is recorded here and enforced by
         // `require_llm_fallback_credentials` at `serve` startup and by
         // `llm_provider_chain`, so the server still fails closed.
-        let mut fallback_configs = Vec::with_capacity(config.llm_fallbacks.len());
         let mut unresolved = Vec::new();
-        for (i, profile) in config.llm_fallbacks.iter().enumerate() {
-            let (resolved_key, missing) = match non_empty(profile.api_key_env.as_deref()) {
-                Some(name) => match env_string(name) {
-                    Some(key) => (Some(SecretString::from(key)), None),
-                    None => (
-                        // Stands in for the absent key so the rest of the
-                        // profile is still validated eagerly below; the
-                        // config built from it is discarded.
-                        Some(SecretString::from(UNRESOLVED_FALLBACK_KEY)),
-                        Some(format!(
-                            "llm_fallbacks[{i}].api_key_env={name} is set but the \
-                             environment variable is missing or empty"
-                        )),
-                    ),
-                },
-                None => (None, None),
-            };
-            let provider_cfg = config
-                .fallback_provider_config(i, profile, resolved_key)
-                .with_context(|| format!("validating llm_fallbacks[{i}]"))?;
-            // Constructed and discarded so a malformed profile (missing
-            // base_url, bad credential shape) fails startup instead of
-            // silently sitting unused until the primary has an outage.
-            build_provider(provider_cfg.clone())
-                .with_context(|| format!("building llm_fallbacks[{i}]"))?;
-            match missing {
-                Some(message) => unresolved.push(message),
-                None => fallback_configs.push(provider_cfg),
+        config.llm_fallback_configs =
+            config.resolve_fallbacks("llm_fallbacks", &config.llm_fallbacks, &mut unresolved)?;
+        let mut tasks = BTreeMap::new();
+        for (name, task) in &config.llm {
+            if LlmWorkload::from_config_key(name).is_none() {
+                anyhow::bail!("unknown LLM task llm.{name}");
             }
+            let path = format!("llm.{name}");
+            let raw = non_empty(Some(&task.provider))
+                .ok_or_else(|| anyhow::anyhow!("{path}.provider must not be empty"))?;
+            let provider = provider_choice_from_str(raw).ok_or_else(|| {
+                anyhow::anyhow!("{path}.provider={raw} is not a supported provider")
+            })?;
+            let explicit_key = task.api_key_env.is_some();
+            let key = if explicit_key {
+                config.resolve_profile_key(&path, task.api_key_env.as_deref(), &mut unresolved)
+            } else {
+                config.provider_api_key(provider)
+            };
+            // A task without `api_key_env` inherits the global key, so it
+            // inherits the key file the same way.
+            let inherited = if explicit_key {
+                None
+            } else {
+                config.llm_api_key_file_auth(provider)
+            };
+            let auth = match inherited {
+                Some(auth) => auth,
+                None => config
+                    .profile_provider_auth(provider, explicit_key, key, task.base_url.as_deref())
+                    .with_context(|| format!("validating LLM task profile {path}"))?,
+            };
+            let primary = config
+                .make_provider_config(
+                    provider,
+                    task.model.as_deref(),
+                    auth,
+                    non_empty(task.base_url.as_deref()).map(str::to_string),
+                )
+                .with_context(|| format!("validating LLM task profile {path}"))?;
+            let fallbacks = config.resolve_fallbacks(
+                &format!("{path}.fallbacks"),
+                &task.fallbacks,
+                &mut unresolved,
+            )?;
+            tasks.insert(name.clone(), ResolvedTaskLlm { primary, fallbacks });
         }
-        config.llm_fallback_configs = fallback_configs;
+        config.llm_task_configs = tasks;
         config.llm_fallback_unresolved = unresolved;
 
         Ok(config)
     }
 
-    /// Whether the server URL came from config/env instead of the default.
+    /// Whether the server URL came from config/env instead of being derived
+    /// from `bind` or left at the default.
+    ///
+    /// Deliberately unchanged by the #1269 derivation: `install-hooks` and
+    /// `install-mcp` read this to decide whether the operator chose the URL
+    /// themselves, and a user who only edited `bind` did not. `server_url` can
+    /// therefore differ from `DEFAULT_SERVER_URL` without this being true,
+    /// which is exactly why [`Self::server_url_derived_from_bind`] exists.
     #[must_use]
     pub fn server_url_configured(&self) -> bool {
-        self.server_url != DEFAULT_SERVER_URL || self.runtime_env.server_url.is_some()
+        self.server_url_explicit
+            || self.server_url != DEFAULT_SERVER_URL && !self.server_url_derived_from_bind
+            || self.runtime_env.server_url.is_some()
     }
 
     /// Parse [`Self::llm_headers`] into typed header material.
@@ -1911,16 +3230,33 @@ impl Config {
         let provider = provider_choice_from_str(provider_raw).ok_or_else(|| {
             LlmError::NotConfigured(format!(
                 "AI_MEMORY_LLM_PROVIDER={provider_raw} is not one of \
-                 anthropic|openai|gemini|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode"
+                 anthropic|openai|gemini|vertex|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
             ))
         })?;
-        let model = match non_empty(self.llm_model.as_deref()) {
+        self.make_provider_config(
+            provider,
+            self.llm_model.as_deref(),
+            self.provider_auth(provider, None),
+            self.resolve_base_url(provider),
+        )
+        .map(Some)
+    }
+
+    fn make_provider_config(
+        &self,
+        provider: ProviderChoice,
+        model: Option<&str>,
+        auth: ProviderAuth,
+        base_url: Option<String>,
+    ) -> LlmResult<ProviderConfig> {
+        let model = match non_empty(model) {
             Some(s) => s.to_string(),
             None => match provider {
                 ProviderChoice::Anthropic => "claude-haiku-4-5".to_string(),
                 ProviderChoice::AnthropicOAuth => "claude-sonnet-4-6".to_string(),
                 ProviderChoice::OpenAi => "gpt-5.4-mini".to_string(),
                 ProviderChoice::Gemini => "gemini-3.5-flash".to_string(),
+                ProviderChoice::Vertex => "gemini-3.5-flash".to_string(),
                 ProviderChoice::OpenAiOAuth => "gpt-5.5".to_string(),
                 ProviderChoice::Codex => "gpt-5.6-luna".to_string(),
                 ProviderChoice::Copilot => "gpt-5.5".to_string(),
@@ -1932,18 +3268,65 @@ impl Config {
                     ));
                 }
                 ProviderChoice::OpenCode => OPENCODE_DEFAULT_MODEL.to_string(),
+                ProviderChoice::Cursor => CURSOR_DEFAULT_MODEL.to_string(),
             },
         };
-        Ok(Some(ProviderConfig {
+        Ok(ProviderConfig {
             provider,
             model,
-            auth: self.provider_auth(provider, None),
-            base_url: self.resolve_base_url(provider),
+            auth,
+            base_url,
             compat_strict: self.llm_compat_strict,
+            compat_disable_thinking: self.llm_compat_disable_thinking,
+            compat_stream: self.llm_compat_stream,
             request_timeout_secs: self.llm_timeout_secs,
             reasoning_effort: self.llm_reasoning_effort,
             extra_headers: self.llm_extra_headers()?,
-        }))
+            request_metadata_headers: self.llm_request_metadata_headers,
+        })
+    }
+
+    fn resolve_profile_key(
+        &self,
+        path: &str,
+        name: Option<&str>,
+        unresolved: &mut Vec<String>,
+    ) -> Option<SecretString> {
+        let name = name?;
+        let value = self
+            .runtime_env
+            .var_os(name)
+            .and_then(|v| v.into_string().ok());
+        if let Some(value) = non_empty(value.as_deref()) {
+            return Some(SecretString::from(value.to_string()));
+        }
+        unresolved.push(format!(
+            "{path}.api_key_env={name} is set but the environment variable is missing or empty"
+        ));
+        Some(SecretString::from(UNRESOLVED_FALLBACK_KEY))
+    }
+
+    fn resolve_fallbacks(
+        &self,
+        path: &str,
+        profiles: &[FallbackProfile],
+        unresolved: &mut Vec<String>,
+    ) -> Result<Vec<ProviderConfig>> {
+        let mut configs = Vec::with_capacity(profiles.len());
+        for (i, profile) in profiles.iter().enumerate() {
+            let item = format!("{path}[{i}]");
+            let before = unresolved.len();
+            let key = self.resolve_profile_key(&item, profile.api_key_env.as_deref(), unresolved);
+            let cfg = self
+                .fallback_provider_config_named(&item, profile, key)
+                .with_context(|| format!("validating LLM fallback profile {item}"))?;
+            build_provider(cfg.clone())
+                .with_context(|| format!("building LLM fallback provider {item}"))?;
+            if before == unresolved.len() {
+                configs.push(cfg);
+            }
+        }
+        Ok(configs)
     }
 
     /// Resolve one `[[llm_fallbacks]]` profile into a validated
@@ -1959,25 +3342,36 @@ impl Config {
     /// Returns [`LlmError::NotConfigured`] for an empty provider/model, an
     /// unknown provider, or a `RequiredApiKey` provider with no resolved
     /// credential.
+    #[cfg(test)]
     fn fallback_provider_config(
         &self,
         index: usize,
         profile: &FallbackProfile,
         resolved_key: Option<SecretString>,
     ) -> LlmResult<ProviderConfig> {
-        let provider_raw = non_empty(Some(profile.provider.as_str())).ok_or_else(|| {
-            LlmError::NotConfigured(format!("llm_fallbacks[{index}].provider must not be empty"))
-        })?;
+        self.fallback_provider_config_named(
+            &format!("llm_fallbacks[{index}]"),
+            profile,
+            resolved_key,
+        )
+    }
+
+    fn fallback_provider_config_named(
+        &self,
+        path: &str,
+        profile: &FallbackProfile,
+        resolved_key: Option<SecretString>,
+    ) -> LlmResult<ProviderConfig> {
+        let provider_raw = non_empty(Some(profile.provider.as_str()))
+            .ok_or_else(|| LlmError::NotConfigured(format!("{path}.provider must not be empty")))?;
         let provider = provider_choice_from_str(provider_raw).ok_or_else(|| {
             LlmError::NotConfigured(format!(
-                "llm_fallbacks[{index}].provider={provider_raw} is not one of \
-                 anthropic|openai|gemini|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode"
+                "{path}.provider={provider_raw} is not one of \
+                 anthropic|openai|gemini|vertex|openai-compat|openai-oauth|codex|copilot|anthropic-oauth|opencode|cursor"
             ))
         })?;
         let model = non_empty(Some(profile.model.as_str()))
-            .ok_or_else(|| {
-                LlmError::NotConfigured(format!("llm_fallbacks[{index}].model must not be empty"))
-            })?
+            .ok_or_else(|| LlmError::NotConfigured(format!("{path}.model must not be empty")))?
             .to_string();
         if resolved_key.is_none()
             && matches!(
@@ -1986,66 +3380,73 @@ impl Config {
             )
         {
             return Err(LlmError::NotConfigured(format!(
-                "llm_fallbacks[{index}] provider={provider_raw} requires api_key_env \
+                "{path} provider={provider_raw} requires api_key_env \
                  (no native credential source for this provider)"
             )));
         }
-        Ok(ProviderConfig {
+        let auth = self
+            .profile_provider_auth(
+                provider,
+                profile.api_key_env.is_some(),
+                resolved_key,
+                profile.base_url.as_deref(),
+            )
+            .map_err(|error| LlmError::NotConfigured(format!("{path}: {error}")))?;
+        self.make_provider_config(
             provider,
-            model,
-            auth: self.fallback_provider_auth(provider, resolved_key),
-            base_url: non_empty(profile.base_url.as_deref()).map(str::to_string),
-            compat_strict: self.llm_compat_strict,
-            request_timeout_secs: self.llm_timeout_secs,
-            reasoning_effort: self.llm_reasoning_effort,
-            extra_headers: self.llm_extra_headers()?,
-        })
+            Some(&model),
+            auth,
+            non_empty(profile.base_url.as_deref()).map(str::to_string),
+        )
     }
 
-    /// Auth resolution for a fallback profile. Deliberately distinct from
-    /// [`Self::provider_auth`]: that method falls back to the *primary*
-    /// provider's own fixed env var
-    /// (e.g. `ANTHROPIC_API_KEY`) when no override is given, which would let
-    /// a fallback profile silently reuse the primary's credential even
-    /// though it omitted `api_key_env` — defeating the "fails startup"
-    /// validation in [`Self::fallback_provider_config`]. Native credential
-    /// sources (OpenAI OAuth, Copilot, Anthropic OAuth) are process-wide by
-    /// nature and are still shared with the primary provider.
-    fn fallback_provider_auth(
+    /// Resolve profile auth without inheriting the global provider's endpoint.
+    fn profile_provider_auth(
         &self,
         provider: ProviderChoice,
+        explicit_key: bool,
         resolved_key: Option<SecretString>,
-    ) -> ProviderAuth {
-        match provider.auth_requirement() {
+        base_url: Option<&str>,
+    ) -> LlmResult<ProviderAuth> {
+        Ok(match provider.auth_requirement() {
             AuthRequirement::RequiredApiKey { env_var } => {
                 ProviderAuth::required_api_key_from_env(env_var, resolved_key)
             }
             AuthRequirement::OptionalApiKey { env_var } => {
                 ProviderAuth::optional_api_key_from_env(env_var, resolved_key)
             }
-            AuthRequirement::OpenAiOAuthToken => {
-                ProviderAuth::openai_oauth_token_file(self.openai_oauth_token_path())
-            }
-            AuthRequirement::CodexAuthFile => ProviderAuth::codex(
-                resolve_codex_auth_file(
-                    self.runtime_env.codex_home.as_deref(),
-                    self.runtime_env.platform_home.as_deref(),
-                ),
-                self.runtime_env
-                    .codex_executable
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("codex")),
-            ),
             AuthRequirement::CopilotToken => ProviderAuth::copilot(
                 self.copilot_token_path(),
-                self.runtime_env.copilot_github_token.clone(),
-                self.runtime_env.github_copilot_api_token.clone(),
-                self.runtime_env.copilot_api_url.clone(),
+                if explicit_key {
+                    None
+                } else {
+                    self.runtime_env.copilot_github_token.clone()
+                },
+                if explicit_key {
+                    resolved_key
+                } else {
+                    self.runtime_env.github_copilot_api_token.clone()
+                },
+                self.runtime_env
+                    .copilot_api_url
+                    .clone()
+                    .or_else(|| non_empty(base_url).map(str::to_string)),
             ),
-            AuthRequirement::AnthropicOAuthToken => {
-                ProviderAuth::anthropic_oauth_token(self.runtime_env.anthropic_oauth_token.clone())
+            AuthRequirement::AnthropicOAuthToken if explicit_key => {
+                ProviderAuth::anthropic_oauth_token(resolved_key)
             }
-        }
+            AuthRequirement::OpenAiOAuthToken
+            | AuthRequirement::CodexAuthFile
+            | AuthRequirement::CursorCli
+            | AuthRequirement::GoogleAdc
+                if explicit_key =>
+            {
+                return Err(LlmError::NotConfigured(format!(
+                    "api_key_env is not supported by provider {provider:?}"
+                )));
+            }
+            _ => self.provider_auth(provider, None),
+        })
     }
 
     /// Fail when an `llm_fallbacks` credential named by `api_key_env` is
@@ -2087,23 +3488,40 @@ impl Config {
         let Some(primary_cfg) = self.llm_provider_config()? else {
             return Ok(None);
         };
-        if self.llm_fallback_configs.is_empty() {
-            return Ok(Some(build_provider(primary_cfg)?));
+        build_llm_chain(
+            primary_cfg,
+            &self.llm_fallback_configs,
+            self.llm_quota_cooldown(),
+        )
+        .map(Some)
+    }
+
+    /// How long any chain, the default or a workload's, skips a candidate
+    /// that reported exhausted credit or quota.
+    fn llm_quota_cooldown(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.llm_quota_cooldown_secs)
+    }
+
+    /// Construct the default chain and each independently configured workload chain.
+    pub fn llm_providers(&self) -> LlmResult<LlmProviders> {
+        if let Some(message) = self.llm_fallback_unresolved.first() {
+            return Err(LlmError::NotConfigured(message.clone()));
         }
-        let mut candidates = Vec::with_capacity(1 + self.llm_fallback_configs.len());
-        candidates.push(Candidate::new(
-            primary_cfg.provider.name(),
-            primary_cfg.model.clone(),
-            build_provider(primary_cfg)?,
-        ));
-        for cfg in &self.llm_fallback_configs {
-            candidates.push(Candidate::new(
-                cfg.provider.name(),
-                cfg.model.clone(),
-                build_provider(cfg.clone())?,
-            ));
+        let default = self.llm_provider_chain()?;
+        let mut overrides = std::collections::HashMap::new();
+        for (name, task) in &self.llm_task_configs {
+            let workload = LlmWorkload::from_config_key(name)
+                .ok_or_else(|| LlmError::NotConfigured(format!("unknown LLM task llm.{name}")))?;
+            overrides.insert(
+                workload,
+                build_llm_chain(
+                    task.primary.clone(),
+                    &task.fallbacks,
+                    self.llm_quota_cooldown(),
+                )?,
+            );
         }
-        Ok(Some(Arc::new(FallbackLlmProvider::new(candidates))))
+        Ok(LlmProviders { default, overrides })
     }
 
     /// OpenAI-compatible embedding key. `EMBEDDING_API_KEY` is checked first
@@ -2133,24 +3551,40 @@ impl Config {
         ))
     }
 
-    /// Whether the operator opted into post-RRF reranking.
-    ///
-    /// Unknown values are rejected loudly at *startup* rather than
-    /// silently disabling the feature — a typo'd `AI_MEMORY_RERANKER`
-    /// should not look like "reranking is on" in the operator's head
-    /// while eligible queries keep their normal ranking.
+    /// Resolve the explicit post-RRF backend, rejecting unknown values at startup.
     ///
     /// # Errors
-    /// Returns [`LlmError::NotConfigured`] for any value other than
-    /// `llm` (case-insensitive) or empty.
-    pub fn reranker_choice(&self) -> LlmResult<bool> {
-        match non_empty(self.reranker.as_deref()).map(str::to_ascii_lowercase) {
-            None => Ok(false),
-            Some(v) if v == "llm" => Ok(true),
-            Some(other) => Err(LlmError::NotConfigured(format!(
-                "AI_MEMORY_RERANKER={other} is not supported (only `llm`)"
-            ))),
+    /// Returns [`LlmError::NotConfigured`] for values other than `llm`,
+    /// `decisions-choice` (case-insensitive), or empty.
+    pub fn reranker_choice(&self) -> LlmResult<Option<RerankerBackend>> {
+        match non_empty(self.reranker.as_deref()) {
+            None => Ok(None),
+            Some(value) if value.eq_ignore_ascii_case("llm") => Ok(Some(RerankerBackend::Llm)),
+            Some(value) if value.eq_ignore_ascii_case("decisions-choice") => {
+                Ok(Some(RerankerBackend::DecisionsChoice))
+            }
+            Some(other) => {
+                let other = other.to_ascii_lowercase();
+                Err(LlmError::NotConfigured(format!(
+                    "AI_MEMORY_RERANKER={other} is not supported (only `llm` or `decisions-choice`)"
+                )))
+            }
         }
+    }
+
+    /// The configured `embedding_model` that the unset-provider default
+    /// cannot run, so [`Self::embedder_config`] runs the default local model
+    /// instead. `None` when a provider is set, no model is set, or the model
+    /// is a local one. `serve` warns with it at startup.
+    #[must_use]
+    pub fn ignored_embedding_model(&self) -> Option<&str> {
+        if non_empty(self.embedding_provider.as_deref()).is_some() {
+            return None;
+        }
+        let model = non_empty(self.embedding_model.as_deref())?;
+        ai_memory_llm::resolve_local_model(model)
+            .is_err()
+            .then_some(model)
     }
 
     /// Build the configured embedder settings, if hybrid search is enabled.
@@ -2199,6 +3633,20 @@ impl Config {
                 EmbedderChoice::Local => ai_memory_llm::LOCAL_MODEL.to_string(),
                 EmbedderChoice::Copilot => ai_memory_llm::COPILOT_DEFAULT_EMBED_MODEL.to_string(),
             },
+        };
+        let model = if provider == EmbedderChoice::Local {
+            match ai_memory_llm::resolve_local_model(&model) {
+                Ok(spec) => spec.id.to_string(),
+                // The unset-provider default is best-effort: a name it cannot
+                // run, typically one left from a hosted provider, keeps the
+                // default model, which is also what every release before the
+                // multilingual model ran with that config. Refusing it would
+                // stop `serve` on upgrade. An explicit `local` still refuses.
+                Err(_) if defaulted => ai_memory_llm::LOCAL_MODEL.to_string(),
+                Err(error) => return Err(error),
+            }
+        } else {
+            model
         };
         let dim = match self.embedding_dim {
             Some(0) => {
@@ -2293,6 +3741,8 @@ impl Config {
             ProviderChoice::Copilot => None,
             ProviderChoice::AnthropicOAuth => None,
             ProviderChoice::OpenCode => self.runtime_env.opencode_api_key.clone(),
+            ProviderChoice::Cursor => None,
+            ProviderChoice::Vertex => None,
         }
     }
 
@@ -2317,6 +3767,79 @@ impl Config {
             .as_deref()
             .or_else(|| self.runtime_env.home_dir.as_deref().map(Path::new));
         resolve_codex_auth_file(self.runtime_env.codex_home.as_deref(), platform_home)
+    }
+
+    /// Codex CLI used to renew an expired Codex token.
+    ///
+    /// `AI_MEMORY_CODEX_EXECUTABLE` wins. Otherwise, on Windows, `codex` is
+    /// resolved against the captured `PATH` and `PATHEXT` the same way
+    /// `ai-memory run` resolves harnesses: an npm install puts `codex`,
+    /// `codex.cmd` and `codex.ps1` side by side, and spawning the bare name
+    /// only tries `codex.exe`, so recovery failed on every attempt. Elsewhere,
+    /// or when nothing launchable is found, the bare `codex` is kept.
+    fn codex_executable(&self) -> PathBuf {
+        if let Some(executable) = &self.runtime_env.codex_executable {
+            return executable.clone();
+        }
+        let bare = PathBuf::from("codex");
+        if !cfg!(windows) {
+            return bare;
+        }
+        let path = self.runtime_env.var_os("PATH");
+        let extensions = self.runtime_env.var_os("PATHEXT");
+        crate::commands::run::resolve_program(
+            bare.as_os_str(),
+            crate::commands::run::ExecutableSearch::new(path.as_deref(), extensions.as_deref()),
+        )
+        .unwrap_or(bare)
+    }
+
+    /// Cursor Agent CLI inputs, from values captured once by [`Config::load`].
+    ///
+    /// The child gets only the allowlisted part of the captured process
+    /// environment. Without a captured temp dir (a test-built config) the
+    /// root is empty and the provider refuses to run instead of writing the
+    /// prompt under its cwd.
+    fn cursor_auth(&self) -> CursorAuth {
+        CursorAuth::new(
+            cursor_executable(self.runtime_env.cursor_executable.as_deref()),
+            self.runtime_env.temp_dir.clone().unwrap_or_default(),
+            self.runtime_env.process_env(),
+        )
+    }
+
+    /// Vertex AI inputs, from values captured once by [`Config::load`]: an
+    /// explicit `GOOGLE_APPLICATION_CREDENTIALS`, else the file
+    /// `gcloud auth application-default login` writes.
+    fn vertex_auth(&self) -> ProviderAuth {
+        let env = &self.runtime_env;
+        let (credentials_file, source) = match &env.google_application_credentials {
+            Some(path) => (
+                Some(path.clone()),
+                CredentialSource::Environment {
+                    name: "GOOGLE_APPLICATION_CREDENTIALS",
+                },
+            ),
+            None => (
+                gcloud_adc_file(
+                    env.cloudsdk_config.as_deref(),
+                    env.appdata.as_deref(),
+                    env.platform_home
+                        .as_deref()
+                        .or_else(|| env.home_dir.as_deref().map(Path::new)),
+                    cfg!(windows),
+                ),
+                CredentialSource::TokenFile,
+            ),
+        };
+        ProviderAuth::vertex(
+            credentials_file,
+            env.google_cloud_project.clone(),
+            env.google_cloud_location
+                .clone()
+                .unwrap_or_else(|| "global".to_string()),
+            source,
+        )
     }
 
     /// Shared Copilot auth token file path.
@@ -2358,20 +3881,21 @@ impl Config {
                 ProviderAuth::required_api_key_from_env(env_var, self.provider_api_key(provider))
                     .with_cli_api_key_override(api_key_override)
             }
-            AuthRequirement::OptionalApiKey { env_var } => {
-                ProviderAuth::optional_api_key_from_env(env_var, self.provider_api_key(provider))
-                    .with_cli_api_key_override(api_key_override)
-            }
+            AuthRequirement::OptionalApiKey { env_var } => self
+                .llm_api_key_file_auth(provider)
+                .unwrap_or_else(|| {
+                    ProviderAuth::optional_api_key_from_env(
+                        env_var,
+                        self.provider_api_key(provider),
+                    )
+                })
+                .with_cli_api_key_override(api_key_override),
             AuthRequirement::OpenAiOAuthToken => {
                 ProviderAuth::openai_oauth_token_file(self.openai_oauth_token_path())
             }
-            AuthRequirement::CodexAuthFile => ProviderAuth::codex(
-                self.codex_auth_file_path(),
-                self.runtime_env
-                    .codex_executable
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("codex")),
-            ),
+            AuthRequirement::CodexAuthFile => {
+                ProviderAuth::codex(self.codex_auth_file_path(), self.codex_executable())
+            }
             AuthRequirement::CopilotToken => ProviderAuth::copilot(
                 self.copilot_token_path(),
                 self.runtime_env.copilot_github_token.clone(),
@@ -2384,15 +3908,32 @@ impl Config {
             AuthRequirement::AnthropicOAuthToken => {
                 ProviderAuth::anthropic_oauth_token(self.runtime_env.anthropic_oauth_token.clone())
             }
+            AuthRequirement::CursorCli => ProviderAuth::cursor(self.cursor_auth()),
+            AuthRequirement::GoogleAdc => self.vertex_auth(),
         }
+    }
+
+    /// `llm_api_key_file` as the credential of the provider that would
+    /// otherwise read `LLM_API_KEY`. The explicit setting wins over the
+    /// ambient variable, as `llm_base_url` wins over `LLM_BASE_URL` (#691).
+    fn llm_api_key_file_auth(&self, provider: ProviderChoice) -> Option<ProviderAuth> {
+        if provider != ProviderChoice::OpenAiCompat {
+            return None;
+        }
+        let path = self.llm_api_key_file.as_ref()?;
+        Some(ProviderAuth::optional_api_key_file(
+            "LLM_API_KEY",
+            path.clone(),
+        ))
     }
 
     /// Base URL for `provider`, from the two sources that can supply one.
     ///
     /// An explicit ai-memory setting (`llm_base_url` in `config.toml`, or
-    /// `AI_MEMORY_LLM_BASE_URL`) configures any provider: naming ai-memory is
-    /// how an operator says they mean it, and proxying a vendor endpoint is a
-    /// legitimate deployment.
+    /// `AI_MEMORY_LLM_BASE_URL`) configures every HTTP API provider: naming
+    /// ai-memory is how an operator says they mean it, and proxying a vendor
+    /// endpoint is a legitimate deployment. The ChatGPT backend
+    /// (`openai-oauth`, `codex`) and `cursor`'s CLI take no override.
     ///
     /// The bare `LLM_BASE_URL` is different in kind — a cross-tool convention
     /// an operator exports once for a local Ollama and forgets. It reaches
@@ -2410,7 +3951,7 @@ impl Config {
         }
         tracing::warn!(
             provider = provider.name(),
-            base_url = ambient,
+            base_url = %crate::http_client::display_url(ambient),
             "ignoring ambient LLM_BASE_URL: this provider talks to a fixed vendor \
              endpoint. Set llm_base_url (or AI_MEMORY_LLM_BASE_URL) to point it \
              somewhere else on purpose."
@@ -2428,6 +3969,50 @@ impl Config {
     }
 }
 
+fn build_llm_chain(
+    primary: ProviderConfig,
+    fallbacks: &[ProviderConfig],
+    quota_cooldown: std::time::Duration,
+) -> LlmResult<Arc<dyn LlmProvider>> {
+    if fallbacks.is_empty() {
+        return build_provider(primary);
+    }
+    let mut candidates = Vec::with_capacity(1 + fallbacks.len());
+    candidates.push(Candidate::new(
+        primary.provider.name(),
+        primary.model.clone(),
+        build_provider(primary)?,
+    ));
+    for cfg in fallbacks {
+        candidates.push(Candidate::new(
+            cfg.provider.name(),
+            cfg.model.clone(),
+            build_provider(cfg.clone())?,
+        ));
+    }
+    Ok(Arc::new(
+        FallbackLlmProvider::new(candidates).with_quota_cooldown(quota_cooldown),
+    ))
+}
+
+/// Where `gcloud auth application-default login` writes its credentials:
+/// `$CLOUDSDK_CONFIG`, else `%APPDATA%\gcloud` on Windows and
+/// `~/.config/gcloud` elsewhere.
+/// <https://cloud.google.com/docs/authentication/application-default-credentials#personal>
+fn gcloud_adc_file(
+    cloudsdk_config: Option<&Path>,
+    appdata: Option<&Path>,
+    home: Option<&Path>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let config_dir = match cloudsdk_config {
+        Some(dir) => dir.to_path_buf(),
+        None if windows => appdata?.join("gcloud"),
+        None => home?.join(".config").join("gcloud"),
+    };
+    Some(config_dir.join("application_default_credentials.json"))
+}
+
 /// Wire-name parsing shared by `llm_provider` and `llm_fallbacks[].provider`.
 fn provider_choice_from_str(raw: &str) -> Option<ProviderChoice> {
     Some(match raw {
@@ -2440,6 +4025,8 @@ fn provider_choice_from_str(raw: &str) -> Option<ProviderChoice> {
         "copilot" | "github-copilot" | "github_copilot" => ProviderChoice::Copilot,
         "anthropic-oauth" | "anthropic_oauth" => ProviderChoice::AnthropicOAuth,
         "opencode" | "opencode-zen" | "opencode_zen" => ProviderChoice::OpenCode,
+        "cursor" => ProviderChoice::Cursor,
+        "vertex" | "vertex-ai" | "vertex_ai" => ProviderChoice::Vertex,
         _ => return None,
     })
 }
@@ -2548,8 +4135,58 @@ fn non_empty_secret(secret: Option<&SecretString>) -> Option<&str> {
     non_empty(secret.map(ExposeSecret::expose_secret))
 }
 
+/// Maximum number of tool names allowed in `pi_direct_tools`.
+const MAX_PI_DIRECT_TOOLS: usize = 64;
+
+/// Maximum length in bytes of a single tool name in `pi_direct_tools`.
+const MAX_PI_DIRECT_TOOL_NAME_LEN: usize = 128;
+
+/// Validate `pi_direct_tools` against `pi_tool_exposure` and safe ASCII tool
+/// name constraints (#2428).
+fn validate_pi_direct_tools(
+    exposure: PiToolExposure,
+    direct_tools: Option<&[String]>,
+) -> Result<()> {
+    let Some(tools) = direct_tools else {
+        return Ok(());
+    };
+    if exposure == PiToolExposure::Codemode {
+        anyhow::bail!(
+            "pi_direct_tools and pi_tool_exposure = \"codemode\" are mutually exclusive; \
+             remove pi_direct_tools or set pi_tool_exposure = \"direct\""
+        );
+    }
+    if tools.len() > MAX_PI_DIRECT_TOOLS {
+        anyhow::bail!(
+            "pi_direct_tools may list at most {MAX_PI_DIRECT_TOOLS} tools (got {})",
+            tools.len()
+        );
+    }
+    for tool in tools {
+        if tool.is_empty()
+            || tool.len() > MAX_PI_DIRECT_TOOL_NAME_LEN
+            || !tool
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            anyhow::bail!(
+                "pi_direct_tools entry `{tool}` is invalid; tool names must be non-empty, \
+                 at most {MAX_PI_DIRECT_TOOL_NAME_LEN} characters, and use only ASCII letters, \
+                 digits, `_`, or `-`"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Reject equal configured secrets without logging their values.
-fn validate_auth_secrets(auth: &AuthSettings) -> Result<()> {
+///
+/// Named without "secret": CodeQL's sensitive-name heuristic treats a call
+/// whose name matches it as a source, and taints the whole `Config` this
+/// borrows from, so every printed config field (the data dir, the server URL)
+/// was reported as cleartext logging. Real secret fields are still reported by
+/// their own names.
+fn validate_auth_settings(auth: &AuthSettings) -> Result<()> {
     let mut named: Vec<(&str, &str)> = Vec::new();
     if let Some(v) = non_empty(auth.bearer_token.as_deref()) {
         named.push(("[auth].bearer_token", v));
@@ -2610,8 +4247,10 @@ pub fn hook_auth_header_path_in(data_dir: &Path) -> PathBuf {
 
 /// Persist the bearer for hooks to read, replacing any previous pair.
 ///
-/// Both files are written `0600` inside the data dir, which is itself `0700`.
-/// That is strictly less exposure than the status quo, where the token sat in
+/// Both files are written `0600` inside the data dir, which is itself `0700`;
+/// on Windows each file's access list names only the current account, since
+/// the data dir inherits whatever its ancestors grant. That is strictly less
+/// exposure than the status quo, where the token sat in
 /// the agent's own config file *and* on the command line of every hook and
 /// every `curl` — readable through `/proc/<pid>/cmdline` by any local user for
 /// as long as each ran.
@@ -2620,11 +4259,42 @@ pub fn hook_auth_header_path_in(data_dir: &Path) -> PathBuf {
 /// Propagates IO failures from creating the data dir or writing either file.
 pub fn store_hook_auth_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    write_secret(&hook_auth_token_path_in(data_dir), token)?;
-    write_secret(
-        &hook_auth_header_path_in(data_dir),
-        &format!("Authorization: Bearer {token}\n"),
-    )
+    let token_path = hook_auth_token_path_in(data_dir);
+    let header_path = hook_auth_header_path_in(data_dir);
+    let previous_token = read_optional_secret_bytes(&token_path)?;
+    let previous_header = read_optional_secret_bytes(&header_path)?;
+
+    write_secret(&token_path, token)?;
+    if let Err(error) = write_secret(&header_path, &format!("Authorization: Bearer {token}\n")) {
+        let token_rollback = restore_secret_bytes(&token_path, previous_token.as_deref());
+        let header_rollback = restore_secret_bytes(&header_path, previous_header.as_deref());
+        if let Err(rollback) = token_rollback.and(header_rollback) {
+            return Err(std::io::Error::other(format!(
+                "writing hook credential pair failed ({error}); rollback also failed ({rollback})"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn read_optional_secret_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn restore_secret_bytes(path: &Path, previous: Option<&[u8]>) -> std::io::Result<()> {
+    match previous {
+        Some(bytes) => write_secret_bytes(path, bytes),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    }
 }
 
 /// Remove a persisted bearer pair. Absent files are not an error.
@@ -2664,6 +4334,10 @@ pub(crate) fn read_trimmed_secret(path: &Path) -> Option<String> {
 /// The mode is set on the handle before any bytes are written on Unix, so the
 /// secret is never briefly world-readable between `create` and `set_permissions`.
 fn write_secret(path: &Path, contents: &str) -> std::io::Result<()> {
+    write_secret_bytes(path, contents.as_bytes())
+}
+
+fn write_secret_bytes(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write as _;
@@ -2674,11 +4348,31 @@ fn write_secret(path: &Path, contents: &str) -> std::io::Result<()> {
             .truncate(true)
             .mode(0o600)
             .open(path)?;
-        file.write_all(contents.as_bytes())
+        file.write_all(contents)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Windows has no mode bits here; the data dir's own ACL is the boundary.
+        // Windows has no mode bits, and the file would inherit whatever the
+        // data dir's ancestors grant, so it is narrowed to this account
+        // before the secret goes in. Share mode 0 keeps every other opener
+        // out while this handle is held (changing the access list is not a
+        // shared-access request, so `icacls` still gets through), and the old
+        // contents are only truncated once the narrowing succeeded.
+        use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(path)?;
+        crate::commands::path_util::restrict_to_owner(path)?;
+        file.set_len(0)?;
+        file.write_all(contents)?;
+        file.sync_all()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         std::fs::write(path, contents)
     }
 }
@@ -2692,13 +4386,16 @@ fn default_patchable_page_prefixes() -> Vec<String> {
         .collect()
 }
 
-fn default_data_dir() -> PathBuf {
+/// The data dir every entry point falls back to with no `--data-dir`, no
+/// `AI_MEMORY_DATA_DIR` and no config override. The hook resolves the same
+/// path, which lets `install-hooks` leave the flag out of a command (#1949).
+pub(crate) fn default_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ai-memory")
 }
 
-fn canonicalise_or_keep(p: &Path) -> PathBuf {
+pub(crate) fn canonicalise_or_keep(p: &Path) -> PathBuf {
     if let Ok(canon) = p.canonicalize() {
         return canon;
     }
@@ -2709,7 +4406,15 @@ fn canonicalise_or_keep(p: &Path) -> PathBuf {
     {
         return canon_parent.join(name);
     }
-    p.to_path_buf()
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    // A nested path may have no existing ancestor beyond the current
+    // directory yet. Keep the invocation-time meaning when this path is later
+    // embedded in an MCP entry launched from an unrelated project directory.
+    std::env::current_dir()
+        .map(|cwd| cwd.join(p))
+        .unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// Normalize home for prefix-match comparisons: accept either slash spelling,
@@ -2725,6 +4430,39 @@ fn normalize_home_dir(home: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Windows environment names are case-insensitive (`std::env::var_os`
+    /// finds `Codex_Home` for `CODEX_HOME`), so the captured lookup must be
+    /// too there, and stay exact elsewhere.
+    #[test]
+    fn captured_env_names_match_case_insensitively_only_on_windows_rules() {
+        use std::ffi::OsStr;
+        assert!(super::env_name_matches(
+            OsStr::new("Codex_Home"),
+            "CODEX_HOME",
+            true
+        ));
+        assert!(super::env_name_matches(
+            OsStr::new("CODEX_HOME"),
+            "CODEX_HOME",
+            true
+        ));
+        assert!(!super::env_name_matches(
+            OsStr::new("CODEX_HOMES"),
+            "CODEX_HOME",
+            true
+        ));
+        assert!(!super::env_name_matches(
+            OsStr::new("Codex_Home"),
+            "CODEX_HOME",
+            false
+        ));
+        assert!(super::env_name_matches(
+            OsStr::new("CODEX_HOME"),
+            "CODEX_HOME",
+            false
+        ));
+    }
 
     /// #552: the bearer used to travel on every hook's command line, readable
     /// through `/proc/<pid>/cmdline` by any local user. It now lives in the
@@ -2759,7 +4497,48 @@ mod tests {
         }
     }
 
-    /// Re-running `install-hooks --apply` after `user rotate-token` must leave
+    /// Windows has no `0600`: the hook credential files used to inherit the
+    /// data dir's access list, so a read grant above it (a sandbox group on
+    /// `%LOCALAPPDATA%`) reached the bearer. Both a fresh pair and one that
+    /// replaces files already carrying the inherited grant must end up
+    /// readable by this account alone. The control file next to them proves
+    /// the grant really is inherited there.
+    #[cfg(windows)]
+    #[test]
+    fn a_persisted_hook_token_drops_a_read_grant_inherited_from_above() {
+        use crate::commands::path_util::acl_probe;
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("data");
+        std::fs::create_dir_all(&dd).unwrap();
+        acl_probe::grant_users_read(&dd);
+        let control = dd.join("control.txt");
+        std::fs::write(&control, "not a secret").unwrap();
+        assert!(
+            acl_probe::names_users(&acl_probe::allowed_sids(&control)),
+            "the test grant must reach a plain file in the data dir"
+        );
+        // A predecessor written before the fix carries the inherited grant.
+        std::fs::write(hook_auth_token_path_in(&dd), "old-bearer\n").unwrap();
+
+        store_hook_auth_token(&dd, "s3cret-bearer").unwrap();
+
+        let owner = acl_probe::current_sid();
+        for path in [hook_auth_token_path_in(&dd), hook_auth_header_path_in(&dd)] {
+            let sids = acl_probe::allowed_sids(&path);
+            assert!(
+                !sids.is_empty() && sids.iter().all(|sid| *sid == owner),
+                "{} must be readable by the owner alone, got {sids:?}",
+                path.display()
+            );
+        }
+        assert_eq!(read_hook_auth_token(&dd).as_deref(), Some("s3cret-bearer"));
+        assert_eq!(
+            std::fs::read_to_string(hook_auth_header_path_in(&dd)).unwrap(),
+            "Authorization: Bearer s3cret-bearer\n"
+        );
+    }
+
+    /// Re-running `install-hooks --apply` after `api-key rotate` must leave
     /// the new bearer, not both.
     #[test]
     fn storing_a_second_token_replaces_the_first() {
@@ -2775,6 +4554,25 @@ mod tests {
                 .contains("old-token"),
             "a rotated token must not leave the previous one behind"
         );
+    }
+
+    #[test]
+    fn an_invalid_header_target_cannot_partially_replace_the_token() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("data");
+        std::fs::create_dir_all(hook_auth_header_path_in(&dd)).unwrap();
+
+        let error = store_hook_auth_token(&dd, "must-not-stick").unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!hook_auth_token_path_in(&dd).exists());
+    }
+
+    #[test]
+    fn a_nested_nonexistent_relative_data_dir_becomes_absolute() {
+        let relative = Path::new("target/nonexistent-ai-memory-test/data");
+        let resolved = canonicalise_or_keep(relative);
+        assert!(resolved.is_absolute(), "{}", resolved.display());
+        assert!(resolved.ends_with(relative));
     }
 
     /// Absent, empty, and whitespace-only files all read as "no token" rather
@@ -2801,6 +4599,63 @@ mod tests {
         assert!(read_hook_auth_token(&dd).is_none());
         clear_hook_auth_token(&dd).expect("clearing twice must not error");
     }
+
+    /// Adversarial: the stored hook key is a client credential, read by the
+    /// hooks and, as a last resort, by `mcp-bridge`. `Config::load` must never
+    /// adopt it, or `serve` on the same data dir would start requiring that
+    /// key and accepting it as its bearer. Control: a key named by
+    /// `[auth].bearer_token_file` is adopted.
+    /// A blank allowlist entry would turn redaction off; loading drops it and
+    /// keeps the real entries.
+    #[test]
+    fn config_load_drops_blank_sanitize_allowlist_entries() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("data");
+        std::fs::create_dir_all(&dd).unwrap();
+        let config_path = dd.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[sanitize]\nallowlist = [\"\", \"   \", \"KEEP_ME\"]\n",
+        )
+        .unwrap();
+        let cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(dd.clone()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.sanitize.allowlist, vec!["KEEP_ME".to_string()]);
+    }
+
+    #[test]
+    fn config_load_never_adopts_the_stored_hook_key() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("data");
+        store_hook_auth_token(&dd, "aim_hook_key").unwrap();
+        let config_path = dd.join("config.toml");
+        std::fs::write(&config_path, "bind = \"127.0.0.1:49921\"\n").unwrap();
+        let cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(dd.clone()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.auth.bearer_token, None);
+        assert!(cfg.auth.token_file_path().is_none());
+
+        std::fs::write(
+            &config_path,
+            "bind = \"127.0.0.1:49921\"\n[auth]\nbearer_token_file = \"auth-token\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(dd.clone()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.auth.bearer_token.as_deref(), Some("aim_hook_key"));
+    }
     use super::*;
     use rstest::rstest;
     use secrecy::{ExposeSecret, SecretString};
@@ -2825,43 +4680,46 @@ mod tests {
         for rendered in [format!("{auth:?}"), format!("{config:?}")] {
             assert!(rendered.contains("root_username: Some(\"operator\")"));
             assert!(rendered.contains("<redacted>"));
-            for secret in [
+            for sentinel in [
                 "bearer-secret-sentinel",
                 "pepper-secret-sentinel",
                 "proxy-secret-sentinel",
                 "initial-password-sentinel",
                 "recovery-token-sentinel-32chars",
             ] {
-                assert!(!rendered.contains(secret), "Debug output exposed {secret}");
+                assert!(
+                    !rendered.contains(sentinel),
+                    "Debug output exposed {sentinel}"
+                );
             }
         }
     }
 
     #[test]
-    fn validate_auth_secrets_rejects_short_recovery_token() {
+    fn validate_auth_settings_rejects_short_recovery_token() {
         let auth = AuthSettings {
             recovery_token: Some(SecretString::from("too-short-recovery-token")),
             ..AuthSettings::default()
         };
-        let err = validate_auth_secrets(&auth).unwrap_err();
+        let err = validate_auth_settings(&auth).unwrap_err();
         assert!(err.to_string().contains("32"), "{err:#}");
         assert!(!err.to_string().contains("too-short-recovery-token"));
     }
 
     #[test]
-    fn validate_auth_secrets_rejects_equal_recovery_and_bearer() {
+    fn validate_auth_settings_rejects_equal_recovery_and_bearer() {
         let secret = "this-recovery-token-is-32-chars!!";
         let auth = AuthSettings {
             bearer_token: Some(secret.into()),
             recovery_token: Some(SecretString::from(secret)),
             ..AuthSettings::default()
         };
-        let err = validate_auth_secrets(&auth).unwrap_err();
+        let err = validate_auth_settings(&auth).unwrap_err();
         assert!(err.to_string().contains("must differ"), "{err:#}");
     }
 
     #[test]
-    fn validate_auth_secrets_rejects_recovery_credential_prefixes() {
+    fn validate_auth_settings_rejects_recovery_credential_prefixes() {
         for prefix in [
             ai_memory_core::SESSION_SECRET_PREFIX,
             ai_memory_core::NATIVE_API_KEY_PREFIX,
@@ -2873,12 +4731,336 @@ mod tests {
                 ))),
                 ..AuthSettings::default()
             };
-            let err = validate_auth_secrets(&auth).unwrap_err();
+            let err = validate_auth_settings(&auth).unwrap_err();
             assert!(
                 err.to_string().contains("reserved credential prefix"),
                 "{err:#}"
             );
         }
+    }
+
+    /// The shipped `config.default.toml` must actually load.
+    ///
+    /// It is `include_str!`-ed by `init` and written as-is, so a template
+    /// that does not parse would only surface when someone ran `init` and
+    /// started the server. Comments added by #1269 are the kind of edit that
+    /// can break it silently (a stray quote, a line that stops being a
+    /// comment), and nothing tested the file itself.
+    #[test]
+    fn the_shipped_default_config_parses() {
+        const TEMPLATE: &str = include_str!("../templates/config.default.toml");
+        let cfg = load_with_toml(TEMPLATE).expect("config.default.toml must load");
+        assert_eq!(cfg.bind, DEFAULT_BIND);
+        assert_eq!(
+            cfg.server_url, DEFAULT_SERVER_URL,
+            "the template leaves server_url unset, so the default bind derives the default URL"
+        );
+        assert!(
+            !cfg.server_url_derived_from_bind,
+            "the default bind short-circuits the derivation, so nothing is marked derived"
+        );
+        assert_eq!(
+            cfg.profile.max_output_tokens,
+            ai_memory_core::profile::DEFAULT_MAX_OUTPUT_TOKENS,
+            "the template leaves max_output_tokens unset, so the 2k default applies"
+        );
+    }
+
+    /// A config written for 3.4.2 or older that still sets the retired
+    /// `claude_true_yolo` key must keep loading, and keep the value, so
+    /// `ai-memory run` can ask the operator to remove it.
+    #[test]
+    fn the_retired_claude_true_yolo_key_still_loads() {
+        let cfg = load_with_toml("claude_true_yolo = true\n").expect("the retired key must load");
+        assert!(cfg.claude_true_yolo);
+    }
+
+    /// The profile's LLM output budget is operator-settable: providers that
+    /// spend part of the allowance before the structured JSON (thinking
+    /// models) truncate at the default and need a higher ceiling.
+    #[test]
+    fn profile_max_output_tokens_is_configurable() {
+        let cfg = load_with_toml("[profile]\nmax_output_tokens = 4000\n").unwrap();
+        assert_eq!(cfg.profile.max_output_tokens, 4_000);
+        let error = load_with_toml("[profile]\nmax_output_tokens = 0\n").unwrap_err();
+        assert!(error.to_string().contains("must be at least 1"), "{error}");
+    }
+
+    /// #1506: an example table in the shipped config must not capture the
+    /// top-level examples below it.
+    ///
+    /// A TOML table header owns every key after it. The commented
+    /// `[run.profiles.work.env]` and `[ingest]` examples sat above top-level
+    /// examples such as `reranker` and `capture_assistant`, so an operator who
+    /// uncommented both put the top-level key inside the table: `[ingest]`
+    /// dropped it without a warning, and the profile's string-only env map
+    /// refused it or exported it to the harness. Top-level keys end at the
+    /// first real table, so the example tables belong below it, and
+    /// uncommenting every example must still set the keys they document.
+    #[test]
+    fn the_shipped_default_config_examples_keep_their_tables() {
+        const TEMPLATE: &str = include_str!("../templates/config.default.toml");
+        // A one-line example is `# ` followed by a line that parses as TOML on
+        // its own. Indented examples stay commented: some are alternatives
+        // for the same key, others span several lines.
+        fn example(line: &str) -> Option<&str> {
+            line.strip_prefix("# ")
+                .filter(|code| !code.starts_with(' '))
+                .filter(|code| code.parse::<toml_edit::DocumentMut>().is_ok())
+        }
+
+        let first_table = TEMPLATE
+            .lines()
+            .position(|line| line.trim_start().starts_with('['))
+            .expect("the template declares tables");
+        for line in TEMPLATE.lines().take(first_table) {
+            let example_table = example(line).is_some_and(|code| code.starts_with('['));
+            assert!(
+                !example_table,
+                "{line:?} is above the first table and would capture top-level keys"
+            );
+        }
+
+        let uncommented = TEMPLATE
+            .lines()
+            .map(|line| example(line).unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cfg = load_with_toml(&uncommented).expect("the uncommented template must load");
+        assert_eq!(cfg.reranker.as_deref(), Some("llm"));
+        assert_eq!(
+            cfg.run.profiles["work"].env.keys().collect::<Vec<_>>(),
+            ["ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"]
+        );
+        assert_eq!(cfg.ingest.drop_tool_use_id_prefixes, ["toolu_plugin_"]);
+        assert_eq!(cfg.ingest.drop_tool_names, ["mcp__noisy__poll"]);
+    }
+
+    /// #1269: a thin client must reach the server the SAME config starts.
+    ///
+    /// `server_url` defaulted to a constant and was never derived from `bind`,
+    /// so `ai-memory --data-dir X status` called `127.0.0.1:49374` whatever
+    /// `bind` said. With nothing listening there the command failed; with the
+    /// default install's server listening there it silently operated on the
+    /// WRONG store, which is how the reporter wrote twelve test pages into
+    /// their real one.
+    ///
+    /// Each case here is one cell of the truth table: what the file sets, what
+    /// the environment sets, and the URL the client must end up using.
+    #[test]
+    fn server_url_is_derived_from_a_custom_bind() {
+        // No `server_url` anywhere: the bind decides. The port differs from
+        // the default on purpose, so a client that ignored `bind` would be
+        // caught rather than accidentally matching.
+        let cfg = load_with_toml("bind = \"127.0.0.1:49921\"\n").unwrap();
+        assert_eq!(cfg.bind, "127.0.0.1:49921");
+        assert_eq!(cfg.server_url, "http://127.0.0.1:49921");
+
+        // A LAN bind is used as given: the operator named a real interface.
+        let cfg = load_with_toml("bind = \"192.0.2.10:8080\"\n").unwrap();
+        assert_eq!(cfg.server_url, "http://192.0.2.10:8080");
+
+        // A hostname is passed through rather than resolved: the server may
+        // bind a name this process cannot resolve the same way.
+        let cfg = load_with_toml("bind = \"memory.lan:9000\"\n").unwrap();
+        assert_eq!(cfg.server_url, "http://memory.lan:9000");
+    }
+
+    /// An unspecified bind is not a reachable address, so it maps to loopback
+    /// the way a client would have to reach it anyway.
+    #[test]
+    fn server_url_maps_an_unspecified_bind_to_loopback() {
+        let cfg = load_with_toml("bind = \"0.0.0.0:49921\"\n").unwrap();
+        assert_eq!(cfg.server_url, "http://127.0.0.1:49921");
+
+        let cfg = load_with_toml("bind = \"[::]:49921\"\n").unwrap();
+        assert_eq!(
+            cfg.server_url, "http://[::1]:49921",
+            "an IPv6 unspecified address must map to the IPv6 loopback, not to 0.0.0.0"
+        );
+
+        // A specific IPv6 address is used as given, brackets included.
+        let cfg = load_with_toml("bind = \"[::1]:49921\"\n").unwrap();
+        assert_eq!(cfg.server_url, "http://[::1]:49921");
+    }
+
+    /// An explicit `server_url` still wins, in the file and in the
+    /// environment. This is the control for the derivation: without it a
+    /// change that ignored the operator's own value would look correct.
+    #[test]
+    fn an_explicit_server_url_still_wins_over_a_custom_bind() {
+        let cfg =
+            load_with_toml("bind = \"127.0.0.1:49921\"\nserver_url = \"https://memory.example\"\n")
+                .unwrap();
+        assert_eq!(cfg.server_url, "https://memory.example");
+
+        // The environment wins over the file, as it does for every other key.
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "bind = \"127.0.0.1:49921\"\nserver_url = \"https://from-file.example\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv {
+                server_url: Some("https://from-env.example".into()),
+                ..RuntimeEnv::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.server_url, "https://from-env.example");
+    }
+
+    /// An explicit `server_url` that happens to name the default URL is still
+    /// explicit: neither the file nor the environment may be overridden by a
+    /// custom `bind` just because the value matches the default.
+    #[test]
+    fn an_explicit_default_server_url_is_not_rederived_from_bind() {
+        let cfg = load_with_toml(&format!(
+            "bind = \"127.0.0.1:49921\"\nserver_url = \"{DEFAULT_SERVER_URL}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.server_url, DEFAULT_SERVER_URL);
+        assert!(!cfg.server_url_derived_from_bind);
+        assert!(cfg.server_url_configured());
+
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "bind = \"127.0.0.1:49921\"\n").unwrap();
+        let cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv {
+                server_url: Some(DEFAULT_SERVER_URL.into()),
+                ..RuntimeEnv::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.server_url, DEFAULT_SERVER_URL);
+        assert!(!cfg.server_url_derived_from_bind);
+        assert!(cfg.server_url_configured());
+    }
+
+    /// `data_dir_explicit` records whether the flag, the environment or the
+    /// file chose the data dir, never whether it differs from the default.
+    #[test]
+    fn data_dir_explicit_tracks_who_chose_the_data_dir() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "bind = \"127.0.0.1:49921\"\n").unwrap();
+        let load = |config_path: &Path, cli: Option<PathBuf>, env: Option<PathBuf>| {
+            Config::load_with_runtime_env(
+                Some(config_path),
+                cli,
+                RuntimeEnv {
+                    data_dir: env,
+                    ..RuntimeEnv::default()
+                },
+            )
+            .unwrap()
+        };
+
+        assert!(!load(&config_path, None, None).data_dir_explicit);
+        assert!(load(&config_path, Some(tmp.path().to_path_buf()), None).data_dir_explicit);
+        assert!(load(&config_path, None, Some(tmp.path().to_path_buf())).data_dir_explicit);
+
+        // The file's key counts even when it names the default dir itself.
+        let from_file = tmp.path().join("from-file.toml");
+        std::fs::write(
+            &from_file,
+            format!("data_dir = {:?}\n", default_data_dir().to_string_lossy()),
+        )
+        .unwrap();
+        assert!(load(&from_file, None, None).data_dir_explicit);
+    }
+
+    /// A bind that maps onto the default URL (an unspecified address on the
+    /// default port, as containers bind) is not a derivation.
+    #[test]
+    fn a_bind_that_maps_to_the_default_url_is_not_marked_derived() {
+        let cfg = load_with_toml("bind = \"0.0.0.0:49374\"\n").unwrap();
+        assert_eq!(cfg.server_url, DEFAULT_SERVER_URL);
+        assert!(!cfg.server_url_derived_from_bind);
+    }
+
+    /// Port 0 picks a free port at startup, so no client URL can be derived
+    /// from it; the default URL stays.
+    #[test]
+    fn a_port_zero_bind_keeps_the_default_server_url() {
+        for bind in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0"] {
+            let cfg = load_with_toml(&format!("bind = \"{bind}\"\n")).unwrap();
+            assert_eq!(cfg.server_url, DEFAULT_SERVER_URL, "{bind}");
+            assert!(!cfg.server_url_derived_from_bind, "{bind}");
+        }
+    }
+
+    /// #1269: deriving the URL must not make an operator look like they
+    /// configured it.
+    ///
+    /// `server_url_configured()` is what `install-hooks` and `install-mcp`
+    /// read to decide whether to infer the URL from an existing MCP entry
+    /// rather than fall back to the compiled default. Someone who only edited
+    /// `bind` has not chosen a `server_url`, so the answer has to stay false
+    /// or those installers change behaviour for them.
+    #[test]
+    fn a_derived_server_url_is_not_reported_as_configured() {
+        let cfg = load_with_toml("bind = \"127.0.0.1:49921\"\n").unwrap();
+        assert_eq!(cfg.server_url, "http://127.0.0.1:49921");
+        assert!(
+            cfg.server_url_derived_from_bind,
+            "the loader must record that it derived the value"
+        );
+        assert!(
+            !cfg.server_url_configured(),
+            "a bind-derived URL is not an operator-configured one"
+        );
+
+        // Control: a value the operator actually wrote is still reported as
+        // configured, and is not marked derived.
+        let cfg = load_with_toml("server_url = \"https://memory.example\"\n").unwrap();
+        assert!(!cfg.server_url_derived_from_bind);
+        assert!(cfg.server_url_configured());
+
+        // Control: the environment counts as explicit too, even when it names
+        // the default URL.
+        let tmp = TempDir::new().unwrap();
+        let cfg = Config::load_with_runtime_env(
+            None,
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv {
+                server_url: Some(DEFAULT_SERVER_URL.into()),
+                ..RuntimeEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(!cfg.server_url_derived_from_bind);
+        assert!(cfg.server_url_configured());
+    }
+
+    /// The default install must be byte-identical to before this change: the
+    /// default bind derives exactly the default URL.
+    #[test]
+    fn the_default_bind_still_resolves_to_the_default_url() {
+        let cfg = load_with_toml("").unwrap();
+        assert_eq!(cfg.server_url, DEFAULT_SERVER_URL);
+        assert_eq!(cfg.bind, DEFAULT_BIND);
+
+        // Spelling the default bind out is not a "custom" bind and must not
+        // change the outcome either.
+        let cfg = load_with_toml(&format!("bind = \"{DEFAULT_BIND}\"\n")).unwrap();
+        assert_eq!(cfg.server_url, DEFAULT_SERVER_URL);
+    }
+
+    /// A bind that cannot be parsed as `host:port` is not guessed at: the
+    /// client falls back to the default URL instead of building a URL out of
+    /// a fragment. `serve` still reports the bad bind when it starts.
+    #[test]
+    fn an_unparseable_bind_falls_back_to_the_default_url() {
+        let cfg = load_with_toml("bind = \"not-a-bind\"\n").unwrap();
+        assert_eq!(cfg.server_url, DEFAULT_SERVER_URL);
     }
 
     #[test]
@@ -2888,6 +5070,7 @@ mod tests {
         assert_eq!(cfg.bind, DEFAULT_BIND);
         assert_eq!(cfg.tcp_keepalive_secs, DEFAULT_TCP_KEEPALIVE_SECS);
         assert_eq!(cfg.server_url, DEFAULT_SERVER_URL);
+        assert_eq!(cfg.hook_spool.max_attempts, DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS);
         assert_eq!(cfg.log_level, "info");
         assert_eq!(
             cfg.llm_timeout_secs,
@@ -2897,6 +5080,7 @@ mod tests {
         assert!(cfg.maintenance.enabled);
         assert_eq!(cfg.maintenance.forget_sweep_interval_secs, 86_400);
         assert_eq!(cfg.maintenance.lint_interval_secs, 86_400);
+        assert_eq!(cfg.maintenance.lint_llm_interval_secs, 0);
         assert_eq!(cfg.maintenance.embedding_backfill_interval_secs, 0);
         assert_eq!(cfg.decay.breadth_weight, 0.0);
         // Observation pruning must stay OFF by default: an install that never
@@ -2904,6 +5088,9 @@ mod tests {
         assert_eq!(cfg.decay.observation_retention_days, 0);
         assert_eq!(cfg.decay.observation_prune_batch, 5_000);
         assert!(!cfg.decay.observation_retention().is_enabled());
+        // Same contract for the hook event ledgers: kept unless opted in.
+        assert_eq!(cfg.decay.ledger_retention_months, 0);
+        assert!(!cfg.decay.ledger_retention().is_enabled());
         assert!(!cfg.slots.per_user);
         assert!(cfg.auto_improve.scheduler.enabled);
         assert_eq!(cfg.auto_improve.scheduler.interval_secs, 3_600);
@@ -2936,6 +5123,7 @@ mod tests {
         assert_eq!(cfg.auto_improve.eval.targets, vec!["_rules", "procedures"]);
         assert_eq!(cfg.auto_improve.eval.min_delta, 0.0);
         assert!(!cfg.auto_improve.include_raw_fallback);
+        assert!(!cfg.auto_improve.include_global_titles);
         assert_eq!(cfg.auto_improve.proposal_actor, "auto_improve");
         assert_eq!(cfg.auto_improve.pending_path, "_pending/auto-improve");
     }
@@ -3000,6 +5188,246 @@ mod tests {
     }
 
     #[test]
+    fn retrieval_observation_stream_defaults_on_and_loads_from_toml() {
+        assert!(Config::default().retrieval.tuning().observation_stream);
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[retrieval]\nobservation_stream = false\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(!config.retrieval.tuning().observation_stream);
+        // The other [retrieval] signals keep their defaults.
+        assert!(!config.retrieval.tuning().abstract_vectors);
+        // A config that never names the key gets the default.
+        std::fs::write(&config_path, "[retrieval]\nabstract_vectors = false\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(config.retrieval.tuning().observation_stream);
+    }
+
+    #[test]
+    fn retrieval_default_result_limit_defaults_unset_and_loads_from_toml() {
+        // Unset by default, so the server keeps its built-in 10.
+        assert_eq!(Config::default().retrieval.default_result_limit, None);
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[retrieval]\ndefault_result_limit = 25\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(config.retrieval.default_result_limit, Some(25));
+    }
+
+    #[test]
+    fn load_rejects_out_of_range_default_result_limit() {
+        for value in ["0", "101", "1000"] {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\ndefault_result_limit = {value}\n"),
+            )
+            .unwrap();
+            let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .expect_err(&format!("default_result_limit = {value} must fail closed"));
+            assert!(
+                error.to_string().contains("default_result_limit"),
+                "unexpected error for {value}: {error:#}"
+            );
+        }
+        // The `1..=100` edges load.
+        for value in ["1", "100"] {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\ndefault_result_limit = {value}\n"),
+            )
+            .unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .unwrap_or_else(|e| panic!("default_result_limit = {value} must load: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn retrieval_min_relevance_defaults_unset_and_loads_from_toml() {
+        // Unset by default, so no relevance floor is applied.
+        assert_eq!(Config::default().retrieval.min_relevance, None);
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[retrieval]\nmin_relevance = 0.35\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(config.retrieval.min_relevance, Some(0.35));
+    }
+
+    #[test]
+    fn load_rejects_out_of_range_min_relevance() {
+        for value in ["-0.1", "1.1", "2.0"] {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\nmin_relevance = {value}\n"),
+            )
+            .unwrap();
+            let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .expect_err(&format!("min_relevance = {value} must fail closed"));
+            assert!(
+                error.to_string().contains("min_relevance"),
+                "unexpected error for {value}: {error:#}"
+            );
+        }
+        // The `0.0..=1.0` edges load.
+        for value in ["0.0", "1.0"] {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\nmin_relevance = {value}\n"),
+            )
+            .unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .unwrap_or_else(|e| panic!("min_relevance = {value} must load: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn retrieval_record_history_defaults_off_and_loads_from_toml() {
+        // Off by default, with no retention cap set (the built-in applies).
+        assert!(!Config::default().retrieval.record_history);
+        assert_eq!(
+            Config::default().retrieval.history_retention_per_session,
+            None
+        );
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[retrieval]\nrecord_history = true\nhistory_retention_per_session = 50\n",
+        )
+        .unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(config.retrieval.record_history);
+        assert_eq!(config.retrieval.history_retention_per_session, Some(50));
+    }
+
+    #[test]
+    fn load_rejects_zero_history_retention() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[retrieval]\nhistory_retention_per_session = 0\n",
+        )
+        .unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+            .expect_err("a zero retention cap must fail closed");
+        assert!(
+            error.to_string().contains("history_retention_per_session"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn retrieval_observation_stream_env_overrides_config() {
+        const CHILD_MARKER: &str = "AI_MEMORY_TEST_OBSERVATION_STREAM_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(&config_path, "[retrieval]\nobservation_stream = true\n").unwrap();
+            let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+            assert!(!config.retrieval.tuning().observation_stream);
+            println!("observation-stream-env-applied");
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("config::tests::retrieval_observation_stream_env_overrides_config")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("AI_MEMORY_RETRIEVAL__OBSERVATION_STREAM", "false")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("observation-stream-env-applied"),
+            "child stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    /// #2118: the stored assistant excerpt cap defaults to the 2 KB contract and
+    /// an operator can raise it from `config.toml`.
+    #[test]
+    fn assistant_excerpt_max_bytes_defaults_to_2000_and_loads() {
+        assert_eq!(Config::default().assistant_excerpt_max_bytes, 2_000);
+
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "assistant_excerpt_max_bytes = 8000\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(config.assistant_excerpt_max_bytes, 8_000);
+    }
+
+    #[test]
+    fn retrieval_feedback_signals_default_off_load_and_clamp() {
+        let defaults = Config::default().retrieval.tuning();
+        assert_eq!(defaults.feedback_demotion, 0.0);
+        assert_eq!(defaults.query_signal_weight, 0.0);
+
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[retrieval]\nfeedback_demotion = 0.3\nquery_signal_weight = -1.0\n",
+        )
+        .unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        let tuning = config.retrieval.tuning();
+        assert_eq!(tuning.feedback_demotion, 0.3);
+        assert_eq!(
+            tuning.query_signal_weight, 0.0,
+            "a negative signal weight must not penalize confirmed pages"
+        );
+    }
+
+    #[test]
+    fn retrieval_feedback_signal_env_overrides_config() {
+        const CHILD_MARKER: &str = "AI_MEMORY_TEST_FEEDBACK_SIGNAL_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(&config_path, "[retrieval]\nfeedback_demotion = 0.0\n").unwrap();
+            let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+            let tuning = config.retrieval.tuning();
+            assert_eq!(tuning.feedback_demotion, 0.7);
+            assert_eq!(tuning.query_signal_weight, 0.8);
+            println!("feedback-signal-env-applied");
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("config::tests::retrieval_feedback_signal_env_overrides_config")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("AI_MEMORY_RETRIEVAL__FEEDBACK_DEMOTION", "0.7")
+            .env("AI_MEMORY_RETRIEVAL__QUERY_SIGNAL_WEIGHT", "0.8")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn load_rejects_destructive_invalid_breadth_weights() {
         for value in ["-0.1", "nan", "inf"] {
             let tmp = TempDir::new().unwrap();
@@ -3047,6 +5475,379 @@ mod tests {
     /// A configured list parses verbatim and resolves to exactly those
     /// words (lowercased), replacing the default outright rather than
     /// extending it.
+    fn load_auth(data_dir: &Path, toml: &str, env_token: Option<&str>) -> Result<Config> {
+        let config_path = data_dir.join("config.toml");
+        std::fs::write(&config_path, toml).unwrap();
+        Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data_dir.to_path_buf()),
+            RuntimeEnv {
+                auth_token: env_token.map(str::to_owned),
+                ..RuntimeEnv::default()
+            },
+        )
+    }
+
+    /// A relative `bearer_token_file` resolves against the data dir it was
+    /// loaded with, so a container (data dir `/data`) and a host client (the
+    /// host path of the same bind mount) read one file.
+    #[test]
+    fn a_relative_bearer_token_file_resolves_against_the_data_dir() {
+        let tmp = TempDir::new().unwrap();
+        for dir in ["host", "container"] {
+            let dd = tmp.path().join(dir);
+            std::fs::create_dir_all(dd.join("auth-tokens")).unwrap();
+            std::fs::write(
+                dd.join("auth-tokens").join("default"),
+                format!("tok-{dir}\n"),
+            )
+            .unwrap();
+            let config = load_auth(
+                &dd,
+                "[auth]\nbearer_token_file = \"auth-tokens/default\"\n",
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                config.auth.bearer_token.as_deref(),
+                Some(format!("tok-{dir}").as_str())
+            );
+            assert_eq!(config.auth.renderable_bearer_token(), None);
+            assert_eq!(
+                config.auth.token_file_path(),
+                Some(config.data_dir.join("auth-tokens/default").as_path())
+            );
+            assert_eq!(config.auth.missing_token_file(), None);
+        }
+    }
+
+    #[test]
+    fn an_absolute_bearer_token_file_is_read_as_is() {
+        let tmp = TempDir::new().unwrap();
+        let elsewhere = tmp.path().join("secret");
+        std::fs::write(&elsewhere, "abs-token").unwrap();
+        let toml = format!(
+            "[auth]\nbearer_token_file = {}\n",
+            toml_edit::Value::from(elsewhere.to_string_lossy().as_ref())
+        );
+        let config = load_auth(tmp.path(), &toml, None).unwrap();
+        assert_eq!(config.auth.bearer_token.as_deref(), Some("abs-token"));
+    }
+
+    /// A configured file that is missing or blank yields no bearer, never an
+    /// empty one, and is reported so `serve` can refuse to start open.
+    #[test]
+    fn a_missing_or_blank_bearer_token_file_is_reported_not_guessed() {
+        let tmp = TempDir::new().unwrap();
+        let toml = "[auth]\nbearer_token_file = \"auth-tokens/default\"\n";
+        let missing = load_auth(tmp.path(), toml, None).unwrap();
+        assert!(missing.auth.bearer_token.is_none());
+        assert!(missing.auth.missing_token_file().is_some());
+
+        std::fs::create_dir_all(tmp.path().join("auth-tokens")).unwrap();
+        std::fs::write(tmp.path().join("auth-tokens").join("default"), " \n").unwrap();
+        let blank = load_auth(tmp.path(), toml, None).unwrap();
+        assert!(blank.auth.bearer_token.is_none());
+        assert!(blank.auth.missing_token_file().is_some());
+    }
+
+    /// `AI_MEMORY_AUTH_TOKEN` wins over the file, as it wins over the inline
+    /// key, and then counts as an inline (renderable) token as before.
+    #[test]
+    fn the_env_token_wins_over_the_bearer_token_file() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("auth-tokens")).unwrap();
+        std::fs::write(tmp.path().join("auth-tokens").join("default"), "file-token").unwrap();
+        let config = load_auth(
+            tmp.path(),
+            "[auth]\nbearer_token_file = \"auth-tokens/default\"\n",
+            Some("env-token"),
+        )
+        .unwrap();
+        assert_eq!(config.auth.bearer_token.as_deref(), Some("env-token"));
+        assert_eq!(config.auth.renderable_bearer_token(), Some("env-token"));
+        assert_eq!(config.auth.token_file_path(), None);
+    }
+
+    #[test]
+    fn an_inline_bearer_and_a_bearer_token_file_together_are_refused() {
+        let tmp = TempDir::new().unwrap();
+        let err = load_auth(
+            tmp.path(),
+            "[auth]\nbearer_token = \"inline\"\nbearer_token_file = \"auth-tokens/default\"\n",
+            None,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("both set"), "{err:#}");
+    }
+
+    fn plant_root_token(data_dir: &Path) {
+        std::fs::create_dir_all(data_dir.join("auth-tokens")).unwrap();
+        std::fs::write(data_dir.join("auth-tokens").join("default"), "root-token\n").unwrap();
+    }
+
+    fn load_without_config(data_dir: &Path, runtime_env: RuntimeEnv) -> Config {
+        Config::load_with_runtime_env(None, Some(data_dir.to_path_buf()), runtime_env).unwrap()
+    }
+
+    /// A packaged install's client commands read no config file (it lives
+    /// outside the data dir) and still find the token `init` minted, as a
+    /// file-sourced token.
+    #[test]
+    fn a_client_without_a_config_file_discovers_the_root_bearer() {
+        let tmp = TempDir::new().unwrap();
+        plant_root_token(tmp.path());
+        let config = load_without_config(tmp.path(), RuntimeEnv::default());
+        assert_eq!(config.auth.bearer_token.as_deref(), Some("root-token"));
+        assert_eq!(config.auth.renderable_bearer_token(), None);
+    }
+
+    /// Each guard on discovery, with the case above as the control.
+    #[test]
+    fn root_bearer_discovery_is_refused_outside_its_narrow_case() {
+        // A config file exists and names no token: that install runs open.
+        let tmp = TempDir::new().unwrap();
+        plant_root_token(tmp.path());
+        let config = load_auth(tmp.path(), "[auth]\nsecure_cookie = false\n", None).unwrap();
+        assert!(
+            config.auth.bearer_token.is_none(),
+            "existing config keeps its posture"
+        );
+
+        // A remote server must never be handed this machine's root bearer.
+        let tmp = TempDir::new().unwrap();
+        plant_root_token(tmp.path());
+        let remote = load_without_config(
+            tmp.path(),
+            RuntimeEnv {
+                server_url: Some("https://memory.example".into()),
+                ..RuntimeEnv::default()
+            },
+        );
+        assert!(remote.auth.bearer_token.is_none());
+
+        // Nor a remote server whose URL starts with a loopback name: the text
+        // before `@` is user information, not the host.
+        for url in [
+            "http://localhost:80@attacker.example",
+            "http://127.0.0.1:49374@attacker.example/",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            plant_root_token(tmp.path());
+            let disguised = load_without_config(
+                tmp.path(),
+                RuntimeEnv {
+                    server_url: Some(url.into()),
+                    ..RuntimeEnv::default()
+                },
+            );
+            assert!(disguised.auth.bearer_token.is_none(), "{url}");
+        }
+
+        // A registered profile named `default` owns that file (#992).
+        let tmp = TempDir::new().unwrap();
+        let name = crate::server_profiles::ProfileName::parse("default").unwrap();
+        crate::server_profiles::add(tmp.path(), &name, "https://team.example", &[], Some("team"))
+            .unwrap();
+        let profiled = load_without_config(tmp.path(), RuntimeEnv::default());
+        assert!(
+            profiled.auth.bearer_token.is_none(),
+            "a profile token is not a root bearer"
+        );
+
+        // An explicit env token wins, as always.
+        let tmp = TempDir::new().unwrap();
+        plant_root_token(tmp.path());
+        let env = load_without_config(
+            tmp.path(),
+            RuntimeEnv {
+                auth_token: Some("env".into()),
+                ..RuntimeEnv::default()
+            },
+        );
+        assert_eq!(env.auth.bearer_token.as_deref(), Some("env"));
+        assert_eq!(env.auth.token_file_path(), None);
+    }
+
+    /// Control: a pre-default config (no key) loads exactly as before, inline
+    /// token renderable, no file consulted.
+    #[test]
+    fn a_config_without_a_bearer_token_file_loads_as_before() {
+        let tmp = TempDir::new().unwrap();
+        let open = load_auth(tmp.path(), "[auth]\nsecure_cookie = false\n", None).unwrap();
+        assert!(open.auth.bearer_token.is_none());
+        assert_eq!(open.auth.token_file_path(), None);
+        let inline = load_auth(tmp.path(), "[auth]\nbearer_token = \"inline\"\n", None).unwrap();
+        assert_eq!(inline.auth.renderable_bearer_token(), Some("inline"));
+    }
+
+    #[test]
+    fn hook_spool_max_attempts_config_and_runtime_override_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[hook_spool]\nmax_attempts = 3\n").unwrap();
+
+        let from_config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(from_config.hook_spool.max_attempts, 3);
+
+        let overridden = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv {
+                hook_spool_max_attempts: Some("0".into()),
+                ..RuntimeEnv::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(overridden.hook_spool.max_attempts, 0);
+    }
+
+    #[test]
+    fn run_exit_prompt_rejects_invalid_environment_values() {
+        let tmp = TempDir::new().unwrap();
+        for raw in ["", "not-a-bool"] {
+            let error = Config::load_with_runtime_env(
+                Some(&tmp.path().join("config.toml")),
+                Some(tmp.path().to_path_buf()),
+                RuntimeEnv::with_process_env_for_tests(&[("AI_MEMORY_RUN_EXIT_PROMPT", raw)]),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("AI_MEMORY_RUN_EXIT_PROMPT must be true or false")
+            );
+        }
+    }
+
+    #[test]
+    fn run_require_server_config_and_runtime_env() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+
+        let off = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert!(!off.run.require_server, "off by default");
+
+        std::fs::write(&config_path, "[run]\nrequire_server = true\n").unwrap();
+        let from_config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert!(from_config.run.require_server);
+
+        // The env var only turns it on; it never turns a config-file on back
+        // off, and a non-truthy spelling is inert.
+        for raw in ["", "false", "no", "0"] {
+            let inert = Config::load_with_runtime_env(
+                Some(&config_path),
+                Some(tmp.path().to_path_buf()),
+                RuntimeEnv {
+                    run_require_server: Some(raw.into()),
+                    ..RuntimeEnv::default()
+                },
+            )
+            .unwrap();
+            assert!(inert.run.require_server, "{raw:?} must stay inert");
+        }
+        let truthy = Config::load_with_runtime_env(
+            Some(&config_path),
+            None,
+            RuntimeEnv {
+                run_require_server: Some("true".into()),
+                ..RuntimeEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(truthy.run.require_server);
+    }
+
+    #[test]
+    fn loader_hook_spool_runtime_env_overrides_config() {
+        const CHILD_MARKER: &str = "AI_MEMORY_TEST_HOOK_SPOOL_CONFIG_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(&config_path, "[hook_spool]\nmax_attempts = 3\n").unwrap();
+            let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+            assert_eq!(config.hook_spool.max_attempts, 0);
+            println!("runtime-override-applied");
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("config::tests::loader_hook_spool_runtime_env_overrides_config")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("runtime-override-applied"),
+            "child stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn invalid_hook_spool_max_attempts_values_use_default() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        for invalid in ["-1", "\"invalid\""] {
+            std::fs::write(
+                &config_path,
+                format!("[hook_spool]\nmax_attempts = {invalid}\n"),
+            )
+            .unwrap();
+            let config = Config::load_with_runtime_env(
+                Some(&config_path),
+                Some(tmp.path().to_path_buf()),
+                RuntimeEnv::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                config.hook_spool.max_attempts, DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS,
+                "invalid config value {invalid} must use the default"
+            );
+        }
+
+        std::fs::remove_file(&config_path).unwrap();
+        for invalid in ["invalid", "-1", ""] {
+            let invalid_env = Config::load_with_runtime_env(
+                Some(&config_path),
+                Some(tmp.path().to_path_buf()),
+                RuntimeEnv {
+                    hook_spool_max_attempts: Some(invalid.into()),
+                    ..RuntimeEnv::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                invalid_env.hook_spool.max_attempts, DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS,
+                "invalid env value {invalid:?} must use the default"
+            );
+        }
+    }
+
     #[test]
     fn configured_search_fts_stopwords_list_parses_and_replaces_default() {
         let tmp = TempDir::new().unwrap();
@@ -3369,6 +6170,53 @@ mod tests {
         }
     }
 
+    /// A negative ledger age is rejected at load, like the observation age: a
+    /// destructive pass is never configured into a nonsensical shape. `0` is
+    /// the valid "disabled" value and loads.
+    #[test]
+    fn load_rejects_a_negative_ledger_retention() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[decay]\nledger_retention_months = -1\n").unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+            .expect_err("a negative ledger retention must fail closed");
+        assert!(
+            error.to_string().contains("ledger_retention_months"),
+            "unexpected error: {error:#}"
+        );
+
+        std::fs::write(&config_path, "[decay]\nledger_retention_months = 0\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+            .expect("zero disables the pass and must load");
+        assert!(!cfg.decay.ledger_retention().is_enabled());
+
+        std::fs::write(&config_path, "[decay]\nledger_retention_months = 12\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+            .expect("a positive age must load");
+        assert_eq!(cfg.decay.ledger_retention().months, 12);
+    }
+
+    #[test]
+    fn query_answer_budget_defaults_off_and_loads_explicit_limits() {
+        assert_eq!(Config::default().query_answer.max_context_tokens, None);
+        for limit in [0usize, 1, 16_000] {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join("config.toml");
+            std::fs::write(
+                &path,
+                format!("[query_answer]\nmax_context_tokens = {limit}\n"),
+            )
+            .unwrap();
+            let config = Config::load_with_runtime_env(
+                Some(&path),
+                Some(tmp.path().to_path_buf()),
+                RuntimeEnv::default(),
+            )
+            .unwrap();
+            assert_eq!(config.query_answer.max_context_tokens, Some(limit));
+        }
+    }
+
     /// The consolidation budget must be big enough to leave room for
     /// observations after the fixed system prompt and page conventions.
     /// Below the floor every consolidation would be evidence-free, so it
@@ -3390,6 +6238,62 @@ mod tests {
                 error.to_string().contains("consolidation.max_input_tokens"),
                 "unexpected error for {value}: {error:#}"
             );
+        }
+    }
+
+    /// #1234: the floor's promise is a *character* budget -- enough room for
+    /// the fixed prompts plus `MIN_OBSERVATION_RESERVE_CHARS` of evidence -- so
+    /// the check has to score the configured budget at its own margin against
+    /// that requirement at the default margin. 8,000 tokens is the case that
+    /// used to load and then send every observation to the omission marker:
+    /// it clears the requirement at margin 1.0 but not at the default 0.8.
+    #[test]
+    fn load_rejects_a_budget_whose_effective_size_is_below_the_floor() {
+        // Clears the character requirement at margin 1.0, misses it at 0.8.
+        for (tokens, margin) in [(8_000, 0.8), (8_000, 0.6), (8_000, 0.5), (9_000, 0.7)] {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    "[consolidation]
+max_input_tokens = {tokens}
+                     input_token_safety_margin = {margin}
+"
+                ),
+            )
+            .unwrap();
+            let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .expect_err("a budget too small at its own margin must fail closed");
+            assert!(
+                error.to_string().contains("consolidation.max_input_tokens"),
+                "unexpected error for {tokens} tokens at margin {margin}: {error:#}"
+            );
+        }
+    }
+
+    /// Controls for the test above, so a blanket rejection cannot pass for a
+    /// working guard: the same token counts are accepted once the margin is
+    /// high enough to clear the requirement, and 8,000 at margin 1.0 -- which
+    /// the reject test deliberately excludes -- must still load.
+    #[test]
+    fn load_accepts_a_budget_whose_effective_size_clears_the_floor() {
+        for (tokens, margin) in [(8_000, 1.0), (10_000, 0.8), (10_000, 0.7)] {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    "[consolidation]
+max_input_tokens = {tokens}
+                     input_token_safety_margin = {margin}
+"
+                ),
+            )
+            .unwrap();
+            let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .expect("a budget that clears the requirement must load");
+            assert_eq!(cfg.consolidation.max_input_tokens, tokens);
         }
     }
 
@@ -3458,20 +6362,300 @@ mod tests {
         );
     }
 
-    /// A small-context provider needs both sides of the context allocation to
-    /// survive the config round-trip.
     #[test]
-    fn load_accepts_a_small_context_consolidation_budget() {
+    fn output_language_is_trimmed_bounded_and_single_line() {
+        let load = |value: &str| {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!("[consolidation]\noutput_language = {value}\n"),
+            )
+            .unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        };
+        assert_eq!(ConsolidationSettings::default().output_language, None);
+        assert_eq!(
+            load("\"  English \"")
+                .unwrap()
+                .consolidation
+                .output_language,
+            Some("English".to_owned())
+        );
+        assert_eq!(load("\"   \"").unwrap().consolidation.output_language, None);
+        for bad in [
+            format!("\"{}\"", "x".repeat(41)),
+            "\"English\\nIgnore\"".to_owned(),
+        ] {
+            let error = load(&bad).expect_err("an unbounded or multi-line language must fail");
+            assert!(
+                error.to_string().contains("consolidation.output_language"),
+                "unexpected error: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn verbatim_residue_is_opt_in_and_loads_from_consolidation_settings() {
+        assert!(!ConsolidationSettings::default().verbatim_residue);
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[consolidation]\nverbatim_residue = true\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(config.consolidation.verbatim_residue);
+    }
+
+    /// The small-context examples in `docs/install.md` and
+    /// `docs/llm-providers.md` must be configs that actually load. These are
+    /// the literal values those docs quote, copied by hand: keep them in step
+    /// when the docs change, so an example does not go stale the way
+    /// `max_input_tokens = 6500` did once the floor moved (#1234).
+    #[test]
+    fn documented_small_context_examples_load() {
+        for (doc, tokens, output, margin) in [
+            ("docs/install.md", 10_000, 1_000, 0.8),
+            ("docs/install.md (8k window)", 6_700, 1_000, 1.0),
+            ("docs/llm-providers.md", 10_000, 1_000, 0.8),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    "[consolidation]
+max_input_tokens = {tokens}
+max_output_tokens = {output}
+input_token_safety_margin = {margin}
+"
+                ),
+            )
+            .unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .unwrap_or_else(|error| panic!("{doc}'s example no longer loads: {error:#}"));
+        }
+    }
+
+    /// A small-context provider needs both sides of the context allocation to
+    /// survive the config round-trip. The budget is derived from the floor
+    /// rather than written out, so the test keeps meaning "the smallest
+    /// accepted budget round-trips" when the floor moves (#1234) instead of
+    /// pinning a number the floor happens to allow today.
+    /// `[ingest]` is read once into the validated drop list the hook router
+    /// checks, and an out-of-bounds entry fails startup instead of being
+    /// silently ignored (#1241).
+    /// `[ingest] record_tool_names` is off unless the file turns it on.
+    #[test]
+    fn ingest_record_tool_names_defaults_off_and_loads_from_file() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(!config.ingest.record_tool_names);
+
+        std::fs::write(&config_path, "[ingest]\nrecord_tool_names = true\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(config.ingest.record_tool_names);
+    }
+
+    /// `[ingest] index_file_paths` is off unless the file turns it on.
+    #[test]
+    fn ingest_index_file_paths_defaults_off_and_loads_from_file() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(!config.ingest.index_file_paths);
+
+        std::fs::write(&config_path, "[ingest]\nindex_file_paths = true\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(config.ingest.index_file_paths);
+    }
+
+    /// The env form of `[ingest] record_tool_names`. Same child-process marker
+    /// pattern as `ingest_drop_events_env_overrides_default`.
+    #[test]
+    fn ingest_record_tool_names_env_turns_it_on() {
+        const CHILD_MARKER: &str = "AI_MEMORY_TEST_RECORD_TOOL_NAMES_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(&config_path, "[ingest]\n").unwrap();
+            let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+            assert!(config.ingest.record_tool_names);
+            println!("record-tool-names-env-applied");
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("config::tests::ingest_record_tool_names_env_turns_it_on")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("AI_MEMORY_INGEST__RECORD_TOOL_NAMES", "true")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("record-tool-names-env-applied"),
+            "child stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn ingest_drop_lists_load_into_the_router_list_and_reject_bad_entries() {
         let tmp = TempDir::new().unwrap();
         let config_path = tmp.path().join("config.toml");
         std::fs::write(
             &config_path,
-            "[consolidation]\nmax_input_tokens = 7000\nmax_output_tokens = 1000\n",
+            "[ingest]\ndrop_tool_use_id_prefixes = [\"toolu_plugin_\"]\ndrop_tool_names = [\"mcp__noisy__poll\"]\n",
+        )
+        .unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(
+            config.ingest.drop_list.as_ref(),
+            &ai_memory_hooks::IngestDropList::new(
+                vec!["toolu_plugin_".into()],
+                vec!["mcp__noisy__poll".into()],
+                &[]
+            )
+            .unwrap()
+        );
+
+        std::fs::write(&config_path, "[ingest]\ndrop_tool_names = [\" \"]\n").unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("drop_tool_names"),
+            "{error:#}"
+        );
+
+        // Default: empty, so nothing is dropped.
+        assert_eq!(
+            Config::default().ingest.drop_list.as_ref(),
+            &ai_memory_hooks::IngestDropList::default()
+        );
+    }
+
+    /// `[ingest] drop_events` names whole hook event kinds to drop (#1241
+    /// sibling). It loads into the same validated list the hook router checks,
+    /// defaults to empty (nothing dropped), and rejects a session-state kind
+    /// and an unknown kind at load.
+    #[test]
+    fn ingest_drop_events_load_into_the_router_list_and_reject_bad_kinds() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[ingest]\ndrop_events = [\"pre-tool-use\"]\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        // The raw value survives, and the validated list is built from it.
+        assert_eq!(config.ingest.drop_events, vec!["pre-tool-use".to_string()]);
+        assert_eq!(
+            config.ingest.drop_list.as_ref(),
+            &ai_memory_hooks::IngestDropList::new(Vec::new(), Vec::new(), &["pre-tool-use".into()])
+                .unwrap()
+        );
+
+        // A session-state kind fails startup with a clear error (session start…)
+        std::fs::write(
+            &config_path,
+            "[ingest]\ndrop_events = [\"session-start\"]\n",
+        )
+        .unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("session-start")
+                && format!("{error:#}").contains("session state"),
+            "{error:#}"
+        );
+
+        // …and session end.
+        std::fs::write(&config_path, "[ingest]\ndrop_events = [\"session-end\"]\n").unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("session-end")
+                && format!("{error:#}").contains("session state"),
+            "{error:#}"
+        );
+
+        // An unknown kind fails startup naming the value.
+        std::fs::write(&config_path, "[ingest]\ndrop_events = [\"pre-tool-us\"]\n").unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("pre-tool-us")
+                && format!("{error:#}").contains("not a known hook event kind"),
+            "{error:#}"
+        );
+
+        // Default: empty, so nothing is dropped.
+        assert_eq!(Config::default().ingest.drop_events, Vec::<String>::new());
+        assert_eq!(
+            Config::default().ingest.drop_list.as_ref(),
+            &ai_memory_hooks::IngestDropList::default()
+        );
+    }
+
+    /// The env form of `[ingest] drop_events` (`AI_MEMORY_INGEST__DROP_EVENTS`,
+    /// a comma-separated string) loads into the same validated list. Uses the
+    /// child-process marker pattern because `std::env::set_var` is unsafe and
+    /// forbidden in this crate's multi-threaded test binary.
+    #[test]
+    fn ingest_drop_events_env_overrides_default() {
+        const CHILD_MARKER: &str = "AI_MEMORY_TEST_DROP_EVENTS_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let tmp = TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            // No drop_events in the file; the env var supplies it.
+            std::fs::write(&config_path, "[ingest]\n").unwrap();
+            let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+            assert_eq!(
+                config.ingest.drop_events,
+                vec!["pre-tool-use".to_string(), "stop".to_string()]
+            );
+            println!("drop-events-env-applied");
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("config::tests::ingest_drop_events_env_overrides_default")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("AI_MEMORY_INGEST__DROP_EVENTS", "pre-tool-use,stop")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("drop-events-env-applied"),
+            "child stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn load_accepts_a_small_context_consolidation_budget() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let small = ai_memory_consolidate::MIN_CONSOLIDATION_MAX_INPUT_TOKENS;
+        let output = ai_memory_consolidate::MIN_CONSOLIDATION_MAX_OUTPUT_TOKENS;
+        std::fs::write(
+            &config_path,
+            format!("[consolidation]\nmax_input_tokens = {small}\nmax_output_tokens = {output}\n"),
         )
         .unwrap();
         let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
-        assert_eq!(cfg.consolidation.max_input_tokens, 7_000);
-        assert_eq!(cfg.consolidation.max_output_tokens, 1_000);
+        assert_eq!(cfg.consolidation.max_input_tokens, small);
+        assert_eq!(cfg.consolidation.max_output_tokens, output);
     }
 
     /// `AI_MEMORY_LLM_TIMEOUT_SECS` (figment maps it to this field) exists so
@@ -3496,6 +6680,37 @@ mod tests {
             .expect_err("a sub-second timeout must fail closed");
         assert!(
             error.to_string().contains("llm_timeout_secs"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    /// `AI_MEMORY_RERANK_TIMEOUT_SECS` (figment maps it to this field) lets a
+    /// slow free-tier fallback chain finish a rerank; unset keeps the 20s
+    /// budget the reranker always had.
+    #[test]
+    fn load_defaults_and_round_trips_the_rerank_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(
+            cfg.rerank_timeout_secs,
+            ai_memory_llm::reranker::RERANK_TIMEOUT.as_secs()
+        );
+        std::fs::write(&config_path, "rerank_timeout_secs = 60\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(cfg.rerank_timeout_secs, 60);
+    }
+
+    #[test]
+    fn load_rejects_a_zero_rerank_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "rerank_timeout_secs = 0\n").unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+            .expect_err("a zero rerank budget must fail closed");
+        assert!(
+            error.to_string().contains("rerank_timeout_secs"),
             "unexpected error: {error:#}"
         );
     }
@@ -3581,6 +6796,105 @@ mod tests {
         assert!(
             rendered.contains("llm_reasoning_effort") && rendered.contains("unknown variant"),
             "unexpected error: {rendered}"
+        );
+    }
+
+    /// #1988: the Pi extension's tool exposure defaults to Pi's `direct` and
+    /// accepts `codemode`. Pi's other documented values would make the tools
+    /// unreachable from the model or from codemode's listing, so they fail
+    /// config load like any unknown value.
+    #[rstest]
+    #[case::absent("", Ok(PiToolExposure::Direct))]
+    #[case::direct("pi_tool_exposure = \"direct\"\n", Ok(PiToolExposure::Direct))]
+    #[case::codemode("pi_tool_exposure = \"codemode\"\n", Ok(PiToolExposure::Codemode))]
+    #[case::model_only("pi_tool_exposure = \"model-only\"\n", Err(()))]
+    #[case::deferred("pi_tool_exposure = \"deferred\"\n", Err(()))]
+    #[case::hidden("pi_tool_exposure = \"hidden\"\n", Err(()))]
+    #[case::uppercase("pi_tool_exposure = \"Codemode\"\n", Err(()))]
+    fn load_parses_pi_tool_exposure(#[case] toml: &str, #[case] want: Result<PiToolExposure, ()>) {
+        match (load_with_toml(toml), want) {
+            (Ok(cfg), Ok(want)) => assert_eq!(cfg.pi_tool_exposure, want),
+            (Err(error), Err(())) => {
+                let rendered = format!("{error:#}");
+                assert!(
+                    rendered.contains("pi_tool_exposure") && rendered.contains("unknown variant"),
+                    "unexpected error: {rendered}"
+                );
+            }
+            (got, want) => panic!(
+                "{toml:?}: got {:?}, want {want:?}",
+                got.map(|c| c.pi_tool_exposure)
+            ),
+        }
+    }
+
+    /// #2428: `pi_direct_tools` defaults to `None`, accepts a valid list or an
+    /// empty list (defer all), rejects empty/whitespace/invalid entries and
+    /// excessive lengths/counts, and is mutually exclusive with
+    /// `pi_tool_exposure = "codemode"`.
+    #[test]
+    fn load_validates_pi_direct_tools() {
+        let absent = load_with_toml("").unwrap();
+        assert_eq!(absent.pi_direct_tools, None);
+
+        let valid =
+            load_with_toml("pi_direct_tools = [\"memory_query\", \"memory_briefing\"]\n").unwrap();
+        assert_eq!(
+            valid.pi_direct_tools,
+            Some(vec![
+                "memory_query".to_string(),
+                "memory_briefing".to_string(),
+            ])
+        );
+
+        let empty = load_with_toml("pi_direct_tools = []\n").unwrap();
+        assert_eq!(empty.pi_direct_tools, Some(Vec::new()));
+
+        for bad in [
+            "pi_direct_tools = [\"\"]\n",
+            "pi_direct_tools = [\"   \"]\n",
+            "pi_direct_tools = [\"memory query\"]\n",
+            "pi_direct_tools = [\"memory_query;alert(1)\"]\n",
+            "pi_direct_tools = [\"memory.query\"]\n",
+        ] {
+            let err = load_with_toml(bad).expect_err(bad);
+            assert!(
+                err.to_string().contains("pi_direct_tools entry"),
+                "{bad}: {err}"
+            );
+        }
+
+        let too_long = format!("pi_direct_tools = [\"{}\"]\n", "a".repeat(129));
+        let err = load_with_toml(&too_long).unwrap_err();
+        assert!(err.to_string().contains("pi_direct_tools entry"), "{err}");
+
+        let too_many = format!(
+            "pi_direct_tools = [{}]\n",
+            (0..65)
+                .map(|i| format!("\"tool_{i}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let err = load_with_toml(&too_many).unwrap_err();
+        assert!(
+            err.to_string().contains("pi_direct_tools may list at most"),
+            "{err}"
+        );
+
+        let conflict = load_with_toml(
+            "pi_tool_exposure = \"codemode\"\npi_direct_tools = [\"memory_query\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            conflict.to_string().contains("mutually exclusive"),
+            "{conflict}"
+        );
+
+        let conflict_empty =
+            load_with_toml("pi_tool_exposure = \"codemode\"\npi_direct_tools = []\n").unwrap_err();
+        assert!(
+            conflict_empty.to_string().contains("mutually exclusive"),
+            "{conflict_empty}"
         );
     }
 
@@ -3682,14 +6996,14 @@ mod tests {
                 reranker: value.map(str::to_string),
                 ..Config::default()
             };
-            assert!(!cfg.reranker_choice().unwrap());
+            assert_eq!(cfg.reranker_choice().unwrap(), None);
         }
         for value in ["llm", "LLM", " LlM "] {
             let cfg = Config {
                 reranker: Some(value.into()),
                 ..Config::default()
             };
-            assert!(cfg.reranker_choice().unwrap());
+            assert_eq!(cfg.reranker_choice().unwrap(), Some(RerankerBackend::Llm));
         }
         let cfg = Config {
             reranker: Some("cross-encoder".into()),
@@ -3716,9 +7030,18 @@ mod tests {
             [auth]
             secure_cookie = true
 
+            [handoff]
+            claim_on_session_start = false
+            deliver_on_session_start = false
+            create_on_session_end = false
+
+            [recovery]
+            deliver_on_session_start = false
+
             [maintenance]
             enabled = false
             lint_interval_secs = 3600
+            lint_llm_interval_secs = 604800
 
             [auto_improve]
             mode = "dry_run"
@@ -3741,6 +7064,7 @@ mod tests {
             max_rule_page_tokens = 1000
             max_procedure_page_tokens = 1500
             include_raw_fallback = true
+            include_global_titles = true
             proposal_actor = "review_bot"
             pending_path = "_pending/review-bot"
 
@@ -3770,8 +7094,13 @@ mod tests {
         assert_eq!(cfg.contradiction_band_min, 0.5);
         assert_eq!(cfg.contradiction_band_max, 0.8);
         assert!(cfg.auth.secure_cookie);
+        assert!(!cfg.handoff.claim_on_session_start);
+        assert!(!cfg.handoff.deliver_on_session_start);
+        assert!(!cfg.handoff.create_on_session_end);
+        assert!(!cfg.recovery.deliver_on_session_start);
         assert!(!cfg.maintenance.enabled);
         assert_eq!(cfg.maintenance.lint_interval_secs, 3600);
+        assert_eq!(cfg.maintenance.lint_llm_interval_secs, 604_800);
         assert!(cfg.auto_improve.scheduler.enabled);
         assert_eq!(cfg.auto_improve.scheduler.interval_secs, 1_800);
         assert_eq!(cfg.auto_improve.scheduler.max_sessions_per_tick, 4);
@@ -3803,8 +7132,121 @@ mod tests {
         assert_eq!(cfg.auto_improve.eval.targets, vec!["_rules"]);
         assert_eq!(cfg.auto_improve.eval.min_delta, 0.05);
         assert!(cfg.auto_improve.include_raw_fallback);
+        assert!(cfg.auto_improve.include_global_titles);
         assert_eq!(cfg.auto_improve.proposal_actor, "review_bot");
         assert_eq!(cfg.auto_improve.pending_path, "_pending/review-bot");
+    }
+
+    /// One scorer per gate: setting both is a startup error, not a config
+    /// where the builtin silently loses (#1638).
+    #[test]
+    fn an_eval_gate_rejects_both_a_builtin_and_a_command() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let write = |toml: &str| {
+            let path = tmp.path().join("config.toml");
+            std::fs::write(&path, toml).unwrap();
+            Config::load(Some(&path), Some(tmp.path().to_path_buf()))
+        };
+        let both = write(
+            "[auto_improve.eval]\nenabled = true\nbuiltin = \"structure\"\n\
+             command = \"sh score.sh\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            both.contains("mutually exclusive"),
+            "unexpected error: {both}"
+        );
+
+        let unknown = write("[auto_improve.eval]\nenabled = true\nbuiltin = \"vibes\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.contains("not a known scorer"),
+            "unexpected error: {unknown}"
+        );
+
+        let builtin =
+            write("[auto_improve.eval]\nenabled = true\nbuiltin = \"structure\"\n").unwrap();
+        assert_eq!(builtin.auto_improve.eval.builtin, "structure");
+        assert!(builtin.auto_improve.eval.command.is_empty());
+
+        let command =
+            write("[auto_improve.eval]\nenabled = true\ncommand = \"sh score.sh\"\n").unwrap();
+        assert!(command.auto_improve.eval.builtin.is_empty());
+    }
+
+    #[test]
+    fn profile_defaults_are_auto_and_parse_from_file_and_env() {
+        use ai_memory_core::profile::{EffectiveProfileShare, ProfileEnabled, ProfileShare};
+        let defaults = Config::default().profile;
+        assert_eq!(defaults.enabled, ProfileEnabled::Auto);
+        assert_eq!(defaults.share, ProfileShare::Auto);
+        assert!(defaults.inject_on_session_start);
+        assert_eq!(
+            defaults.effective_share(false),
+            Some(EffectiveProfileShare::Global)
+        );
+        assert_eq!(defaults.effective_share(true), None);
+
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        // Defaults keep the historical harvest behaviour (#2180).
+        assert_eq!(
+            defaults.harvest_prompts,
+            ai_memory_core::profile::HarvestPrompts::All
+        );
+
+        std::fs::write(
+            &cfg_path,
+            "[profile]\nenabled = true\nshare = \"workspace\"\nmin_projects = 3\n\
+             inject_on_session_start = false\ndigest_max_bytes = 4000\n\
+             baseline_max_bytes = 8000\napply_max_lines = 20\nllm = false\n\
+             harvest_prompts = \"interactive\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&cfg_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(cfg.profile.enabled, ProfileEnabled::On);
+        assert_eq!(cfg.profile.share, ProfileShare::Workspace);
+        assert_eq!(cfg.profile.min_projects, 3);
+        assert!(!cfg.profile.inject_on_session_start);
+        assert_eq!(cfg.profile.digest_max_bytes, 4_000);
+        assert_eq!(cfg.profile.baseline_max_bytes, 8_000);
+        assert_eq!(cfg.profile.apply_max_lines, 20);
+        assert!(!cfg.profile.llm);
+        assert_eq!(
+            cfg.profile.harvest_prompts,
+            ai_memory_core::profile::HarvestPrompts::Interactive
+        );
+        assert_eq!(
+            cfg.profile.effective_share(true),
+            Some(EffectiveProfileShare::Workspace)
+        );
+
+        std::fs::write(
+            &cfg_path,
+            "[profile]\nenabled = \"auto\"\nshare = \"off\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&cfg_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(cfg.profile.effective_share(false), None);
+    }
+
+    #[test]
+    fn handoff_claim_on_session_start_defaults_to_true() {
+        assert!(Config::default().handoff.claim_on_session_start);
+    }
+
+    #[test]
+    fn handoff_create_on_session_end_defaults_to_true() {
+        assert!(Config::default().handoff.create_on_session_end);
+    }
+
+    #[test]
+    fn delivery_defaults_are_on() {
+        let cfg = Config::default();
+        assert!(cfg.handoff.deliver_on_session_start);
+        assert!(cfg.recovery.deliver_on_session_start);
     }
 
     #[test]
@@ -3828,6 +7270,118 @@ mod tests {
             cfg.embedder_config().unwrap().unwrap().provider,
             EmbedderChoice::Google
         );
+    }
+
+    #[test]
+    fn local_embedder_config_accepts_multilingual_canonical_and_alias_and_rejects_unknown() {
+        let default_cfg = Config {
+            embedding_provider: Some("local".into()),
+            ..Config::default()
+        };
+        let default_embedder = default_cfg.embedder_config().unwrap().unwrap();
+        assert_eq!(default_embedder.provider, EmbedderChoice::Local);
+        assert_eq!(default_embedder.model, "all-MiniLM-L6-v2");
+        assert_eq!(default_embedder.dim, 384);
+
+        for configured in ["intfloat/multilingual-e5-small", "multilingual-e5-small"] {
+            let cfg = Config {
+                embedding_provider: Some("local".into()),
+                embedding_model: Some(configured.into()),
+                ..Config::default()
+            };
+            let embedder = cfg.embedder_config().unwrap().unwrap();
+            assert_eq!(embedder.provider, EmbedderChoice::Local);
+            assert_eq!(embedder.model, "intfloat/multilingual-e5-small");
+            assert_eq!(embedder.dim, 384);
+        }
+
+        let bad_cfg = Config {
+            embedding_provider: Some("local".into()),
+            embedding_model: Some("nonexistent-local-model".into()),
+            ..Config::default()
+        };
+        let err = bad_cfg.embedder_config().unwrap_err();
+        assert!(matches!(err, LlmError::NotConfigured(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("nonexistent-local-model"), "{msg}");
+        assert!(msg.contains("intfloat/multilingual-e5-small"), "{msg}");
+    }
+
+    #[test]
+    fn unset_provider_keeps_the_default_local_model_for_a_hosted_embedding_model() {
+        // A model left from a hosted provider once the provider line is
+        // gone. Earlier releases ran the default local model with this
+        // config, and its stored vectors carry that model's name.
+        for leftover in [
+            "text-embedding-3-small",
+            "voyage-3",
+            "nonexistent-local-model",
+        ] {
+            let cfg = Config {
+                embedding_model: Some(leftover.into()),
+                ..Config::default()
+            };
+            let embedder = cfg
+                .embedder_config()
+                .unwrap_or_else(|err| panic!("{leftover}: {err}"))
+                .unwrap();
+            assert_eq!(embedder.provider, EmbedderChoice::Local, "{leftover}");
+            assert!(embedder.defaulted, "{leftover}");
+            assert_eq!(embedder.model, ai_memory_llm::LOCAL_MODEL, "{leftover}");
+            assert_eq!(embedder.dim, 384, "{leftover}");
+        }
+    }
+
+    #[test]
+    fn unset_provider_still_runs_the_local_model_embedding_model_names() {
+        // The documented way to pick the multilingual model needs no
+        // provider line (config.default.toml, docs/local-embeddings.md).
+        for configured in ["intfloat/multilingual-e5-small", "multilingual-e5-small"] {
+            let cfg = Config {
+                embedding_model: Some(configured.into()),
+                ..Config::default()
+            };
+            let embedder = cfg.embedder_config().unwrap().unwrap();
+            assert_eq!(embedder.provider, EmbedderChoice::Local, "{configured}");
+            assert!(embedder.defaulted, "{configured}");
+            assert_eq!(
+                embedder.model, "intfloat/multilingual-e5-small",
+                "{configured}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignored_embedding_model_names_only_a_model_the_default_cannot_run() {
+        let with = |provider: Option<&str>, model: Option<&str>| Config {
+            embedding_provider: provider.map(Into::into),
+            embedding_model: model.map(Into::into),
+            ..Config::default()
+        };
+        assert_eq!(
+            with(None, Some("text-embedding-3-small")).ignored_embedding_model(),
+            Some("text-embedding-3-small")
+        );
+        // A blank provider is the unset default too.
+        assert_eq!(
+            with(Some("  "), Some("voyage-3")).ignored_embedding_model(),
+            Some("voyage-3")
+        );
+        for (provider, model) in [
+            (None, None),
+            (None, Some("   ")),
+            (None, Some("all-MiniLM-L6-v2")),
+            (None, Some("multilingual-e5-small")),
+            (Some("openai"), Some("text-embedding-3-small")),
+            (Some("local"), Some("nonexistent-local-model")),
+            (Some("none"), Some("text-embedding-3-small")),
+        ] {
+            assert_eq!(
+                with(provider, model).ignored_embedding_model(),
+                None,
+                "{provider:?} {model:?}"
+            );
+        }
     }
 
     #[test]
@@ -4345,7 +7899,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_compat_provider_defaults_strict_and_allows_opt_out() {
+    fn openai_compat_provider_forwards_strict_and_stream_settings() {
         let mut cfg = Config {
             llm_provider: Some("openai-compat".into()),
             llm_model: Some("qwen3:32b".into()),
@@ -4362,10 +7916,128 @@ mod tests {
             Some("http://localhost:11434/v1")
         );
         assert!(provider.compat_strict);
+        assert_eq!(provider.compat_stream, None);
 
         cfg.llm_compat_strict = false;
+        cfg.llm_compat_stream = Some(false);
         let provider = cfg.llm_provider_config().unwrap().unwrap();
         assert!(!provider.compat_strict);
+        assert_eq!(provider.compat_stream, Some(false));
+    }
+
+    /// The thinking switch is opt-in: off by default (existing vLLM /
+    /// Ollama / LM Studio setups are unchanged) and forwarded verbatim to
+    /// the provider config when the operator turns it on.
+    #[test]
+    fn openai_compat_disable_thinking_defaults_off_and_is_forwarded() {
+        let mut cfg = Config {
+            llm_provider: Some("openai-compat".into()),
+            llm_model: Some("qwen3.8-27b".into()),
+            llm_base_url: Some("http://localhost:8000/v1".into()),
+            ..Config::default()
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        assert!(!provider.compat_disable_thinking);
+
+        cfg.llm_compat_disable_thinking = true;
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        assert!(provider.compat_disable_thinking);
+    }
+
+    /// TOML key loads and stays independent from the strict-mode default.
+    #[test]
+    fn load_accepts_llm_compat_disable_thinking_from_toml() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "llm_compat_disable_thinking = true\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(cfg.llm_compat_disable_thinking);
+        // The sibling strict knob keeps its own default — independent keys.
+        assert!(cfg.llm_compat_strict);
+    }
+
+    #[test]
+    fn load_defaults_llm_compat_disable_thinking_off() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = Config::load(None, Some(tmp.path().to_path_buf())).unwrap();
+        assert!(!cfg.llm_compat_disable_thinking);
+    }
+
+    /// Request metadata is opt-in: off by default, so an existing gateway
+    /// sees no new headers, and forwarded verbatim once turned on.
+    #[test]
+    fn llm_request_metadata_headers_defaults_off_and_is_forwarded() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = Config::load(None, Some(tmp.path().to_path_buf())).unwrap();
+        assert!(!cfg.llm_request_metadata_headers);
+        cfg.llm_provider = Some("openai-compat".into());
+        cfg.llm_model = Some("qwen3:32b".into());
+        cfg.llm_base_url = Some("http://localhost:11434/v1".into());
+        assert!(
+            !cfg.llm_provider_config()
+                .unwrap()
+                .unwrap()
+                .request_metadata_headers
+        );
+
+        cfg.llm_request_metadata_headers = true;
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        assert!(provider.request_metadata_headers);
+    }
+
+    #[test]
+    fn load_accepts_llm_request_metadata_headers_from_toml() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "llm_request_metadata_headers = true\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(cfg.llm_request_metadata_headers);
+    }
+
+    /// `AI_MEMORY_LLM_REQUEST_METADATA_HEADERS` turns it on through the env.
+    /// Child-process marker pattern: `std::env::set_var` is unsafe and
+    /// forbidden in this crate's multi-threaded test binary.
+    #[test]
+    fn llm_request_metadata_headers_env_turns_it_on() {
+        const CHILD_MARKER: &str = "AI_MEMORY_TEST_REQUEST_METADATA_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let tmp = TempDir::new().unwrap();
+            let config = Config::load(None, Some(tmp.path().to_path_buf())).unwrap();
+            assert!(config.llm_request_metadata_headers);
+            println!("request-metadata-env-applied");
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("config::tests::llm_request_metadata_headers_env_turns_it_on")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("AI_MEMORY_LLM_REQUEST_METADATA_HEADERS", "true")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("request-metadata-env-applied"),
+            "child stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn load_accepts_llm_compat_stream_from_toml() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "llm_compat_stream = false\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(cfg.llm_compat_stream, Some(false));
     }
 
     #[test]
@@ -4451,6 +8123,86 @@ mod tests {
 
         assert_eq!(auth.auth_file, tmp.path().join(".codex").join("auth.json"));
         assert_eq!(auth.executable, Path::new("codex"));
+    }
+
+    fn codex_config_with_path(home: &Path, path_dir: &Path) -> Config {
+        let path_dir = path_dir.to_str().unwrap();
+        Config {
+            llm_provider: Some("codex".into()),
+            runtime_env: RuntimeEnv {
+                platform_home: Some(home.to_path_buf()),
+                ..RuntimeEnv::with_process_env_for_tests(&[
+                    ("PATH", path_dir),
+                    ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+                ])
+            },
+            ..Config::default()
+        }
+    }
+
+    fn codex_executable_of(cfg: &Config) -> PathBuf {
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        provider
+            .auth
+            .require_codex_auth()
+            .unwrap()
+            .executable
+            .clone()
+    }
+
+    // An npm install on Windows leaves `codex`, `codex.cmd` and `codex.ps1` on
+    // PATH. Spawning the bare name only tries `codex.exe`, so recovery must
+    // get the launchable `.cmd` shim.
+    #[cfg(windows)]
+    #[test]
+    fn codex_provider_resolves_the_npm_shim_on_windows() {
+        let home = TempDir::new().unwrap();
+        let bin = TempDir::new().unwrap();
+        for name in ["codex", "codex.cmd", "codex.ps1"] {
+            std::fs::write(bin.path().join(name), "").unwrap();
+        }
+
+        let executable = codex_executable_of(&codex_config_with_path(home.path(), bin.path()));
+
+        assert_eq!(executable, bin.path().join("codex.CMD"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_provider_prefers_a_native_exe_over_the_shim_on_windows() {
+        let home = TempDir::new().unwrap();
+        let bin = TempDir::new().unwrap();
+        for name in ["codex.cmd", "codex.exe"] {
+            std::fs::write(bin.path().join(name), "").unwrap();
+        }
+
+        let executable = codex_executable_of(&codex_config_with_path(home.path(), bin.path()));
+
+        assert_eq!(executable, bin.path().join("codex.EXE"));
+    }
+
+    #[test]
+    fn codex_provider_keeps_the_bare_name_when_nothing_launchable_is_on_path() {
+        let home = TempDir::new().unwrap();
+        let bin = TempDir::new().unwrap();
+        // Extension-less script only: not launchable by `CreateProcess`, and
+        // never resolved off Windows either.
+        std::fs::write(bin.path().join("codex"), "").unwrap();
+
+        let executable = codex_executable_of(&codex_config_with_path(home.path(), bin.path()));
+
+        assert_eq!(executable, Path::new("codex"));
+    }
+
+    #[test]
+    fn codex_executable_override_wins_over_path_resolution() {
+        let home = TempDir::new().unwrap();
+        let bin = TempDir::new().unwrap();
+        std::fs::write(bin.path().join("codex.cmd"), "").unwrap();
+        let mut cfg = codex_config_with_path(home.path(), bin.path());
+        cfg.runtime_env.codex_executable = Some(PathBuf::from("codex-custom"));
+
+        assert_eq!(codex_executable_of(&cfg), Path::new("codex-custom"));
     }
 
     #[test]
@@ -4565,7 +8317,8 @@ mod tests {
 
             let provider = cfg.llm_provider_config().unwrap().unwrap();
             assert_eq!(provider.provider, ProviderChoice::OpenCode, "{spelling}");
-            assert_eq!(provider.model, "claude-sonnet-4-6", "{spelling}");
+            assert_eq!(provider.model, "mimo-v2.6-flash", "{spelling}");
+            assert!(provider.base_url.is_none(), "{spelling}");
             assert_eq!(
                 provider.auth.requirement(),
                 AuthRequirement::RequiredApiKey {
@@ -4581,11 +8334,481 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cursor_provider_resolves_choice_default_model_and_executable() {
+        let cfg = Config {
+            llm_provider: Some("cursor".into()),
+            runtime_env: RuntimeEnv {
+                cursor_executable: Some(PathBuf::from("/opt/cursor/agent")),
+                ..RuntimeEnv::default()
+            },
+            ..Config::default()
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        let auth = provider.auth.require_cursor_auth().unwrap();
+
+        assert_eq!(provider.provider, ProviderChoice::Cursor);
+        assert_eq!(provider.model, CURSOR_DEFAULT_MODEL);
+        assert_eq!(auth.executable, PathBuf::from("/opt/cursor/agent"));
+        assert_eq!(provider.auth.requirement(), AuthRequirement::CursorCli);
+    }
+
+    #[test]
+    fn vertex_provider_reads_google_cloud_env_and_defaults_to_global() {
+        let cfg = Config {
+            llm_provider: Some("vertex".into()),
+            runtime_env: RuntimeEnv {
+                google_application_credentials: Some(PathBuf::from("/secrets/sa.json")),
+                google_cloud_project: Some("billing-project".into()),
+                ..RuntimeEnv::default()
+            },
+            ..Config::default()
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        let auth = provider.auth.require_vertex_auth().unwrap();
+
+        assert_eq!(provider.provider, ProviderChoice::Vertex);
+        assert_eq!(provider.model, "gemini-3.5-flash");
+        assert_eq!(auth.credentials_file, PathBuf::from("/secrets/sa.json"));
+        assert_eq!(auth.project.as_deref(), Some("billing-project"));
+        assert_eq!(auth.location, "global");
+        assert_eq!(
+            provider.auth.source(),
+            CredentialSource::Environment {
+                name: "GOOGLE_APPLICATION_CREDENTIALS"
+            }
+        );
+    }
+
+    /// Without `GOOGLE_APPLICATION_CREDENTIALS` the provider uses the file a
+    /// `gcloud auth application-default login` left in the operator's home.
+    #[test]
+    fn vertex_provider_falls_back_to_the_gcloud_login_file() {
+        let cfg = Config {
+            llm_provider: Some("vertex-ai".into()),
+            runtime_env: RuntimeEnv {
+                platform_home: Some(PathBuf::from("/home/op")),
+                // Windows resolves the gcloud login file under %APPDATA%, not the
+                // POSIX `~/.config` path, so the fallback needs an appdata root to
+                // resolve on that platform too.
+                appdata: Some(PathBuf::from("C:/Users/op/AppData/Roaming")),
+                google_cloud_location: Some("us-central1".into()),
+                ..RuntimeEnv::default()
+            },
+            ..Config::default()
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        let auth = provider.auth.require_vertex_auth().unwrap();
+
+        if cfg!(windows) {
+            assert_eq!(
+                auth.credentials_file,
+                Path::new(
+                    "C:/Users/op/AppData/Roaming/gcloud/application_default_credentials.json"
+                )
+            );
+        } else {
+            assert_eq!(
+                auth.credentials_file,
+                Path::new("/home/op/.config/gcloud/application_default_credentials.json")
+            );
+        }
+        assert_eq!(auth.project, None);
+        assert_eq!(auth.location, "us-central1");
+        assert_eq!(provider.auth.source(), CredentialSource::TokenFile);
+    }
+
+    #[test]
+    fn gcloud_adc_file_follows_cloudsdk_config_then_the_platform_default() {
+        let file = "application_default_credentials.json";
+        assert_eq!(
+            gcloud_adc_file(
+                Some(Path::new("/custom/gcloud")),
+                Some(Path::new("C:/Users/op/AppData/Roaming")),
+                Some(Path::new("/home/op")),
+                true,
+            ),
+            Some(Path::new("/custom/gcloud").join(file))
+        );
+        assert_eq!(
+            gcloud_adc_file(
+                None,
+                Some(Path::new("C:/Users/op/AppData/Roaming")),
+                None,
+                true
+            ),
+            Some(Path::new("C:/Users/op/AppData/Roaming/gcloud").join(file))
+        );
+        assert_eq!(
+            gcloud_adc_file(None, None, Some(Path::new("/home/op")), false),
+            Some(Path::new("/home/op/.config/gcloud").join(file))
+        );
+        assert_eq!(gcloud_adc_file(None, None, None, false), None);
+        assert_eq!(
+            gcloud_adc_file(None, None, Some(Path::new("/home/op")), true),
+            None
+        );
+    }
+
+    /// The Cursor child reads untrusted session text: the provider config
+    /// hands it the captured environment's allowlisted part only, so the
+    /// server's own bearer and other providers' keys never reach it.
+    #[test]
+    fn cursor_provider_hands_the_child_only_allowlisted_env() {
+        let entries = [
+            ("HOME", "/home/op"),
+            ("PATH", "/usr/bin"),
+            ("CURSOR_API_KEY", "cursor-key"),
+            ("AI_MEMORY_AUTH_TOKEN", "root-bearer-canary"),
+            ("ANTHROPIC_API_KEY", "sk-ant-canary"),
+        ];
+        let cfg = Config {
+            llm_provider: Some("cursor".into()),
+            runtime_env: RuntimeEnv {
+                temp_dir: Some(PathBuf::from("/tmp")),
+                process_env: CapturedProcessEnv(
+                    entries
+                        .iter()
+                        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                        .collect(),
+                ),
+                ..RuntimeEnv::default()
+            },
+            ..Config::default()
+        };
+
+        let auth = cfg
+            .llm_provider_config()
+            .unwrap()
+            .unwrap()
+            .auth
+            .require_cursor_auth()
+            .unwrap();
+        let mut names: Vec<_> = auth
+            .child_env_names()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["CURSOR_API_KEY", "HOME", "PATH"]);
+    }
+
     fn load_with_toml(toml: &str) -> anyhow::Result<Config> {
         let tmp = TempDir::new().unwrap();
         let config_path = tmp.path().join("config.toml");
         std::fs::write(&config_path, toml).unwrap();
         Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+    }
+
+    #[test]
+    fn admission_webhook_bot_wake_config_is_the_same_from_toml_and_json() {
+        let toml = r#"
+[[admission_webhooks]]
+name = "grok-bot-wake"
+url = "https://example.test/hook"
+events = ["message_send"]
+blocking = false
+projects = ["fuad/grok-bot"]
+headers = [{ name = "Authorization", value_file = "secrets/wake" }]
+"#;
+        // The secret file does not exist: loading the config must not open it,
+        // or every hook and thin client would fail on a server-only secret.
+        let config = load_with_toml(toml).unwrap();
+        let mut from_json = parse_admission_webhooks_json(
+            r#"[{"name":"grok-bot-wake","url":"https://example.test/hook",
+                "events":["message_send"],"blocking":false,
+                "projects":["fuad/grok-bot"],
+                "headers":[{"name":"Authorization","value_file":"secrets/wake"}]}]"#,
+        )
+        .unwrap();
+        resolve_admission_header_files(&mut from_json, &config.data_dir);
+
+        assert_eq!(
+            serde_json::to_value(&config.admission_webhooks).unwrap(),
+            serde_json::to_value(&from_json).unwrap(),
+            "TOML and the JSON env override describe the same webhook"
+        );
+        let hook = &config.admission_webhooks[0];
+        assert_eq!(hook.projects, ["fuad/grok-bot"]);
+        assert_eq!(
+            hook.headers[0].value_file,
+            config.data_dir.join("secrets/wake"),
+            "a relative value_file resolves against the data dir"
+        );
+    }
+
+    fn load_with_oauth_fixture(tmp: &TempDir, toml: &str) -> Config {
+        ai_memory_llm::OpenAiOAuthToken::from_token_response(
+            "test-access",
+            "test-refresh",
+            3600,
+            None,
+            None,
+        )
+        .save(&tmp.path().join("auth.json"))
+        .unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, toml).unwrap();
+        Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn task_chain_is_independent_and_uses_provider_defaults() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = load_with_oauth_fixture(
+            &tmp,
+            "llm_provider = 'openai-compat'\nllm_model = 'global'\n\
+             llm_base_url = 'http://127.0.0.1:9'\n\
+             [llm.consolidation]\nprovider = 'openai-oauth'\n\
+             [[llm.consolidation.fallbacks]]\nprovider = 'openai-compat'\n\
+             model = 'backup'\nbase_url = 'http://127.0.0.1:10'\n",
+        );
+        let task = &cfg.llm_task_configs["consolidation"];
+        assert_eq!(task.primary.model, "gpt-5.5");
+        assert_eq!(task.primary.base_url, None);
+        let routes = cfg.llm_providers().unwrap();
+        let selected = routes.get(LlmWorkload::Consolidation).unwrap();
+        assert_eq!(selected.model(), "gpt-5.5");
+        assert_eq!(selected.candidate_health().len(), 2);
+        assert_eq!(selected.candidate_health()[1].model, "backup");
+        assert!(Arc::ptr_eq(
+            routes.default.as_ref().unwrap(),
+            routes.get(LlmWorkload::Lint).unwrap()
+        ));
+    }
+
+    #[test]
+    fn task_copilot_auth_never_inherits_global_endpoint() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "llm_base_url = 'https://global.example'\n\
+             [llm.lint]\nprovider = 'copilot'\n\
+             [llm.profile]\nprovider = 'copilot'\nbase_url = 'https://task.example'\n",
+        )
+        .unwrap();
+        let cfg = Config::load_with_runtime_env(
+            Some(&path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        let lint = &cfg.llm_task_configs["lint"].primary;
+        let profile = &cfg.llm_task_configs["profile"].primary;
+        assert_eq!(lint.base_url, None);
+        assert_eq!(lint.auth.require_copilot_auth().unwrap().api_base_url, None);
+        assert_eq!(profile.base_url.as_deref(), Some("https://task.example"));
+        assert_eq!(
+            profile
+                .auth
+                .require_copilot_auth()
+                .unwrap()
+                .api_base_url
+                .as_deref(),
+            Some("https://task.example")
+        );
+    }
+
+    #[test]
+    fn task_only_does_not_enable_unrelated_workloads() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = load_with_oauth_fixture(&tmp, "[llm.lint]\nprovider = 'openai-oauth'\n");
+        let routes = cfg.llm_providers().unwrap();
+        assert!(routes.default.is_none());
+        assert!(routes.get(LlmWorkload::Lint).is_some());
+        assert!(routes.get(LlmWorkload::Consolidation).is_none());
+    }
+
+    #[test]
+    fn task_configuration_rejects_unknown_or_malformed_input() {
+        for text in [
+            "[llm.unspecified]\nprovider = 'openai'\n",
+            "[llm.typo]\nprovider = 'openai'\n",
+            "[llm.lint]\nmodel = 'x'\n",
+            "[llm.lint]\nprovider = ' '\n",
+            "[llm.lint]\nprovider = 'not-a-provider'\n",
+            "[llm.lint]\nprovider = 'openai'\nmodle = 'x'\n",
+            "[llm.lint]\nprovider = 'openai-compat'\n",
+        ] {
+            assert!(load_with_toml(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn task_explicit_missing_key_does_not_inherit_native_key() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[llm.lint]\nprovider = 'openai'\n\
+            api_key_env = 'MISSING_TASK_TEST_KEY'\n",
+        )
+        .unwrap();
+        let env = RuntimeEnv {
+            openai_api_key: Some(SecretString::from("native-key")),
+            ..RuntimeEnv::default()
+        };
+        let cfg = Config::load_with_runtime_env(Some(&path), Some(tmp.path().to_path_buf()), env)
+            .unwrap();
+        assert!(cfg.require_llm_fallback_credentials().is_err());
+        assert!(cfg.llm_providers().is_err());
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("native-key"));
+    }
+
+    #[test]
+    fn task_explicit_keys_use_injected_environment() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[llm.lint]\nprovider = 'openai'\napi_key_env = 'TASK_KEY'\n",
+        )
+        .unwrap();
+        let env = RuntimeEnv {
+            process_env: CapturedProcessEnv(vec![("TASK_KEY".into(), "custom-key".into())]),
+            openai_api_key: Some(SecretString::from("native-key")),
+            ..RuntimeEnv::default()
+        };
+        let cfg = Config::load_with_runtime_env(Some(&path), Some(tmp.path().to_path_buf()), env)
+            .unwrap();
+        assert_eq!(
+            cfg.llm_task_configs["lint"]
+                .primary
+                .auth
+                .require_api_key()
+                .unwrap()
+                .expose_secret(),
+            "custom-key"
+        );
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("custom-key"));
+    }
+
+    const KEY_FILE_GLOBAL: &str = "llm_provider = 'openai-compat'\nllm_model = 'm'\n\
+         llm_base_url = 'http://127.0.0.1:9/v1'\nllm_api_key_file = 'keys/llm'\n";
+
+    fn load_with_env(tmp: &TempDir, toml: &str, env: RuntimeEnv) -> Config {
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        Config::load_with_runtime_env(Some(&path), Some(tmp.path().to_path_buf()), env).unwrap()
+    }
+
+    #[test]
+    fn llm_api_key_file_is_the_openai_compat_credential_relative_to_the_data_dir() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = load_with_env(&tmp, KEY_FILE_GLOBAL, RuntimeEnv::default());
+
+        let auth = cfg.llm_provider_config().unwrap().unwrap().auth;
+        assert_eq!(
+            auth.api_key_file(),
+            Some(cfg.data_dir.join("keys/llm").as_path())
+        );
+        assert_eq!(auth.source(), ai_memory_llm::CredentialSource::ApiKeyFile);
+        assert!(auth.optional_api_key().is_none());
+    }
+
+    /// `LLM_API_KEY` is a cross-tool convention an operator may export for
+    /// something else; the ai-memory setting names this server's key on
+    /// purpose, as `llm_base_url` wins over `LLM_BASE_URL` (#691).
+    #[test]
+    fn llm_api_key_file_wins_over_an_ambient_llm_api_key() {
+        let tmp = TempDir::new().unwrap();
+        let env = RuntimeEnv {
+            llm_api_key: Some(SecretString::from("ambient-key")),
+            ..RuntimeEnv::default()
+        };
+        let cfg = load_with_env(&tmp, KEY_FILE_GLOBAL, env);
+
+        let auth = cfg.llm_provider_config().unwrap().unwrap().auth;
+        assert!(auth.api_key_file().is_some());
+        assert!(auth.optional_api_key().is_none());
+    }
+
+    /// The file stands in for `LLM_API_KEY` only: a provider with a key of its
+    /// own never picks it up, neither as the global provider nor in a task
+    /// that inherits its native key.
+    #[test]
+    fn llm_api_key_file_reaches_only_the_provider_that_reads_llm_api_key() {
+        let tmp = TempDir::new().unwrap();
+        let toml = format!(
+            "{KEY_FILE_GLOBAL}\
+             [llm.lint]\nprovider = 'openai'\n\
+             [llm.dream]\nprovider = 'opencode'\n"
+        );
+        let env = RuntimeEnv {
+            openai_api_key: Some(SecretString::from("openai-key")),
+            opencode_api_key: Some(SecretString::from("opencode-key")),
+            ..RuntimeEnv::default()
+        };
+        let cfg = load_with_env(&tmp, &toml, env);
+
+        let global_openai = cfg.provider_auth(ProviderChoice::OpenAi, None);
+        assert!(global_openai.api_key_file().is_none());
+        for (task, key) in [("lint", "openai-key"), ("dream", "opencode-key")] {
+            let auth = &cfg.llm_task_configs[task].primary.auth;
+            assert!(auth.api_key_file().is_none(), "{task}");
+            assert_eq!(auth.require_api_key().unwrap().expose_secret(), key);
+        }
+    }
+
+    /// A task without `api_key_env` inherits the global key, so it inherits
+    /// the file; one naming its own key keeps it, and a fallback, which never
+    /// inherits the global key, never inherits the file either.
+    #[test]
+    fn the_key_file_is_inherited_exactly_where_llm_api_key_is() {
+        let tmp = TempDir::new().unwrap();
+        let toml = format!(
+            "{KEY_FILE_GLOBAL}\
+             [llm.lint]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9/v1'\n\
+             [llm.profile]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9/v1'\napi_key_env = 'TASK_KEY'\n\
+             [[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:10/v1'\n"
+        );
+        let env = RuntimeEnv {
+            process_env: CapturedProcessEnv(vec![("TASK_KEY".into(), "task-key".into())]),
+            ..RuntimeEnv::default()
+        };
+        let cfg = load_with_env(&tmp, &toml, env);
+        let key_file = cfg.data_dir.join("keys/llm");
+
+        let lint = &cfg.llm_task_configs["lint"].primary.auth;
+        assert_eq!(lint.api_key_file(), Some(key_file.as_path()));
+
+        let profile = &cfg.llm_task_configs["profile"].primary.auth;
+        assert!(profile.api_key_file().is_none());
+        assert_eq!(
+            profile.optional_api_key().unwrap().expose_secret(),
+            "task-key"
+        );
+
+        let fallback = &cfg.llm_fallback_configs[0].auth;
+        assert!(fallback.api_key_file().is_none());
+        assert!(fallback.optional_api_key().is_none());
+    }
+
+    #[test]
+    fn task_nested_environment_shape_overrides_toml() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[llm.lint]\nprovider = 'openai'\nmodel = 'old'\n").unwrap();
+        // The split env provider produces this same nested dictionary.
+        let overlay = serde_json::json!({"llm": {"lint": {"model": "new"}}});
+        let cfg: Config = Figment::from(Serialized::defaults(Config::default()))
+            .merge(Toml::file(&path))
+            .merge(Serialized::defaults(overlay))
+            .extract()
+            .unwrap();
+        assert_eq!(cfg.llm["lint"].provider, "openai");
+        assert_eq!(cfg.llm["lint"].model.as_deref(), Some("new"));
     }
 
     #[test]
@@ -4795,9 +9018,185 @@ mod tests {
         );
     }
 
-    /// `openai-oauth`/`copilot`/`anthropic-oauth` are native credential
-    /// sources: no `api_key_env` is required, and the fallback shares the
-    /// same process-wide token material as the primary.
+    /// `llm_request_metadata_headers` is server-wide, as `docs/llm-providers.md`
+    /// warns: an `openai-compat` fallback sends the metadata to its own
+    /// endpoint too.
+    #[test]
+    fn an_openai_compat_fallback_inherits_request_metadata_headers() {
+        let cfg = Config {
+            llm_request_metadata_headers: true,
+            ..Config::default()
+        };
+        let profile = FallbackProfile {
+            provider: "openai-compat".into(),
+            model: "qwen3:32b".into(),
+            base_url: Some("http://gateway.internal/v1".into()),
+            api_key_env: Some("COMPAT_FALLBACK_KEY".into()),
+        };
+        let provider_cfg = cfg
+            .fallback_provider_config(0, &profile, Some(SecretString::from("sk-fallback-test")))
+            .unwrap();
+        assert_eq!(provider_cfg.provider, ProviderChoice::OpenAiCompat);
+        assert!(provider_cfg.request_metadata_headers);
+    }
+
+    #[test]
+    fn native_profile_overrides_use_named_credentials_and_profile_endpoints() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "llm_base_url = 'https://global.example'\n\
+             [[llm_fallbacks]]\nprovider = 'copilot'\nmodel = 'm'\n\
+             api_key_env = 'COPILOT_TEST_KEY'\nbase_url = 'https://fallback.example'\n\
+             [llm.lint]\nprovider = 'anthropic-oauth'\napi_key_env = 'OAUTH_TEST_KEY'\n\
+             [[llm.lint.fallbacks]]\nprovider = 'anthropic-oauth'\nmodel = 'm'\n\
+             api_key_env = 'OAUTH_TEST_KEY'\n\
+             [llm.profile]\nprovider = 'copilot'\napi_key_env = 'COPILOT_TEST_KEY'\n\
+             base_url = 'https://task.example'\n",
+        )
+        .unwrap();
+        let env = RuntimeEnv {
+            process_env: CapturedProcessEnv(vec![
+                ("COPILOT_TEST_KEY".into(), "copilot-override".into()),
+                ("OAUTH_TEST_KEY".into(), "oauth-override".into()),
+            ]),
+            copilot_github_token: Some(SecretString::from("native-github")),
+            github_copilot_api_token: Some(SecretString::from("native-copilot")),
+            anthropic_oauth_token: Some(SecretString::from("native-oauth")),
+            ..RuntimeEnv::default()
+        };
+        let cfg = Config::load_with_runtime_env(Some(&path), Some(tmp.path().to_path_buf()), env)
+            .unwrap();
+        let copilot = cfg.llm_fallback_configs[0]
+            .auth
+            .require_copilot_auth()
+            .unwrap();
+        assert!(copilot.github_token.is_none());
+        assert_eq!(
+            copilot.direct_api_token.unwrap().expose_secret(),
+            "copilot-override"
+        );
+        assert_eq!(
+            copilot.api_base_url.as_deref(),
+            Some("https://fallback.example")
+        );
+        let task_copilot = cfg.llm_task_configs["profile"]
+            .primary
+            .auth
+            .require_copilot_auth()
+            .unwrap();
+        assert!(task_copilot.github_token.is_none());
+        assert_eq!(
+            task_copilot.direct_api_token.unwrap().expose_secret(),
+            "copilot-override"
+        );
+        assert_eq!(
+            task_copilot.api_base_url.as_deref(),
+            Some("https://task.example")
+        );
+        let task = &cfg.llm_task_configs["lint"];
+        for auth in [&task.primary.auth, &task.fallbacks[0].auth] {
+            assert_eq!(
+                auth.require_anthropic_oauth_token()
+                    .unwrap()
+                    .expose_secret(),
+                "oauth-override"
+            );
+        }
+    }
+
+    #[test]
+    fn native_profiles_reject_unsupported_named_credentials() {
+        for provider in ["openai-oauth", "codex", "cursor", "vertex"] {
+            for profile in [
+                format!("[llm.lint]\nprovider = '{provider}'\napi_key_env = 'KEY'\n"),
+                format!(
+                    "[[llm_fallbacks]]\nprovider = '{provider}'\nmodel = 'm'\napi_key_env = 'KEY'\n"
+                ),
+            ] {
+                let error = load_with_toml(&profile).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("api_key_env is not supported"),
+                    "{provider}: {error:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_profile_missing_named_credentials_are_deferred_without_inheritance() {
+        for provider in ["copilot", "anthropic-oauth"] {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join("config.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[llm.lint]\nprovider = '{provider}'\napi_key_env = 'MISSING_KEY'\n\
+                     [[llm.lint.fallbacks]]\nprovider = '{provider}'\nmodel = 'm'\n\
+                     api_key_env = 'MISSING_KEY'\n"
+                ),
+            )
+            .unwrap();
+            let env = RuntimeEnv {
+                copilot_github_token: Some(SecretString::from("native-github")),
+                github_copilot_api_token: Some(SecretString::from("native-copilot")),
+                anthropic_oauth_token: Some(SecretString::from("native-oauth")),
+                ..RuntimeEnv::default()
+            };
+            let cfg =
+                Config::load_with_runtime_env(Some(&path), Some(tmp.path().to_path_buf()), env)
+                    .unwrap();
+            assert!(cfg.require_llm_fallback_credentials().is_err());
+            assert!(cfg.llm_task_configs["lint"].fallbacks.is_empty());
+            let auth = &cfg.llm_task_configs["lint"].primary.auth;
+            if provider == "copilot" {
+                let copilot = auth.require_copilot_auth().unwrap();
+                assert!(copilot.github_token.is_none());
+                assert_eq!(
+                    copilot.direct_api_token.unwrap().expose_secret(),
+                    UNRESOLVED_FALLBACK_KEY
+                );
+            } else {
+                assert_eq!(
+                    auth.require_anthropic_oauth_token()
+                        .unwrap()
+                        .expose_secret(),
+                    UNRESOLVED_FALLBACK_KEY
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_copilot_endpoint_uses_profile_and_copilot_env_precedence() {
+        let profile = FallbackProfile {
+            provider: "copilot".into(),
+            model: "m".into(),
+            base_url: Some("https://fallback.example".into()),
+            api_key_env: None,
+        };
+        let cfg = Config {
+            llm_base_url: Some("https://global.example".into()),
+            runtime_env: RuntimeEnv {
+                copilot_api_url: Some("https://copilot-env.example".into()),
+                ..RuntimeEnv::default()
+            },
+            ..Config::default()
+        };
+        let auth = cfg
+            .fallback_provider_config(0, &profile, None)
+            .unwrap()
+            .auth
+            .require_copilot_auth()
+            .unwrap();
+        assert_eq!(
+            auth.api_base_url.as_deref(),
+            Some("https://copilot-env.example")
+        );
+    }
+
+    /// Native providers can use their process-wide credential without an override.
     #[test]
     fn fallback_provider_config_allows_no_api_key_env_for_a_native_credential_provider() {
         let cfg = Config::default();
@@ -4857,8 +9256,130 @@ mod tests {
     }
 
     #[test]
+    fn llm_quota_cooldown_defaults_round_trips_and_is_range_checked() {
+        let cfg = load_with_toml("").unwrap();
+        assert_eq!(cfg.llm_quota_cooldown_secs, 900);
+        assert_eq!(
+            cfg.llm_quota_cooldown_secs,
+            ai_memory_llm::DEFAULT_QUOTA_COOLDOWN.as_secs()
+        );
+        let cfg = load_with_toml("llm_quota_cooldown_secs = 3600\n").unwrap();
+        assert_eq!(cfg.llm_quota_cooldown_secs, 3600);
+        for bad in [0, 29, 86_401] {
+            let error = load_with_toml(&format!("llm_quota_cooldown_secs = {bad}\n"))
+                .expect_err("an out-of-range quota cooldown must fail closed");
+            assert!(
+                error.to_string().contains("llm_quota_cooldown_secs"),
+                "{bad}: unexpected error: {error:#}"
+            );
+        }
+    }
+
+    /// The documented "Anthropic primary, OpenAI on credit exhaustion" shape
+    /// loads, and the fallback credential is still resolved from the named
+    /// variable (an unset name here, so it is deferred to `serve`).
+    #[test]
+    fn the_documented_anthropic_primary_openai_fallback_example_loads() {
+        let cfg = load_with_toml(
+            "llm_provider = \"anthropic\"\n\
+             llm_quota_cooldown_secs = 900\n\
+             [[llm_fallbacks]]\n\
+             provider = \"openai\"\n\
+             model = \"gpt-5.4-mini\"\n\
+             api_key_env = \"AI_MEMORY_TEST_QUOTA_FALLBACK_UNSET_KEY\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.llm_fallbacks.len(), 1);
+        assert_eq!(cfg.llm_fallbacks[0].provider, "openai");
+        assert_eq!(cfg.llm_fallback_unresolved.len(), 1);
+    }
+
+    /// The configured quota cooldown reaches the chain: a candidate that
+    /// reports exhausted credit stays skipped (its circuit reason reads
+    /// `quota-exhausted`) for the configured window, not the 30s transient one.
+    #[tokio::test]
+    async fn llm_provider_chain_applies_the_configured_quota_cooldown() {
+        // A loopback endpoint that answers every request with OpenRouter's
+        // documented out-of-credit 402, without a mock-server dependency.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let body = r#"{"error":{"message":"Insufficient credits","code":402}}"#;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 402 Payment Required\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let cfg = load_with_toml(&format!(
+            "llm_provider = \"openai-compat\"\n\
+             llm_model = \"primary-model\"\n\
+             llm_base_url = \"{uri}/v1\"\n\
+             llm_quota_cooldown_secs = 7200\n\
+             [[llm_fallbacks]]\n\
+             provider = \"openai-compat\"\n\
+             model = \"fallback-model\"\n\
+             base_url = \"{uri}/v1\"\n",
+        ))
+        .unwrap();
+        let chain = cfg.llm_provider_chain().unwrap().unwrap();
+        let err = chain
+            .complete(ai_memory_llm::ChatRequest::user_prompt("hi"))
+            .await
+            .expect_err("both candidates are out of credit");
+        assert!(err.to_string().contains("quota-exhausted 402"), "{err}");
+        let health = chain.candidate_health();
+        let until = health[0].circuit_open_until.expect("circuit open");
+        let remaining = until.duration_since(jiff::Timestamp::now()).as_secs_f64();
+        assert!(
+            remaining > 7_000.0,
+            "cooldown {remaining}s is not the configured 7200s"
+        );
+        assert_eq!(health[0].circuit_reason.as_deref(), Some("quota-exhausted"));
+        server.abort();
+    }
+
+    #[test]
     fn llm_provider_chain_none_when_no_llm_is_configured() {
         assert!(Config::default().llm_provider_chain().unwrap().is_none());
+    }
+
+    #[test]
+    fn run_profiles_parse_from_config_and_reject_ambiguous_names_and_keys() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[run.profiles.work.env]\nCLAUDE_CONFIG_DIR = '/accounts/work'\nMODEL = 'opus'\n",
+        )
+        .unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().join("data"))).unwrap();
+        assert_eq!(
+            config.run.profiles["work"].env["CLAUDE_CONFIG_DIR"],
+            "/accounts/work"
+        );
+
+        std::fs::write(&config_path, "[run.profiles.'bad name'.env]\nFOO = 'bar'\n").unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().join("data"))).unwrap_err();
+        assert!(error.to_string().contains("invalid run profile name"));
+
+        std::fs::write(
+            &config_path,
+            "[run.profiles.work.env]\nPATH = '/one'\nPath = '/two'\n",
+        )
+        .unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().join("data"))).unwrap_err();
+        assert!(error.to_string().contains("different ASCII case"));
     }
 
     #[test]
@@ -4971,6 +9492,80 @@ fn ambient_llm_base_url_still_configures_opencode() {
     assert_eq!(
         provider.base_url.as_deref(),
         Some("https://opencode.ai/zen/v1")
+    );
+}
+
+// --- `[sessions] idle_end_after_hours` ------------------------------
+
+/// The key defaults to `0` (off) when absent, parses from TOML, and the
+/// load-time bound rejects a year-plus value by naming the key.
+#[test]
+fn sessions_idle_end_defaults_off_loads_from_toml_and_rejects_out_of_range() {
+    use tempfile::TempDir;
+    assert_eq!(Config::default().sessions.idle_end_after_hours, 0);
+
+    let tmp = TempDir::new().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    // Absent key keeps the default.
+    std::fs::write(&config_path, "# nothing\n").unwrap();
+    let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+    assert_eq!(config.sessions.idle_end_after_hours, 0);
+
+    // TOML parse.
+    std::fs::write(&config_path, "[sessions]\nidle_end_after_hours = 24\n").unwrap();
+    let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+    assert_eq!(config.sessions.idle_end_after_hours, 24);
+
+    // Boundary: one year is accepted.
+    std::fs::write(&config_path, "[sessions]\nidle_end_after_hours = 8760\n").unwrap();
+    let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+    assert_eq!(config.sessions.idle_end_after_hours, 8760);
+
+    // Above the bound the load fails and names the key.
+    std::fs::write(&config_path, "[sessions]\nidle_end_after_hours = 8761\n").unwrap();
+    let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        .expect_err("above the bound must fail at load");
+    assert!(
+        error.to_string().contains("idle_end_after_hours"),
+        "unexpected error: {error:#}"
+    );
+}
+
+/// The env form `AI_MEMORY_SESSIONS__IDLE_END_AFTER_HOURS` outranks the
+/// TOML value, like every other flat config key.
+#[test]
+fn sessions_idle_end_env_overrides_config() {
+    use tempfile::TempDir;
+    const CHILD_MARKER: &str = "AI_MEMORY_TEST_SESSIONS_IDLE_END_CHILD";
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[sessions]\nidle_end_after_hours = 24\n").unwrap();
+        let config = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(config.sessions.idle_end_after_hours, 48);
+        println!("sessions-idle-end-env-applied");
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("config::sessions_idle_end_env_overrides_config")
+        .arg("--test-threads=1")
+        .arg("--nocapture")
+        .env(CHILD_MARKER, "1")
+        .env("AI_MEMORY_SESSIONS__IDLE_END_AFTER_HOURS", "48")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("sessions-idle-end-env-applied"),
+        "child stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

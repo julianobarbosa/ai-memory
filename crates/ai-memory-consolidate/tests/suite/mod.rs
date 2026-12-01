@@ -5,6 +5,7 @@
 mod abstract_backfill;
 mod access_breadth_sweep;
 mod aging_lifecycle;
+mod bounded_session_load;
 mod cold_cluster_sweep;
 mod compaction_sweep;
 mod contradiction_lint;
@@ -12,10 +13,19 @@ mod dream_pass;
 mod embed_backfill;
 mod embeddings;
 mod entropy_experience;
+#[cfg(unix)]
+mod eval_results;
+mod ledger_sweep;
 mod lifecycle;
+mod lint_report_state;
 mod local_embeddings;
 mod multi_machine;
 mod observation_retention;
+mod profile_harvest;
 mod recall_eval;
+mod reviewer_global_titles;
+mod rule_slug_collisions;
 mod search_quality;
+mod trust_class_rule_gate;
 mod typed_edges;
+mod verbatim_residue_consolidation;

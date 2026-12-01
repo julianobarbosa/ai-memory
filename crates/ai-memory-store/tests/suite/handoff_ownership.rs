@@ -193,6 +193,7 @@ async fn ownership_writes_reject_malformed_identity_keys() {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: Some("alice".into()),
+                origin: None,
             })
             .await
             .is_err()
@@ -400,6 +401,115 @@ async fn another_operator_cannot_claim_the_handoff() {
     // "who took my baton" is answerable after the fact.
     let row = store.reader.handoff_by_id(id).await.unwrap().unwrap();
     assert_eq!(row.lifecycle.accepted_by_user, Some(operator("alice")));
+}
+
+/// The sweep parks a claim for every session it closes, and only a claim
+/// that *takes effect* clears the receiver's marker. Bob claiming Alice's
+/// baton into his sweep-closed Grok session is refused by the ownership
+/// guard — zero rows change — so the marker must survive the refusal; the
+/// owner's accepted claim into the same session clears it.
+#[tokio::test]
+async fn another_operators_refused_claim_keeps_the_receivers_sweep_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+
+    let id = store
+        .writer
+        .insert_handoff(handoff(ws, proj, "alice's baton", Some("alice")))
+        .await
+        .unwrap();
+
+    // A Grok session in the same scope that the abandoned-session sweep just
+    // closed: Grok reuses the session id after a restart, so the sweep-closed
+    // session is still a live handoff candidate.
+    let receiver = ai_memory_core::SessionId::new();
+    store
+        .writer
+        .begin_session(ai_memory_core::NewSession {
+            occurred_at: None,
+            id: receiver,
+            workspace_id: ws,
+            project_id: proj,
+            agent_kind: AgentKind::Grok,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    let now = jiff::Timestamp::now().as_microsecond();
+    let hour = 3_600 * 1_000_000;
+    assert_eq!(
+        store
+            .writer
+            .close_abandoned_sessions(now + hour)
+            .await
+            .unwrap(),
+        1,
+        "the sweep must close the open Grok session"
+    );
+
+    /// Whether the receiver's claim still carries the sweep's marker.
+    fn sweep_parked(store: &Store, receiver: ai_memory_core::SessionId) -> bool {
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        conn.query_row(
+            "SELECT EXISTS( \
+                     SELECT 1 FROM auto_improve_scheduler_claims \
+                     WHERE session_id = ?1 AND last_error = ?2 \
+                 )",
+            rusqlite::params![
+                receiver.as_bytes(),
+                ai_memory_store::ABANDONED_SWEEP_CLAIM_ERROR
+            ],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    assert!(
+        sweep_parked(&store, receiver),
+        "fixture: the sweep parked the receiver's claim"
+    );
+
+    // Bob claims into the sweep-closed session: the ownership guard changes
+    // zero rows, and the refusal must keep the marker parked.
+    let bob_claim = HandoffAcceptance {
+        accepting_agent: AgentKind::Grok,
+        accepting_session: Some(receiver),
+        ..acceptance(id, ws, proj, Some(operator("bob")), filter_for("bob"), None)
+    };
+    assert!(
+        !store.writer.accept_handoff(bob_claim).await.unwrap(),
+        "Bob must not be able to claim Alice's handoff"
+    );
+    assert!(
+        sweep_parked(&store, receiver),
+        "a refused claim must keep the receiver's sweep marker"
+    );
+
+    // Control: the owner claims the same session — the claim takes effect,
+    // and the marker goes with it.
+    let alice_claim = HandoffAcceptance {
+        accepting_agent: AgentKind::Grok,
+        accepting_session: Some(receiver),
+        ..acceptance(
+            id,
+            ws,
+            proj,
+            Some(operator("alice")),
+            filter_for("alice"),
+            None,
+        )
+    };
+    assert!(
+        store.writer.accept_handoff(alice_claim).await.unwrap(),
+        "the owner claims her own handoff"
+    );
+    assert!(
+        !sweep_parked(&store, receiver),
+        "a claim that takes effect must clear the receiver's sweep marker"
+    );
 }
 
 /// An unattributed reader — the read-only `/api/v1` surface a browser reaches —
@@ -768,6 +878,7 @@ async fn automatic_supersession_does_not_reach_across_operators() {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: Some("/repo".into()),
                 actor_user: stamp.clone(),
+                origin: None,
             })
             .await
             .unwrap();
@@ -898,6 +1009,7 @@ async fn open_session_lookup_is_owner_scoped() {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: owner,
+                origin: None,
             })
             .await
             .unwrap();
@@ -983,6 +1095,7 @@ async fn a_session_start_claim_is_confirmed_only_to_its_own_live_session() {
         agent_kind: AgentKind::ClaudeCode,
         cwd: None,
         actor_user: Some(operator("alice")),
+        origin: None,
     };
     let receiver = SessionId::from_native("alice-claude-session");
     let sibling = SessionId::from_native("alice-other-session");
@@ -1070,5 +1183,141 @@ async fn a_session_start_claim_is_confirmed_only_to_its_own_live_session() {
         lookup(proj, receiver, filter_for("alice")).await,
         None,
         "an ended session must not be told the baton is in its context",
+    );
+}
+
+#[tokio::test]
+async fn startup_claim_snapshots_only_the_handoff_its_scope_owner_and_receiver_can_accept() {
+    use ai_memory_core::{HandoffState, NewSession, SessionId};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let foreign_ws = store
+        .writer
+        .get_or_create_workspace("foreign")
+        .await
+        .unwrap();
+    let foreign_proj = store
+        .writer
+        .get_or_create_project(foreign_ws, "team-app", None)
+        .await
+        .unwrap();
+    let source = store
+        .writer
+        .insert_handoff(handoff(
+            ws,
+            proj,
+            "alice's current checkpoint",
+            Some("alice"),
+        ))
+        .await
+        .unwrap();
+    let alice = SessionId::new();
+    let bob = SessionId::new();
+    let foreign_receiver = SessionId::new();
+    for (id, workspace_id, project_id, owner) in [
+        (alice, ws, proj, "alice"),
+        (bob, ws, proj, "bob"),
+        (foreign_receiver, foreign_ws, foreign_proj, "alice"),
+    ] {
+        store
+            .writer
+            .begin_session(NewSession {
+                id,
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: Some(operator(owner)),
+                occurred_at: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+    }
+    for (workspace_id, project_id, owner, receiver) in [
+        (ws, proj, "bob", Some(bob)),
+        (foreign_ws, foreign_proj, "alice", None),
+    ] {
+        let result = store
+            .writer
+            .accept_startup_context(
+                Some(HandoffAcceptance {
+                    accepting_session: receiver,
+                    ..acceptance(
+                        source,
+                        workspace_id,
+                        project_id,
+                        Some(operator(owner)),
+                        filter_for(owner),
+                        None,
+                    )
+                }),
+                None,
+                None,
+                jiff::Timestamp::now(),
+            )
+            .await
+            .unwrap();
+        assert!(!result.handoff_accepted);
+        assert!(
+            result.handoff.is_none(),
+            "a refused claim must return no snapshot"
+        );
+    }
+    let mut own = acceptance(
+        source,
+        ws,
+        proj,
+        Some(operator("alice")),
+        filter_for("alice"),
+        None,
+    );
+    own.accepting_session = Some(foreign_receiver);
+    assert!(
+        store
+            .writer
+            .accept_startup_context(Some(own.clone()), None, None, jiff::Timestamp::now())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .reader
+            .handoff_by_id(source)
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle
+            .state,
+        HandoffState::Open
+    );
+
+    own.accepting_session = Some(alice);
+    let accepted = store
+        .writer
+        .accept_startup_context(Some(own.clone()), None, None, jiff::Timestamp::now())
+        .await
+        .unwrap();
+    assert!(accepted.handoff_accepted);
+    let snapshot = accepted
+        .handoff
+        .expect("the successful claimant receives its snapshot");
+    assert_eq!(snapshot.scope.id, source);
+    assert_eq!(snapshot.content.summary, "alice's current checkpoint");
+    assert_eq!(snapshot.lifecycle.state, HandoffState::Accepted);
+    assert_eq!(snapshot.lifecycle.accepted_by_session, Some(alice));
+    assert_eq!(snapshot.lifecycle.accepted_by_user, Some(operator("alice")));
+    assert!(snapshot.lifecycle.accepted_at.is_some());
+    let replay = store
+        .writer
+        .accept_startup_context(Some(own), None, None, jiff::Timestamp::now())
+        .await
+        .unwrap();
+    assert!(!replay.handoff_accepted);
+    assert!(
+        replay.handoff.is_none(),
+        "a replay must not deliver the snapshot twice"
     );
 }

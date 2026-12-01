@@ -1,16 +1,19 @@
 //! Incremental, read-only extraction from native harness session stores.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ai_memory_core::{
-    AgentKind, MANAGED_WORKSTREAM_PACKET_MARKER, NewWorkstreamEvent, WorkstreamEventKind,
+    AgentKind, MANAGED_WORKSTREAM_PACKET_MARKER, NativeSessionIdentity, NewWorkstreamEvent,
+    Sanitizer, WorkstreamEventKind,
 };
 use anyhow::{Context as _, Result, anyhow};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
+use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -20,8 +23,32 @@ use crate::{ManagedHarness, clean_path};
 
 const MAX_SCAN_FILES: usize = 50_000;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
-const MAX_NATIVE_SESSION_ID_BYTES: usize = 512;
+const MAX_SESSION_HEADER_BYTES: usize = 128 * 1024;
+const MAX_SOURCE_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_EXPORTED_EVENTS: usize = 4_096;
+const MAX_EXPORTED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SOURCE_RECORDS: usize = 32_768;
+const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SESSION_METADATA_BYTES: u64 = 1024 * 1024;
+/// `agy` cuts `display` near 8 KiB; 4-byte UTF-8 and JSON escaping stay well
+/// under this.
+const MAX_ANTIGRAVITY_HISTORY_LINE_BYTES: usize = 64 * 1024;
+/// A new conversation's first prompt is logged without an id, within a second
+/// of its `.db` being created.
+const ANTIGRAVITY_OPENING_PROMPT_WINDOW: Duration = Duration::from_secs(5);
 const LEGACY_MANAGED_WORKSTREAM_PACKET_PREFIX: &str = "> **ai-memory managed workstream:";
+/// Event metadata key holding the working directory the event's own record
+/// was written in, when the harness records one per record.
+pub const RECORD_CWD_KEY: &str = "cwd";
+/// Prefix of the loss recorded for each JSONL record skipped for exceeding
+/// the per-record byte cap, so importers can count and report them.
+pub const OVERSIZED_RECORD_LOSS: &str = "oversized JSONL record skipped";
+/// Metadata flag on the annotation event that stands in for a skipped
+/// record, so the import's capture policy can tell its turn has a gap.
+pub const SKIPPED_RECORD_KEY: &str = "skipped_record";
+/// Part of the marker's event id seed: rewording it gives a replayed journal's
+/// markers new ids, so keep it stable.
+const SKIPPED_RECORD_NOTE: &str = "a transcript record over the per-record size cap was skipped";
 
 /// Checkout-local native session that can seed an otherwise-empty workstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +72,27 @@ pub struct ExportedTranscript {
     pub losses: Vec<String>,
 }
 
+/// Ordered semantic identity for a bounded transcript interval.
+#[must_use]
+pub fn transcript_interval_digests(events: &[NewWorkstreamEvent]) -> Vec<String> {
+    events.iter().map(transcript_event_digest).collect()
+}
+
+fn transcript_event_digest(event: &NewWorkstreamEvent) -> String {
+    let mut hasher = Sha256::new();
+    for value in [
+        event.event_id.as_str(),
+        event.kind.as_str(),
+        event.role.as_deref().unwrap_or_default(),
+        event.occurred_at.as_deref().unwrap_or_default(),
+        event.content.as_str(),
+    ] {
+        hasher.update(value.len().to_be_bytes());
+        hasher.update(value.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileCursor {
     path: String,
@@ -56,7 +104,8 @@ struct FileCursor {
     flavor: Option<FileFlavor>,
     /// Hash of every committed byte through `offset`. Kimi Code and Grok can
     /// rewrite their journals in place (Kimi on fork/compaction/resume, Grok
-    /// on rewind); Kiro's append-only behavior is not documented. Those
+    /// on rewind); Kiro's and Copilot's append-only behavior is not
+    /// documented; `agy` may trim its shared Antigravity history. Those
     /// adapters validate this prefix before trusting the byte offset. Other
     /// JSONL adapters remain offset-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,7 +143,12 @@ const fn file_flavor(harness: ManagedHarness) -> Option<FileFlavor> {
 const fn journal_rewrites_in_place(harness: ManagedHarness) -> bool {
     matches!(
         harness,
-        ManagedHarness::Kimi | ManagedHarness::Kiro | ManagedHarness::KiroV3 | ManagedHarness::Grok
+        ManagedHarness::Kimi
+            | ManagedHarness::Kiro
+            | ManagedHarness::KiroV3
+            | ManagedHarness::Grok
+            | ManagedHarness::Copilot
+            | ManagedHarness::Gemini
     )
 }
 
@@ -102,6 +156,44 @@ const fn journal_rewrites_in_place(harness: ManagedHarness) -> bool {
 struct SqlCursor {
     updated: i64,
     id: String,
+    // OpenCode's native stores stamp `time_updated` with millisecond
+    // `Date.now()`, not a unique revision number, so an in-place update keeps
+    // the same `(updated, id)` pair. The boundary fingerprints every record at
+    // `updated` so a same-millisecond revision is detected as changed instead
+    // of silently skipped. Legacy cursors omit it and fall back to id ordering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    boundary: Vec<RecordRevision>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct CrushCursor {
+    updated: i64,
+    id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    boundary: Vec<RecordRevision>,
+}
+
+/// A record's id paired with a content fingerprint, so a cursor can tell an
+/// unchanged boundary record from an in-place revision at the same timestamp.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct RecordRevision {
+    id: String,
+    digest: String,
+}
+
+/// Whether a boundary already acknowledges `revision`: an exact fingerprint
+/// match when fingerprints were captured, else the legacy id-ordering fallback
+/// for a cursor persisted before boundaries existed.
+fn boundary_acknowledges(
+    boundary: &[RecordRevision],
+    boundary_id: &str,
+    revision: &RecordRevision,
+) -> bool {
+    if boundary.is_empty() {
+        revision.id.as_str() <= boundary_id
+    } else {
+        boundary.iter().any(|known| known == revision)
+    }
 }
 
 /// Export unseen visible transcript records for one native session.
@@ -113,29 +205,459 @@ pub async fn export_transcript(
     native_session_id: &str,
     source_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
-    if harness == ManagedHarness::OpenCode {
-        return export_opencode(home, session_dir, native_session_id, source_cursor);
-    }
-    if harness == ManagedHarness::OpenCode2 {
-        return export_opencode2(home, session_dir, native_session_id, source_cursor);
-    }
+    let home = home.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let session_dir = session_dir.map(Path::to_path_buf);
+    let native_session_id = native_session_id.to_owned();
+    let source_cursor = source_cursor.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        export_transcript_blocking(
+            harness,
+            &home,
+            &cwd,
+            session_dir.as_deref(),
+            &native_session_id,
+            source_cursor.as_deref(),
+            None,
+        )
+    })
+    .await
+    .map_err(|error| anyhow!("native transcript reader failed: {error}"))?
+}
+
+fn export_transcript_blocking(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+    source_cursor: Option<&str>,
+    final_cursor: Option<&str>,
+) -> Result<ExportedTranscript> {
+    let transcript = if harness == ManagedHarness::OpenCode {
+        export_opencode_range(
+            home,
+            session_dir,
+            native_session_id,
+            source_cursor,
+            final_cursor,
+        )?
+    } else if harness == ManagedHarness::OpenCode2 {
+        export_opencode2_range(
+            home,
+            session_dir,
+            native_session_id,
+            source_cursor,
+            final_cursor,
+        )?
+    } else if harness == ManagedHarness::Crush {
+        export_crush_range(
+            home,
+            cwd,
+            session_dir,
+            native_session_id,
+            source_cursor,
+            final_cursor,
+        )?
+    } else if harness == ManagedHarness::Antigravity {
+        // Only user prompts are importable (from `agy`'s history.jsonl); a
+        // bounded recovery range is not supported for this harness.
+        if final_cursor.is_some() {
+            return Err(anyhow!(
+                "antigravity transcripts support no bounded recovery range; this session's events come from hook capture"
+            ));
+        }
+        export_antigravity(home, cwd, session_dir, native_session_id, source_cursor)?
+    } else {
+        let path = locate_session_file(harness, home, cwd, session_dir, native_session_id)?
+            .ok_or_else(|| anyhow!("native transcript for {native_session_id} was not found"))?;
+        export_jsonl_range(
+            harness,
+            &path,
+            native_session_id,
+            source_cursor,
+            final_cursor,
+        )?
+    };
+    validate_export_bounds(transcript)
+}
+
+/// Export only records inside an exact previously captured cursor range.
+/// Both cursor identities are validated against the adapter/session, and rows
+/// or bytes appended after `final_cursor` are never read.
+pub async fn export_transcript_range(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+    source_cursor: Option<&str>,
+    final_cursor: &str,
+) -> Result<ExportedTranscript> {
+    let home = home.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let session_dir = session_dir.map(Path::to_path_buf);
+    let native_session_id = native_session_id.to_owned();
+    let source_cursor = source_cursor.map(str::to_owned);
+    let final_cursor = final_cursor.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if let Some(source_cursor) = source_cursor.as_deref() {
+            validate_transcript_cursor(
+                harness,
+                &home,
+                &cwd,
+                session_dir.as_deref(),
+                &native_session_id,
+                source_cursor,
+            )?;
+        }
+        validate_transcript_cursor(
+            harness,
+            &home,
+            &cwd,
+            session_dir.as_deref(),
+            &native_session_id,
+            &final_cursor,
+        )?;
+        validate_cursor_range(harness, source_cursor.as_deref(), &final_cursor)?;
+        export_transcript_blocking(
+            harness,
+            &home,
+            &cwd,
+            session_dir.as_deref(),
+            &native_session_id,
+            source_cursor.as_deref(),
+            Some(&final_cursor),
+        )
+    })
+    .await
+    .map_err(|error| anyhow!("native transcript range reader failed: {error}"))?
+}
+
+/// Export only records after a cursor previously returned for this exact
+/// adapter/session. Invalid or stale cursors fail closed instead of replaying
+/// the complete transcript.
+pub async fn export_transcript_delta(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+    source_cursor: &str,
+) -> Result<ExportedTranscript> {
+    let home = home.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let session_dir = session_dir.map(Path::to_path_buf);
+    let native_session_id = native_session_id.to_owned();
+    let source_cursor = source_cursor.to_owned();
+    tokio::task::spawn_blocking(move || {
+        validate_transcript_cursor(
+            harness,
+            &home,
+            &cwd,
+            session_dir.as_deref(),
+            &native_session_id,
+            &source_cursor,
+        )?;
+        export_transcript_blocking(
+            harness,
+            &home,
+            &cwd,
+            session_dir.as_deref(),
+            &native_session_id,
+            Some(&source_cursor),
+            None,
+        )
+    })
+    .await
+    .map_err(|error| anyhow!("native transcript delta reader failed: {error}"))?
+}
+
+fn validate_cursor_range(
+    harness: ManagedHarness,
+    source_cursor: Option<&str>,
+    final_cursor: &str,
+) -> Result<()> {
     if harness == ManagedHarness::Crush {
-        return export_crush(home, cwd, session_dir, native_session_id, source_cursor);
+        let start = source_cursor
+            .map(serde_json::from_str::<CrushCursor>)
+            .transpose()
+            .context("invalid native transcript Crush cursor")?
+            .unwrap_or_default();
+        let end: CrushCursor = serde_json::from_str(final_cursor)
+            .context("invalid native transcript final Crush cursor")?;
+        if (end.updated, end.id.as_str()) < (start.updated, start.id.as_str()) {
+            return Err(anyhow!(
+                "native transcript final cursor precedes its start cursor"
+            ));
+        }
+    } else if matches!(
+        harness,
+        ManagedHarness::OpenCode | ManagedHarness::OpenCode2
+    ) {
+        let start = source_cursor
+            .map(serde_json::from_str::<SqlCursor>)
+            .transpose()
+            .context("invalid native transcript SQL cursor")?
+            .unwrap_or_default();
+        let end: SqlCursor = serde_json::from_str(final_cursor)
+            .context("invalid native transcript final SQL cursor")?;
+        if (end.updated, end.id.as_str()) < (start.updated, start.id.as_str()) {
+            return Err(anyhow!(
+                "native transcript final cursor precedes its start cursor"
+            ));
+        }
+    } else if let Some(source_cursor) = source_cursor {
+        let start: FileCursor =
+            serde_json::from_str(source_cursor).context("invalid native transcript file cursor")?;
+        let end: FileCursor = serde_json::from_str(final_cursor)
+            .context("invalid native transcript final file cursor")?;
+        if start.path != end.path || start.flavor != end.flavor || end.offset < start.offset {
+            return Err(anyhow!(
+                "native transcript final cursor precedes or changes its start cursor"
+            ));
+        }
     }
-    if harness == ManagedHarness::Antigravity {
-        // The conversation store keeps every step as an undocumented protobuf
-        // blob whose step-type enum is unversioned, so message text cannot be
-        // decoded without guessing at a schema that changes between `agy`
-        // releases. Conversation identity and workspace are read (they are
-        // stable fields observed in current metadata); the visible-event
-        // ledger for this harness comes from lifecycle-hook capture instead.
-        return Err(anyhow!(
-            "antigravity conversations expose no decodable transcript; this session's events come from hook capture"
-        ));
+    Ok(())
+}
+
+fn validate_transcript_cursor(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+    source_cursor: &str,
+) -> Result<()> {
+    if harness == ManagedHarness::Crush {
+        serde_json::from_str::<CrushCursor>(source_cursor)
+            .context("invalid native transcript Crush cursor")?;
+        return Ok(());
     }
+    if matches!(
+        harness,
+        ManagedHarness::OpenCode | ManagedHarness::OpenCode2
+    ) {
+        serde_json::from_str::<SqlCursor>(source_cursor)
+            .context("invalid native transcript SQL cursor")?;
+        return Ok(());
+    }
+    let cursor: FileCursor =
+        serde_json::from_str(source_cursor).context("invalid native transcript file cursor")?;
     let path = locate_session_file(harness, home, cwd, session_dir, native_session_id)?
         .ok_or_else(|| anyhow!("native transcript for {native_session_id} was not found"))?;
-    export_jsonl(harness, &path, native_session_id, source_cursor)
+    if Path::new(&cursor.path) != cursor_path(harness, &path)
+        || cursor.flavor != file_flavor(harness)
+    {
+        return Err(anyhow!(
+            "native transcript cursor does not match this adapter session"
+        ));
+    }
+    if !transcript_reaches(harness, &path, cursor.offset)? {
+        return Err(anyhow!(
+            "native transcript cursor is past the current transcript end"
+        ));
+    }
+    if journal_rewrites_in_place(harness) {
+        let expected = cursor
+            .prefix_sha256
+            .as_deref()
+            .ok_or_else(|| anyhow!("native transcript cursor has no prefix identity"))?;
+        let mut file = File::open(path)?;
+        let actual = hash_file_prefix(&mut file, cursor.offset)?
+            .map(|hasher| format!("{:x}", hasher.finalize()))
+            .ok_or_else(|| anyhow!("native transcript cursor prefix is incomplete"))?;
+        if actual != expected {
+            return Err(anyhow!(
+                "native transcript changed before the recovery cursor"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_export_bounds(transcript: ExportedTranscript) -> Result<ExportedTranscript> {
+    if transcript.events.len() > MAX_EXPORTED_EVENTS {
+        return Err(anyhow!(
+            "native transcript exceeds the {MAX_EXPORTED_EVENTS} event recovery limit"
+        ));
+    }
+    let mut bytes = 0_usize;
+    for event in &transcript.events {
+        bytes = bytes.saturating_add(serde_json::to_vec(event)?.len());
+        if bytes > MAX_EXPORTED_BYTES {
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_EXPORTED_BYTES} byte recovery limit"
+            ));
+        }
+    }
+    Ok(transcript)
+}
+
+fn enforce_parse_bounds(
+    events: &[NewWorkstreamEvent],
+    checked_events: &mut usize,
+    event_bytes: &mut usize,
+    source_bytes: &mut usize,
+    source_record_bytes: usize,
+) -> Result<()> {
+    *source_bytes = source_bytes.saturating_add(source_record_bytes);
+    if *source_bytes > MAX_SOURCE_BYTES {
+        return Err(anyhow!(
+            "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
+        ));
+    }
+    if events.len() > MAX_EXPORTED_EVENTS {
+        return Err(anyhow!(
+            "native transcript exceeds the {MAX_EXPORTED_EVENTS} event recovery limit"
+        ));
+    }
+    for event in &events[*checked_events..] {
+        *event_bytes = event_bytes.saturating_add(serde_json::to_vec(event)?.len());
+        if *event_bytes > MAX_EXPORTED_BYTES {
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_EXPORTED_BYTES} byte recovery limit"
+            ));
+        }
+    }
+    *checked_events = events.len();
+    Ok(())
+}
+
+/// Capture the exact adapter cursor at the current end of one native session.
+/// Recovery may use it only for that same session and adapter.
+pub async fn transcript_baseline(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+) -> Result<String> {
+    let home = home.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let session_dir = session_dir.map(Path::to_path_buf);
+    let native_session_id = native_session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        transcript_baseline_blocking(
+            harness,
+            &home,
+            &cwd,
+            session_dir.as_deref(),
+            &native_session_id,
+        )
+    })
+    .await
+    .map_err(|error| anyhow!("native transcript baseline reader failed: {error}"))?
+}
+
+fn transcript_baseline_blocking(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+) -> Result<String> {
+    let sql_cursor =
+        |db: PathBuf, capture: &dyn Fn(&Connection, &str) -> Result<SqlCursor>| -> Result<String> {
+            let connection = Connection::open_with_flags(
+                &db,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let cursor = capture(&connection, native_session_id)?;
+            Ok(serde_json::to_string(&cursor)?)
+        };
+    match harness {
+        ManagedHarness::OpenCode => sql_cursor(opencode_db(home, session_dir), &opencode_cursor),
+        ManagedHarness::OpenCode2 => sql_cursor(opencode_db(home, session_dir), &opencode2_cursor),
+        ManagedHarness::Crush => crush_cursor(
+            &Connection::open_with_flags(
+                crush_db(home, cwd, session_dir),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?,
+            native_session_id,
+        )
+        .and_then(|cursor| serde_json::to_string(&cursor).map_err(Into::into)),
+        ManagedHarness::Antigravity => Err(anyhow!(
+            "{} does not expose a reliable transcript cursor",
+            harness.as_str()
+        )),
+        _ => {
+            let path = locate_session_file(harness, home, cwd, session_dir, native_session_id)?
+                .ok_or_else(|| {
+                    anyhow!("native transcript for {native_session_id} was not found")
+                })?;
+            let mut reader = open_transcript(harness, &path)?;
+            let mut offset = 0_u64;
+            let mut committed_offset = 0_u64;
+            let mut prefix_hasher = Sha256::new();
+            let mut line = Vec::new();
+            let mut records = 0_usize;
+            loop {
+                line.clear();
+                let read = std::io::Read::by_ref(&mut reader)
+                    .take((MAX_SOURCE_RECORD_BYTES + 1) as u64)
+                    .read_until(b'\n', &mut line)?;
+                if read == 0 {
+                    break;
+                }
+                records += 1;
+                if records > MAX_SOURCE_RECORDS {
+                    return Err(anyhow!(
+                        "native transcript baseline exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+                    ));
+                }
+                let mut record_bytes = read as u64;
+                let mut complete = line.ends_with(b"\n");
+                // An oversized record is consumed exactly as `export_jsonl_range`
+                // skips it, so this cursor lands where an export would resume.
+                // Only harnesses that rewrite in place carry the prefix hash,
+                // so the others skip hashing a record that can reach 64 MiB.
+                let mut oversized_hasher = None;
+                if read > MAX_SOURCE_RECORD_BYTES {
+                    let rewrites = journal_rewrites_in_place(harness);
+                    let mut record_hasher = prefix_hasher.clone();
+                    let mut feed = |chunk: &[u8]| {
+                        if rewrites {
+                            record_hasher.update(chunk);
+                        }
+                    };
+                    feed(&line);
+                    if !complete {
+                        let budget = (MAX_SOURCE_BYTES as u64)
+                            .saturating_sub(offset.saturating_add(record_bytes));
+                        let (tail, newline) = discard_through_newline(
+                            &mut std::io::Read::by_ref(&mut reader).take(budget + 1),
+                            &mut feed,
+                        )?;
+                        record_bytes += tail;
+                        complete = newline;
+                    }
+                    oversized_hasher = Some(record_hasher);
+                }
+                offset = offset.saturating_add(record_bytes);
+                if offset > MAX_SOURCE_BYTES as u64 {
+                    return Err(anyhow!(
+                        "native transcript baseline exceeds the {MAX_SOURCE_BYTES} source-byte limit"
+                    ));
+                }
+                if !complete {
+                    break;
+                }
+                match oversized_hasher {
+                    Some(record_hasher) => prefix_hasher = record_hasher,
+                    None => prefix_hasher.update(&line),
+                }
+                committed_offset = offset;
+            }
+            Ok(serde_json::to_string(&FileCursor {
+                path: cursor_path(harness, &path).to_string_lossy().into_owned(),
+                offset: committed_offset,
+                flavor: file_flavor(harness),
+                prefix_sha256: journal_rewrites_in_place(harness)
+                    .then(|| format!("{:x}", prefix_hasher.finalize())),
+            })?)
+        }
+    }
 }
 
 /// New sessions appeared in a store that records no launch identity and none
@@ -209,29 +731,144 @@ pub async fn discover_native_session(
     Ok(None)
 }
 
-/// Find the Claude Code background session that `native_session_id` attached
-/// to during this run, if any.
+/// Whether a Claude transcript was written by a Claude Code background session
+/// (one the Claude Code daemon hosts), whose records carry
+/// `"sessionKind": "bg"`. Foreground transcripts never carry the field, so this
+/// keeps the launcher from asking Claude about live sessions on every resume.
+pub fn claude_session_ran_in_background(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+) -> Result<bool> {
+    let Some(path) = locate_session_file(
+        ManagedHarness::Claude,
+        home,
+        cwd,
+        session_dir,
+        native_session_id,
+    )?
+    else {
+        return Ok(false);
+    };
+    let reader = BufReader::new(File::open(&path)?);
+    // Split on bytes: a line that is not UTF-8 is one unreadable record, not
+    // a failed scan (`lines()` would end it with an error).
+    for line in reader.split(b'\n') {
+        let line = line?;
+        let Ok(line) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        if !line.contains("\"sessionKind\"") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("sessionKind").and_then(Value::as_str) == Some("bg")
+            && value.get("sessionId").and_then(Value::as_str) == Some(native_session_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The id `claude attach` takes for `native_session_id` when `claude agents
+/// --json` lists it as a live background session in this checkout.
 ///
-/// `/resume` on a background session (one hosted by the Claude Code daemon)
-/// does not continue the foreground session: the conversation keeps going in
-/// the background session's own transcript, whose records carry
-/// `"sessionKind": "bg"` and name the attached foreground session in
-/// `session_id`. The daemon's hooks never see this run's id, so without this
-/// the workstream stays on the foreground session and the next launch resumes
-/// a transcript with no conversation in it.
+/// Claude Code refuses `--resume` on a background session that is still
+/// running and points at `claude attach <id>`, whose `<id>` is the short id
+/// the listing prints, not the full session id. Anything unexpected in the
+/// listing yields `None`, so the launcher keeps its native resume.
+pub fn claude_live_background_attach_id(
+    agents_json: &[u8],
+    native_session_id: &str,
+    cwd: &Path,
+) -> Option<String> {
+    let sessions: Vec<Value> = serde_json::from_slice(agents_json).ok()?;
+    sessions.iter().find_map(|session| {
+        let attach_id = session.get("id").and_then(Value::as_str)?;
+        let matches = session.get("sessionId").and_then(Value::as_str) == Some(native_session_id)
+            && session.get("kind").and_then(Value::as_str) == Some("background")
+            && session
+                .get("cwd")
+                .and_then(Value::as_str)
+                .is_some_and(|recorded| same_path(Path::new(recorded), cwd));
+        (matches
+            && attach_id
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphanumeric())
+            && attach_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .then(|| attach_id.to_string())
+    })
+}
+
+/// Where a Claude Code launch's conversation went on, when it left the
+/// session the launcher started or resumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeContinuation {
+    /// `/resume` attached to a background session the daemon hosts.
+    Background(String),
+    /// `/clear` started a new session in the same process.
+    Cleared(String),
+}
+
+impl ClaudeContinuation {
+    /// The native session the conversation continued in.
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Background(id) | Self::Cleared(id) => id,
+        }
+    }
+}
+
+/// Find the session `native_session_id`'s Claude Code process continued in
+/// during this run, if it left it.
 ///
-/// Only transcripts written since `started_at` are read, the newest first,
-/// and a record must also match this checkout. Transcripts without those
-/// fields (older Claude Code builds) never match.
-pub fn claude_attached_background_session(
+/// Every record a Claude Code process writes names the session the process
+/// launched with in `session_id`, while `sessionId` names the transcript's own
+/// session. Two moves leave that launch session behind:
+///
+/// - `/resume` on a background session (one hosted by the Claude Code daemon)
+///   keeps going in the background session's transcript, whose records carry
+///   `"sessionKind": "bg"`. The daemon's hooks never see this run's id.
+/// - `/clear` starts a new session whose transcript records the `/clear`
+///   command itself.
+///
+/// Without this the workstream stays on the launch session, and the next
+/// launch resumes a transcript that holds none of the later conversation.
+///
+/// Only transcripts written since `started_at` are read, the newest first, so
+/// a chain of `/clear`s ends on the last one. A background record must match
+/// this checkout exactly; a cleared session may have moved into a directory
+/// below it. Transcripts without those fields (older Claude Code builds)
+/// never match.
+pub fn claude_continued_session(
     home: &Path,
     cwd: &Path,
     session_dir: Option<&Path>,
     native_session_id: &str,
     started_at: SystemTime,
-) -> Result<Option<String>> {
+) -> Result<Option<ClaudeContinuation>> {
+    Ok(claude_continued_sessions(home, cwd, session_dir, native_session_id, started_at)?.pop())
+}
+
+/// Find every session a Claude Code process continued in during this run,
+/// oldest first. This lets callers preserve turns from each transcript in a
+/// chain of `/clear` commands while still following the newest session.
+pub fn claude_continued_sessions(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+    started_at: SystemTime,
+) -> Result<Vec<ClaudeContinuation>> {
     if !valid_native_session_id(native_session_id) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut candidates = collect_session_files(ManagedHarness::Claude, home, session_dir)?;
     candidates.sort_by(|left, right| {
@@ -240,46 +877,75 @@ pub fn claude_attached_background_session(
             .then_with(|| left.cmp(right))
     });
     let attached_marker = format!("\"session_id\":\"{native_session_id}\"");
-    for path in candidates.into_iter().take(512) {
+    let mut continuations = Vec::new();
+    'candidate: for path in candidates.into_iter().take(512) {
         if modified(&path).is_some_and(|time| time + Duration::from_secs(2) < started_at) {
             break;
         }
-        if path
-            .file_stem()
-            .is_some_and(|stem| stem == std::ffi::OsStr::new(native_session_id))
-        {
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if stem == native_session_id {
             continue;
         }
         let reader = BufReader::new(File::open(&path)?);
-        for line in reader.lines() {
+        let mut cleared = false;
+        let mut cleared_in_checkout = false;
+        // Other projects' live transcripts are read too: a line that is not
+        // UTF-8 (one cut mid-write) is skipped instead of failing the scan.
+        for line in reader.split(b'\n') {
             let line = line?;
-            if !line.contains(&attached_marker) {
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            let Ok(line) = std::str::from_utf8(&line) else {
                 continue;
             };
-            let background = value.get("sessionKind").and_then(Value::as_str) == Some("bg");
-            let attached =
-                value.get("session_id").and_then(Value::as_str) == Some(native_session_id);
-            let in_checkout = value
-                .get("cwd")
-                .and_then(Value::as_str)
-                .is_some_and(|recorded| same_path(Path::new(recorded), cwd));
+            let clear_command = line.contains(CLAUDE_CLEAR_COMMAND);
+            if !clear_command && !line.contains(&attached_marker) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
             let Some(session) = value.get("sessionId").and_then(Value::as_str) else {
                 continue;
             };
-            if background
-                && attached
-                && in_checkout
-                && session != native_session_id
-                && valid_native_session_id(session)
+            if session == native_session_id || !valid_native_session_id(session) {
+                continue;
+            }
+            let recorded_cwd = value.get("cwd").and_then(Value::as_str).map(Path::new);
+            if clear_command && session == stem && is_claude_clear_command(&value) {
+                cleared = true;
+            }
+            if value.get("session_id").and_then(Value::as_str) != Some(native_session_id) {
+                continue;
+            }
+            if value.get("sessionKind").and_then(Value::as_str) == Some("bg") {
+                if recorded_cwd.is_some_and(|recorded| same_path(recorded, cwd)) {
+                    continuations.push(ClaudeContinuation::Background(session.to_string()));
+                    continue 'candidate;
+                }
+            } else if session == stem
+                && recorded_cwd.is_some_and(|recorded| path_within(recorded, cwd))
             {
-                return Ok(Some(session.to_string()));
+                cleared_in_checkout = true;
             }
         }
+        if cleared && cleared_in_checkout {
+            continuations.push(ClaudeContinuation::Cleared(stem.to_string()));
+        }
     }
-    Ok(None)
+    continuations.reverse();
+    Ok(continuations)
+}
+
+const CLAUDE_CLEAR_COMMAND: &str = "<command-name>/clear</command-name>";
+
+/// The user record Claude Code writes for a `/clear` typed at its prompt.
+fn is_claude_clear_command(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("user")
+        && value
+            .pointer("/message/content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| content.trim_start().starts_with(CLAUDE_CLEAR_COMMAND))
 }
 
 /// List newest native sessions whose recorded working directory matches the
@@ -337,6 +1003,129 @@ pub async fn list_native_sessions(
         }
     }
     Ok(sessions)
+}
+
+/// Find one named session without truncating it out of a recent-session list.
+/// Uses the same native identity, checkout and top-level-session checks as
+/// listing: file adapters verify the transcript header, OpenCode checks the
+/// recorded directory, and Crush excludes sub-agent/title sessions.
+pub fn find_native_session(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+) -> Result<Option<NativeSessionCandidate>> {
+    if !valid_native_session_id(native_session_id) {
+        return Ok(None);
+    }
+    let updated_at = match harness {
+        ManagedHarness::OpenCode | ManagedHarness::OpenCode2 | ManagedHarness::Crush => {
+            let db = if harness == ManagedHarness::Crush {
+                crush_db(home, cwd, session_dir)
+            } else {
+                opencode_db(home, session_dir)
+            };
+            if !db.is_file() {
+                return Ok(None);
+            }
+            let connection = Connection::open_with_flags(
+                db,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            if harness == ManagedHarness::Crush {
+                connection
+                    .query_row(
+                        "SELECT updated_at FROM sessions WHERE id = ?1 AND parent_session_id IS NULL",
+                        [native_session_id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .and_then(native_timestamp)
+            } else {
+                let sql = if harness == ManagedHarness::OpenCode {
+                    "SELECT time_updated FROM session WHERE id = ?1 AND directory IN (?2, ?3)"
+                } else {
+                    "SELECT time_updated FROM session_v2 WHERE id = ?1 AND directory IN (?2, ?3)"
+                };
+                let (native, forward) = opencode_directories(cwd);
+                connection
+                    .query_row(sql, params![native_session_id, native, forward], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .optional()?
+                    .and_then(|updated| u64::try_from(updated).ok())
+                    .and_then(|updated| UNIX_EPOCH.checked_add(Duration::from_millis(updated)))
+            }
+        }
+        _ => locate_session_file(harness, home, cwd, session_dir, native_session_id)?
+            .and_then(|path| modified(&path)),
+    };
+    Ok(updated_at.map(|updated_at| NativeSessionCandidate {
+        native_session_id: native_session_id.to_owned(),
+        updated_at,
+    }))
+}
+
+/// Resolve the on-disk directory holding this harness's native "memory"
+/// store for the given checkout, when the harness has one and a session
+/// recorded for this cwd can be found.
+///
+/// Claude Code keeps a `memory/` directory as a sibling of its own session
+/// transcripts, at `<home>/.claude/projects/<project-dir>/memory/` — the
+/// native store `ai-memory doctor` warns about capturing unless a marker's
+/// `ignore_paths` excludes it (harness-issue #1003). `<project-dir>`'s name
+/// is Claude Code's own encoding of the cwd, which is **not** the same
+/// encoding on every platform (native Windows also folds `\` and `:`, not
+/// only `/`), so this never re-derives that name. Instead it reuses the same
+/// content-based match [`list_native_sessions`] uses — read each session
+/// file's own recorded `cwd` until one matches — and returns that file's
+/// parent directory, which is correct on any platform by construction.
+///
+/// Antigravity CLI keeps Knowledge Items under `<home>/.gemini/antigravity-cli/knowledge/`
+/// beside its `conversations/` directory.
+///
+/// Callers should pass the checkout's **repository root**, not an arbitrary
+/// subdirectory: Claude Code keys this store by repository root, so a
+/// worktree or a subdirectory shares the root's `memory/` directory. This
+/// function itself does no such resolution -- it matches whatever `cwd` it
+/// is given against recorded session cwds -- so passing a subdirectory here
+/// finds nothing even when a `memory/` store genuinely exists for the
+/// repository.
+///
+/// Harnesses with no known native-memory convention return `None`
+/// unconditionally; callers should treat that as "nothing to report", not as
+/// an error.
+#[must_use]
+pub fn native_memory_dir(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if harness != ManagedHarness::Claude && harness != ManagedHarness::Antigravity {
+        return None;
+    }
+    let mut files = collect_session_files(harness, home, session_dir).ok()?;
+    files.sort_by(|left, right| {
+        modified(right)
+            .cmp(&modified(left))
+            .then_with(|| left.cmp(right))
+    });
+    for path in files {
+        let Ok(Some((_, recorded_cwd))) = session_header_for_cwd(harness, &path, cwd) else {
+            continue;
+        };
+        if same_path(&recorded_cwd, cwd) {
+            let memory_dir = match harness {
+                ManagedHarness::Claude => path.parent()?.join("memory"),
+                ManagedHarness::Antigravity => path.parent()?.parent()?.join("knowledge"),
+                _ => return None,
+            };
+            return memory_dir.is_dir().then_some(memory_dir);
+        }
+    }
+    None
 }
 
 /// Whether the native store holds `native_session_id` for this checkout.
@@ -457,21 +1246,71 @@ pub async fn wait_for_transcript_flush(
     Ok(())
 }
 
+#[cfg(test)]
 fn export_jsonl(
     harness: ManagedHarness,
     path: &Path,
     native_session_id: &str,
     source_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
+    export_jsonl_range(harness, path, native_session_id, source_cursor, None)
+}
+
+fn export_jsonl_range(
+    harness: ManagedHarness,
+    path: &Path,
+    native_session_id: &str,
+    source_cursor: Option<&str>,
+    final_cursor: Option<&str>,
+) -> Result<ExportedTranscript> {
     let flavor = file_flavor(harness);
+    let compressed = compressed_codex_rollout(harness, path);
+    let named_path = cursor_path(harness, path);
     let cursor = source_cursor
         .and_then(|raw| serde_json::from_str::<FileCursor>(raw).ok())
         .filter(|cursor| {
-            Path::new(&cursor.path) == path && (cursor.flavor.is_none() || cursor.flavor == flavor)
+            Path::new(&cursor.path) == named_path
+                && (cursor.flavor.is_none() || cursor.flavor == flavor)
         });
+    let final_cursor = final_cursor
+        .map(serde_json::from_str::<FileCursor>)
+        .transpose()
+        .context("invalid native transcript final file cursor")?;
+    if final_cursor
+        .as_ref()
+        .is_some_and(|cursor| Path::new(&cursor.path) != named_path || cursor.flavor != flavor)
+    {
+        return Err(anyhow!(
+            "native transcript final cursor does not match this adapter session"
+        ));
+    }
     let mut file = File::open(path)
         .with_context(|| format!("opening native transcript {}", path.display()))?;
-    let len = file.metadata()?.len();
+    // The file length of a compressed rollout says nothing about its content,
+    // and this reader does not trust the frame's optional content size: a
+    // final cursor is checked by decoding up to it, and otherwise the read
+    // below stops at the end of the stream or the source-byte budget.
+    let file_len = match (compressed, final_cursor.as_ref()) {
+        (false, _) => file.metadata()?.len(),
+        (true, Some(cursor)) if transcript_reaches(harness, path, cursor.offset)? => cursor.offset,
+        (true, Some(_)) => 0,
+        (true, None) => u64::MAX,
+    };
+    let len = final_cursor
+        .as_ref()
+        .map_or(file_len, |cursor| cursor.offset);
+    if len > file_len {
+        return Err(anyhow!(
+            "native transcript final cursor is past the current transcript end"
+        ));
+    }
+    // `occurrences` tracks how many times each content-hashed record identity
+    // has been seen so far in document order, so a rewrite-in-place harness's
+    // byte-identical records get distinct ids (#2053). It is seeded from the
+    // validated prefix so an incremental export numbers a repeated record the
+    // same way a full export does. Non-rewrite harnesses key records by their
+    // own source ids and never consult it.
+    let mut occurrences: HashMap<String, usize> = HashMap::new();
     let (start, mut prefix_hasher) = if journal_rewrites_in_place(harness) {
         let validated = if let Some(cursor) = cursor.as_ref().filter(|cursor| cursor.offset <= len)
             && let Some(expected) = cursor.prefix_sha256.as_deref()
@@ -482,26 +1321,149 @@ fn export_jsonl(
         } else {
             None
         };
-        validated.unwrap_or_else(|| (0, Sha256::new()))
+        match validated {
+            Some((offset, hasher)) => {
+                occurrences = count_prefix_record_occurrences(&mut file, offset)?;
+                (offset, hasher)
+            }
+            None => (0, Sha256::new()),
+        }
     } else {
         (
             cursor.map_or(0, |cursor| cursor.offset.min(len)),
             Sha256::new(),
         )
     };
-    file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file);
+    let mut codex_turn_cwd: Option<String> = None;
+    let (mut reader, start): (Box<dyn BufRead>, u64) = if harness == ManagedHarness::Codex {
+        let mut reader = if compressed {
+            // A zstd stream cannot seek: decode and drop the bytes before `start`.
+            // A shorter stream ends the skip early, which clamps `start` the way
+            // `min(len)` clamps it for a plain file.
+            transcript_reader(harness, path, file)?
+        } else {
+            file.seek(SeekFrom::Start(0))?;
+            Box::new(BufReader::new(file))
+        };
+        let (skipped, cwd) = skip_codex_prefix(&mut reader, start)?;
+        codex_turn_cwd = cwd;
+        (reader, skipped)
+    } else {
+        file.seek(SeekFrom::Start(start))?;
+        (Box::new(BufReader::new(file)), start)
+    };
     let mut offset = start;
     let mut committed_offset = start;
     let mut line = Vec::new();
     let mut events = Vec::new();
     let mut losses = Vec::new();
+    let mut records = 0_usize;
+    let mut source_bytes = 0_usize;
+    let mut checked_events = 0_usize;
+    let mut event_bytes = 0_usize;
     loop {
         line.clear();
-        let read = reader.read_until(b'\n', &mut line)?;
+        let remaining = len.saturating_sub(offset);
+        if remaining == 0 {
+            break;
+        }
+        let read_limit = remaining.min((MAX_SOURCE_RECORD_BYTES + 1) as u64);
+        let read = std::io::Read::by_ref(&mut reader)
+            .take(read_limit)
+            .read_until(b'\n', &mut line)?;
         if read == 0 {
             break;
         }
+        records += 1;
+        if records > MAX_SOURCE_RECORDS {
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+            ));
+        }
+        if read > MAX_SOURCE_RECORD_BYTES {
+            // One record over the cap (an image in a Claude Code tool result
+            // is the usual one) is skipped as a loss rather than failing the
+            // whole session. Its tail is discarded in bounded chunks and still
+            // counts toward the source-byte cap, and only a complete record
+            // moves the cursor: one still being written is read again, from
+            // its start, by the next export.
+            let record_start = offset;
+            let rewrites = journal_rewrites_in_place(harness);
+            let mut record_hasher = prefix_hasher.clone();
+            let mut raw_hasher = Sha256::new();
+            let mut feed = |chunk: &[u8]| {
+                if rewrites {
+                    record_hasher.update(chunk);
+                    raw_hasher.update(chunk.strip_suffix(b"\n").unwrap_or(chunk));
+                }
+            };
+            feed(&line);
+            let (tail, complete) = if line.ends_with(b"\n") {
+                (0, true)
+            } else {
+                let budget = MAX_SOURCE_BYTES.saturating_sub(source_bytes.saturating_add(read));
+                let limit = (remaining - read as u64).min(budget as u64 + 1);
+                discard_through_newline(
+                    &mut std::io::Read::by_ref(&mut reader).take(limit),
+                    &mut feed,
+                )?
+            };
+            let record_bytes = read as u64 + tail;
+            enforce_parse_bounds(
+                &events,
+                &mut checked_events,
+                &mut event_bytes,
+                &mut source_bytes,
+                usize::try_from(record_bytes).unwrap_or(usize::MAX),
+            )?;
+            offset += record_bytes;
+            if !complete {
+                break;
+            }
+            // The same record id rule as a parsed record, so the marker keeps
+            // its event id across a journal rewrite.
+            let record_id = if rewrites {
+                prefix_hasher = record_hasher;
+                format!("{:x}", raw_hasher.finalize())
+            } else {
+                format!("byte-{record_start}")
+            };
+            committed_offset = offset;
+            losses.push(format!(
+                "{OVERSIZED_RECORD_LOSS} at byte {record_start} ({record_bytes} bytes, over the {MAX_SOURCE_RECORD_BYTES} byte cap)"
+            ));
+            // The skipped record may have been a tool call. Its result can
+            // carry no id (Kimi, Grok), and the capture policy judges such a
+            // result by the calls of its turn, so the gap is marked for it to
+            // fail closed on instead of lending the result a sibling's keep.
+            push_event(
+                &mut events,
+                harness.agent_kind(),
+                native_session_id,
+                &record_id,
+                0,
+                WorkstreamEventKind::Annotation,
+                None,
+                SKIPPED_RECORD_NOTE,
+                None,
+                json!({ SKIPPED_RECORD_KEY: true, "bytes": record_bytes }),
+            );
+            enforce_parse_bounds(
+                &events,
+                &mut checked_events,
+                &mut event_bytes,
+                &mut source_bytes,
+                0,
+            )?;
+            continue;
+        }
+        enforce_parse_bounds(
+            &events,
+            &mut checked_events,
+            &mut event_bytes,
+            &mut source_bytes,
+            read,
+        )?;
         offset += read as u64;
         if !line.ends_with(b"\n") {
             break;
@@ -530,10 +1492,27 @@ fn export_jsonl(
             // exchange's Prompt/AssistantMessage/ToolResults records, so
             // the line hash is its unique record id as well.
             let raw = line.strip_suffix(b"\n").unwrap_or(&line);
-            format!("{:x}", Sha256::digest(raw))
+            let base = format!("{:x}", Sha256::digest(raw));
+            // The first occurrence keeps the bare content hash, so every unique
+            // record (and the first of any repeated set) stays byte-stable
+            // across a rewrite exactly as before; only a later byte-identical
+            // record gains a deterministic occurrence suffix so it no longer
+            // collides on one ingest key (#2053). A rewrite that drops an
+            // earlier identical record shifts later suffixes, which can
+            // re-import a retained duplicate but never drops a distinct turn —
+            // the same duplicate-over-loss trade the content-hash identity
+            // already makes.
+            let seen = occurrences.entry(base.clone()).or_insert(0);
+            *seen += 1;
+            if *seen == 1 {
+                base
+            } else {
+                format!("{base}#{seen}")
+            }
         } else {
             source_id(&value).unwrap_or_else(|| format!("byte-{}", offset - read as u64))
         };
+        let first_event = events.len();
         match harness {
             ManagedHarness::Claude => parse_claude(
                 &value,
@@ -592,6 +1571,20 @@ fn export_jsonl(
                 &mut events,
                 &mut losses,
             ),
+            ManagedHarness::Copilot => parse_copilot(
+                &value,
+                native_session_id,
+                &record_id,
+                &mut events,
+                &mut losses,
+            ),
+            ManagedHarness::Gemini => parse_gemini(
+                &value,
+                native_session_id,
+                &record_id,
+                &mut events,
+                &mut losses,
+            ),
             ManagedHarness::OpenCode
             | ManagedHarness::OpenCode2
             | ManagedHarness::Crush
@@ -602,6 +1595,24 @@ fn export_jsonl(
                 ));
             }
         }
+        let record_cwd = match harness {
+            ManagedHarness::Claude => value.get("cwd").and_then(Value::as_str),
+            ManagedHarness::Codex => {
+                if let Some(cwd) = codex_context_cwd(&value) {
+                    codex_turn_cwd = Some(cwd.to_owned());
+                }
+                codex_turn_cwd.as_deref()
+            }
+            _ => None,
+        };
+        stamp_record_cwd(&mut events[first_event..], record_cwd);
+        enforce_parse_bounds(
+            &events,
+            &mut checked_events,
+            &mut event_bytes,
+            &mut source_bytes,
+            0,
+        )?;
     }
     if harness == ManagedHarness::Kimi {
         annotate_kimi_subagents(path, &mut losses);
@@ -609,15 +1620,116 @@ fn export_jsonl(
     Ok(ExportedTranscript {
         native_session_id: native_session_id.to_string(),
         source_cursor: Some(serde_json::to_string(&FileCursor {
-            path: path.to_string_lossy().into_owned(),
+            path: named_path.to_string_lossy().into_owned(),
             offset: committed_offset,
             flavor,
-            prefix_sha256: journal_rewrites_in_place(harness)
-                .then(|| format!("{:x}", prefix_hasher.finalize())),
+            prefix_sha256: if journal_rewrites_in_place(harness) {
+                final_cursor
+                    .and_then(|cursor| cursor.prefix_sha256.clone())
+                    .or_else(|| Some(format!("{:x}", prefix_hasher.finalize())))
+            } else {
+                None
+            },
         })?),
         events,
         losses: deduplicate_losses(losses),
     })
+}
+
+/// Label each event with the working directory its record was written in.
+/// Claude Code records `cwd` on every line and Codex in each `turn_context`,
+/// and both follow the session as it moves, so the session's opening cwd can
+/// be the wrong base for a relative path. Imports resolve tool arguments and
+/// the capture policy from this label, as the live hook does from each event's
+/// own `cwd`.
+fn stamp_record_cwd(events: &mut [NewWorkstreamEvent], cwd: Option<&str>) {
+    let Some(cwd) = cwd.filter(|cwd| Path::new(cwd).is_absolute()) else {
+        return;
+    };
+    for event in events {
+        if let Some(metadata) = event.metadata.as_object_mut() {
+            metadata.insert(RECORD_CWD_KEY.into(), Value::String(cwd.to_owned()));
+        }
+    }
+}
+
+fn codex_context_cwd(value: &Value) -> Option<&str> {
+    if matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("session_meta" | "turn_context")
+    ) {
+        value.pointer("/payload/cwd").and_then(Value::as_str)
+    } else {
+        None
+    }
+}
+
+/// Codex persists a `turn_context` only when the turn context changed
+/// (https://github.com/openai/codex/blob/b1573f102413e96a6481087922bf425231222dee/codex-rs/core/src/session/mod.rs#L5600-L5621).
+fn skip_codex_prefix(reader: &mut impl BufRead, len: u64) -> Result<(u64, Option<String>)> {
+    let mut cwd = None;
+    let mut consumed = 0_u64;
+    let mut line = Vec::new();
+    while consumed < len {
+        line.clear();
+        let limit = (len - consumed).min((MAX_SOURCE_RECORD_BYTES + 1) as u64);
+        let read = reader.by_ref().take(limit).read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        consumed += read as u64;
+        if read > MAX_SOURCE_RECORD_BYTES {
+            if !line.ends_with(b"\n") {
+                let (tail, _) = discard_through_newline(
+                    &mut reader.by_ref().take(len - consumed),
+                    &mut |_| {},
+                )?;
+                consumed += tail;
+            }
+            continue;
+        }
+        if line.ends_with(b"\n")
+            && let Ok(value) = serde_json::from_slice::<Value>(&line)
+            && let Some(record_cwd) = codex_context_cwd(&value)
+        {
+            cwd = Some(record_cwd.to_owned());
+        }
+    }
+    Ok((consumed, cwd))
+}
+
+/// Count how many times each rewrite-in-place record identity (the SHA-256 of
+/// a raw JSONL line) occurs in the first `len` committed bytes. Seeds the
+/// occurrence tally so an incremental export after the cursor numbers a
+/// repeated record exactly as a full export does, keeping both byte-identical
+/// records distinct instead of colliding on one id (#2053).
+fn count_prefix_record_occurrences(file: &mut File, len: u64) -> Result<HashMap<String, usize>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file);
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut remaining = len;
+    let mut line = Vec::new();
+    while remaining > 0 {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take(remaining)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        remaining -= read as u64;
+        // Only a complete, newline-terminated record has a stable identity,
+        // matching the main scan's own record boundary.
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let raw = line.strip_suffix(b"\n").unwrap_or(&line);
+        *counts
+            .entry(format!("{:x}", Sha256::digest(raw)))
+            .or_insert(0) += 1;
+    }
+    Ok(counts)
 }
 
 fn hash_file_prefix(file: &mut File, len: u64) -> Result<Option<Sha256>> {
@@ -635,6 +1747,33 @@ fn hash_file_prefix(file: &mut File, len: u64) -> Result<Option<Sha256>> {
         remaining -= read as u64;
     }
     Ok(Some(hasher))
+}
+
+/// Consume the rest of an oversized record through its newline, holding at
+/// most 64 KiB of it at a time and handing every chunk to `feed`; only the
+/// last chunk can end with the newline. Returns the bytes consumed and
+/// whether the newline was reached before `reader` ran out.
+fn discard_through_newline(
+    reader: &mut impl BufRead,
+    feed: &mut impl FnMut(&[u8]),
+) -> std::io::Result<(u64, bool)> {
+    const CHUNK: u64 = 64 * 1024;
+    let mut chunk = Vec::new();
+    let mut consumed = 0_u64;
+    loop {
+        chunk.clear();
+        let read = std::io::Read::by_ref(reader)
+            .take(CHUNK)
+            .read_until(b'\n', &mut chunk)?;
+        if read == 0 {
+            return Ok((consumed, false));
+        }
+        feed(&chunk);
+        consumed += read as u64;
+        if chunk.ends_with(b"\n") {
+            return Ok((consumed, true));
+        }
+    }
 }
 
 fn parse_claude(
@@ -683,6 +1822,30 @@ fn parse_claude(
         losses.push("Claude non-conversation message records were intentionally excluded".into());
         return;
     }
+    if role == "user" && value.get("isCompactSummary").is_some_and(truthy) {
+        // The summary Claude Code writes after compacting the conversation,
+        // recorded as a user turn the operator never typed.
+        let text = message.get("content").map(value_text).unwrap_or_default();
+        if !text.is_empty() {
+            push_event(
+                events,
+                AgentKind::ClaudeCode,
+                session,
+                record_id,
+                0,
+                WorkstreamEventKind::Compaction,
+                Some("assistant"),
+                &text,
+                timestamp(value),
+                json!({}),
+            );
+        }
+        return;
+    }
+    if role == "user" && claude_task_notification(value, message) {
+        losses.push("Claude task notifications were intentionally excluded".into());
+        return;
+    }
     parse_content_blocks(
         AgentKind::ClaudeCode,
         session,
@@ -693,6 +1856,96 @@ fn parse_claude(
         events,
         losses,
     );
+}
+
+/// A user turn Claude Code writes itself to report a background task: a
+/// monitored command's streamed output, a finished background command or
+/// agent and its result. No prompt hook fires for it, so live capture never
+/// stores it as a prompt. Recognized by an `origin.kind` of
+/// `task-notification` in any case, or by a first text block that opens with
+/// a `<task-notification>` tag in any case, attributes allowed, after any
+/// byte-order mark, zero-width character or whitespace.
+fn claude_task_notification(record: &Value, message: &Value) -> bool {
+    let origin = |value: &Value| {
+        value
+            .pointer("/origin/kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("task-notification"))
+    };
+    if origin(record) || origin(message) {
+        return true;
+    }
+    let first_text = match message.get("content") {
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(Value::Array(blocks)) => blocks.iter().find_map(|block| {
+            block.as_str().or_else(|| {
+                (block.get("type").and_then(Value::as_str) == Some("text"))
+                    .then(|| first_string(block, &["text"]))
+                    .flatten()
+            })
+        }),
+        _ => None,
+    };
+    first_text.is_some_and(|text| {
+        const TAG: &str = "<task-notification";
+        let text = text.trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+                )
+        });
+        text.get(..TAG.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(TAG))
+            && text[TAG.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '>' || c == '/' || c.is_whitespace())
+    })
+}
+
+/// A record flag Claude Code writes as `true`, and that a rewritten
+/// transcript may carry as `"true"` or `1`.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(text) => {
+            let text = text.trim();
+            text.eq_ignore_ascii_case("true") || text == "1"
+        }
+        _ => false,
+    }
+}
+
+/// Codex writes a tool output as a plain string, or as an array of
+/// `input_text` / `input_image` / `input_audio` / `encrypted_content` items
+/// for MCP results and `view_image` (`FunctionCallOutputPayload` in
+/// https://github.com/openai/codex/blob/main/codex-rs/protocol/src/models.rs).
+/// The text items are joined the way Codex's own
+/// `function_call_output_content_items_to_text` joins them.
+fn codex_tool_output(payload: &Value, losses: &mut Vec<String>) -> String {
+    if let Some(text) = first_string(payload, &["output", "content", "text"]) {
+        return text.to_string();
+    }
+    let Some(items) = payload.get("output").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut texts = Vec::new();
+    for item in items {
+        match (
+            item.get("type").and_then(Value::as_str),
+            item.get("text").and_then(Value::as_str),
+        ) {
+            (Some("input_text"), Some(text)) => {
+                if !text.trim().is_empty() {
+                    texts.push(text);
+                }
+            }
+            _ => losses.push("Codex non-text tool-output items were intentionally excluded".into()),
+        }
+    }
+    texts.join("\n")
 }
 
 fn parse_codex(
@@ -737,6 +1990,16 @@ fn parse_codex(
             if !matches!(role, "user" | "assistant") {
                 return;
             }
+            if role == "user"
+                && payload
+                    .get("content")
+                    .map(value_text)
+                    .is_some_and(|text| ai_memory_core::looks_like_codex_generated_prompt(&text))
+            {
+                losses
+                    .push("Codex generated background prompts were intentionally excluded".into());
+                return;
+            }
             parse_content_blocks(
                 AgentKind::Codex,
                 session,
@@ -761,11 +2024,11 @@ fn parse_codex(
                 Some("assistant"),
                 &format!("{name}: {body}"),
                 timestamp(value),
-                json!({"tool": name}),
+                with_tool_use_id(json!({"tool": name}), first_string(payload, &["call_id"])),
             );
         }
         "function_call_output" | "custom_tool_call_output" | "tool_result" => {
-            let body = first_string(payload, &["output", "content", "text"]).unwrap_or("");
+            let body = codex_tool_output(payload, losses);
             push_event(
                 events,
                 AgentKind::Codex,
@@ -774,9 +2037,9 @@ fn parse_codex(
                 0,
                 WorkstreamEventKind::ToolResult,
                 Some("tool"),
-                body,
+                &body,
                 timestamp(value),
-                json!({}),
+                with_tool_use_id(json!({}), first_string(payload, &["call_id"])),
             );
         }
         "web_search_call" => {
@@ -845,7 +2108,7 @@ fn parse_pi_family(
                     losses,
                 ),
                 "tool" | "toolResult" | "tool_result" => {
-                    let body = message.get("content").map(value_text).unwrap_or_default();
+                    let body = tool_result_text(agent, message.get("content"), losses);
                     let tool = first_string(message, &["toolName", "tool", "name"]);
                     push_event(
                         events,
@@ -857,10 +2120,13 @@ fn parse_pi_family(
                         Some("tool"),
                         &body,
                         timestamp(value),
-                        json!({
-                            "tool": tool,
-                            "is_error": message.get("isError").or_else(|| message.get("is_error")).and_then(Value::as_bool).unwrap_or(false)
-                        }),
+                        with_tool_use_id(
+                            json!({
+                                "tool": tool,
+                                "is_error": message.get("isError").or_else(|| message.get("is_error")).and_then(Value::as_bool).unwrap_or(false)
+                            }),
+                            first_string(message, &["toolCallId", "tool_call_id"]),
+                        ),
                     );
                 }
                 _ => losses.push(format!(
@@ -990,7 +2256,7 @@ fn parse_kimi(
                             Some("assistant"),
                             &format!("{name}: {arguments}"),
                             occurred_at.clone(),
-                            json!({"tool": name}),
+                            with_tool_use_id(json!({"tool": name}), first_string(call, &["id"])),
                         );
                     }
                 }
@@ -1007,7 +2273,10 @@ fn parse_kimi(
                         Some("tool"),
                         &body,
                         occurred_at,
-                        json!({}),
+                        with_tool_use_id(
+                            json!({}),
+                            first_string(message, &["toolCallId", "tool_call_id"]),
+                        ),
                     );
                 }
                 _ => {}
@@ -1813,7 +3082,7 @@ fn parse_grok(
                     Some("assistant"),
                     &format!("{name}: {arguments}"),
                     timestamp(value),
-                    json!({"tool": name}),
+                    with_tool_use_id(json!({"tool": name}), first_string(call, &["id"])),
                 );
             }
         }
@@ -1829,7 +3098,10 @@ fn parse_grok(
                 Some("tool"),
                 &body,
                 timestamp(value),
-                json!({}),
+                with_tool_use_id(
+                    json!({}),
+                    first_string(value, &["tool_call_id", "toolCallId"]),
+                ),
             );
         }
         "backend_tool_call" => {
@@ -1850,6 +3122,379 @@ fn parse_grok(
             );
         }
         _ => {}
+    }
+}
+
+/// Copilot CLI `events.jsonl` records (verified on 1.0.92). Each record is
+/// `{type, data, id, timestamp, parentId}`. Only the user's typed text, the
+/// assistant's visible text and tool requests, completed tool output, and
+/// compaction summaries are imported. `transformedContent` (the prompt with
+/// injected datetime/context), `reasoningText`/`reasoningOpaque`, hook output
+/// (where ai-memory's own startup packet lands), permission prompts, model
+/// snapshots, and session telemetry never reach the ledger.
+fn parse_copilot(
+    value: &Value,
+    session: &str,
+    record_id: &str,
+    events: &mut Vec<NewWorkstreamEvent>,
+    losses: &mut Vec<String>,
+) {
+    let record_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let data = value.get("data").unwrap_or(&Value::Null);
+    match record_type {
+        "system.message" => {
+            losses.push("Copilot system prompt records were intentionally excluded".into());
+        }
+        "model.messages_snapshot" => {
+            losses.push("Copilot model message snapshots were intentionally excluded".into());
+        }
+        "user.message" => {
+            if let Some(text) = data.get("content").and_then(Value::as_str) {
+                push_event(
+                    events,
+                    AgentKind::CopilotCli,
+                    session,
+                    record_id,
+                    0,
+                    WorkstreamEventKind::Message,
+                    Some("user"),
+                    text,
+                    timestamp(value),
+                    json!({}),
+                );
+            }
+        }
+        "assistant.message" => {
+            if ["reasoningText", "reasoningOpaque", "reasoningBlocks"]
+                .iter()
+                .any(|key| data.get(*key).is_some_and(|value| !value.is_null()))
+            {
+                losses.push("Copilot hidden reasoning was intentionally excluded".into());
+            }
+            let block_count = match data.get("content").and_then(Value::as_str) {
+                Some(text) if !text.trim().is_empty() => {
+                    push_event(
+                        events,
+                        AgentKind::CopilotCli,
+                        session,
+                        record_id,
+                        0,
+                        WorkstreamEventKind::Message,
+                        Some("assistant"),
+                        text,
+                        timestamp(value),
+                        json!({}),
+                    );
+                    1
+                }
+                _ => 0,
+            };
+            let requests = data
+                .get("toolRequests")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            for (index, request) in requests.iter().enumerate() {
+                let name = first_string(request, &["name"]).unwrap_or("tool");
+                let arguments = request
+                    .get("arguments")
+                    .map(compact_json)
+                    .unwrap_or_default();
+                push_event(
+                    events,
+                    AgentKind::CopilotCli,
+                    session,
+                    record_id,
+                    block_count + index,
+                    WorkstreamEventKind::ToolCall,
+                    Some("assistant"),
+                    &format!("{name}: {arguments}"),
+                    timestamp(value),
+                    with_tool_use_id(
+                        json!({"tool": name}),
+                        first_string(request, &["toolCallId"]),
+                    ),
+                );
+            }
+        }
+        "tool.execution_complete" => {
+            let success = data.get("success").and_then(Value::as_bool);
+            // `detailedContent` repeats the output as a diff carrying absolute
+            // paths; the model-visible `content` is the portable record.
+            let body = if success == Some(false) {
+                data.get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .map(|message| format!("error: {message}"))
+            } else {
+                data.get("result")
+                    .and_then(|result| result.get("content"))
+                    .map(value_text)
+            };
+            push_event(
+                events,
+                AgentKind::CopilotCli,
+                session,
+                record_id,
+                0,
+                WorkstreamEventKind::ToolResult,
+                Some("tool"),
+                body.as_deref().unwrap_or_default(),
+                timestamp(value),
+                with_tool_use_id(
+                    json!({"success": success}),
+                    first_string(data, &["toolCallId"]),
+                ),
+            );
+        }
+        "session.compaction_complete" => {
+            if data.get("success").and_then(Value::as_bool) == Some(true)
+                && let Some(text) = data.get("summaryContent").and_then(Value::as_str)
+            {
+                push_event(
+                    events,
+                    AgentKind::CopilotCli,
+                    session,
+                    record_id,
+                    0,
+                    WorkstreamEventKind::Compaction,
+                    Some("assistant"),
+                    text,
+                    timestamp(value),
+                    json!({}),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Gemini CLI JSONL session records (verified on 0.64.0 / 0.66.0).
+/// Line 0 is the `{sessionId, projectHash, startTime, lastUpdated, kind}`
+/// header; subsequent lines are message records (`type: "user" | "gemini" | ...`),
+/// metadata updates (`$set`), in-place patches (`$patch`), or rewinds
+/// (`$rewindTo`). Only visible user/assistant text and completed tool
+/// calls/results are imported; hidden `thoughts`, system prompts, binary
+/// parts, and provider metadata (`tokens`, `model`) are excluded.
+fn parse_gemini(
+    value: &Value,
+    session: &str,
+    record_id: &str,
+    events: &mut Vec<NewWorkstreamEvent>,
+    losses: &mut Vec<String>,
+) {
+    if value.get("$set").is_some() {
+        return;
+    }
+    if value.get("$rewindTo").is_some() {
+        losses.push("Gemini CLI session rewind records are not replayed".into());
+        return;
+    }
+    if value.get("$patch").is_some() {
+        losses.push("Gemini CLI in-place message patch records are not replayed".into());
+        return;
+    }
+    // Line 0 metadata header carries sessionId + projectHash and no `type`.
+    let Some(record_type) = value.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    let occurred_at = timestamp(value);
+    match record_type {
+        "system" => {
+            losses.push("Gemini CLI system prompt records were intentionally excluded".into());
+        }
+        "user" => {
+            let text = gemini_content_text(value.get("content"), losses);
+            if !text.trim().is_empty() {
+                push_event(
+                    events,
+                    AgentKind::GeminiCli,
+                    session,
+                    record_id,
+                    0,
+                    WorkstreamEventKind::Message,
+                    Some("user"),
+                    &text,
+                    occurred_at,
+                    json!({}),
+                );
+            }
+        }
+        "gemini" => {
+            if value
+                .get("thoughts")
+                .and_then(Value::as_array)
+                .is_some_and(|thoughts| !thoughts.is_empty())
+            {
+                losses.push("Gemini CLI hidden reasoning was intentionally excluded".into());
+            }
+            let text = gemini_content_text(value.get("content"), losses);
+            let mut block_index = 0_usize;
+            if !text.trim().is_empty() {
+                push_event(
+                    events,
+                    AgentKind::GeminiCli,
+                    session,
+                    record_id,
+                    block_index,
+                    WorkstreamEventKind::Message,
+                    Some("assistant"),
+                    &text,
+                    occurred_at.clone(),
+                    json!({}),
+                );
+                block_index += 1;
+            }
+            let tool_calls = value
+                .get("toolCalls")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            for call in tool_calls {
+                let Some(status) = call.get("status").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !matches!(status, "success" | "error" | "cancelled") {
+                    continue;
+                }
+                let name = first_string(call, &["name"]).unwrap_or("tool");
+                let call_id = first_string(call, &["id"]);
+                let call_ts = timestamp(call).or_else(|| occurred_at.clone());
+                let args = call.get("args").map(compact_json).unwrap_or_default();
+                push_event(
+                    events,
+                    AgentKind::GeminiCli,
+                    session,
+                    record_id,
+                    block_index,
+                    WorkstreamEventKind::ToolCall,
+                    Some("assistant"),
+                    &format!("{name}: {args}"),
+                    call_ts.clone(),
+                    with_tool_use_id(json!({"tool": name}), call_id),
+                );
+                block_index += 1;
+
+                let result_text = gemini_tool_result_text(call, status, losses);
+                if !result_text.trim().is_empty() {
+                    push_event(
+                        events,
+                        AgentKind::GeminiCli,
+                        session,
+                        record_id,
+                        block_index,
+                        WorkstreamEventKind::ToolResult,
+                        Some("tool"),
+                        &result_text,
+                        call_ts,
+                        with_tool_use_id(json!({"status": status}), call_id),
+                    );
+                    block_index += 1;
+                }
+            }
+        }
+        "info" | "warning" | "error" => {}
+        _ => {}
+    }
+}
+
+fn gemini_content_text(content: Option<&Value>, losses: &mut Vec<String>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => {
+            let mut texts = Vec::new();
+            let mut saw_binary = false;
+            for part in parts {
+                match part {
+                    Value::String(text) if !text.is_empty() => texts.push(text.clone()),
+                    Value::Object(map) => {
+                        if map.contains_key("inlineData") || map.contains_key("fileData") {
+                            saw_binary = true;
+                            continue;
+                        }
+                        if let Some(text) = map.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            texts.push(text.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if saw_binary {
+                losses.push("Gemini CLI binary payloads were intentionally excluded".into());
+            }
+            texts.join("\n")
+        }
+        Value::Object(map) => {
+            if map.contains_key("inlineData") || map.contains_key("fileData") {
+                losses.push("Gemini CLI binary payloads were intentionally excluded".into());
+                return String::new();
+            }
+            map.get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+fn gemini_tool_result_text(call: &Value, status: &str, losses: &mut Vec<String>) -> String {
+    if let Some(result) = call.get("result") {
+        let extracted = gemini_tool_result_parts(result, losses);
+        if !extracted.trim().is_empty() {
+            return extracted;
+        }
+    }
+    if let Some(display) = call.get("resultDisplay").and_then(Value::as_str)
+        && !display.trim().is_empty()
+    {
+        return display.to_owned();
+    }
+    match status {
+        "error" => "error".to_owned(),
+        "cancelled" => "cancelled".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn gemini_tool_result_parts(value: &Value, losses: &mut Vec<String>) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| gemini_tool_result_parts(item, losses))
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(map) => {
+            if map.contains_key("inlineData") || map.contains_key("fileData") {
+                losses.push("Gemini CLI binary payloads were intentionally excluded".into());
+                return String::new();
+            }
+            if let Some(response) = map
+                .get("functionResponse")
+                .and_then(|fr| fr.get("response"))
+            {
+                if let Some(error) = response.get("error").and_then(Value::as_str) {
+                    return format!("error: {error}");
+                }
+                if let Some(output) = response.get("output").and_then(Value::as_str) {
+                    return output.to_owned();
+                }
+                return value_text(response);
+            }
+            map.get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_default()
+        }
+        _ => String::new(),
     }
 }
 
@@ -1928,11 +3573,14 @@ fn parse_content_blocks(
                     Some("assistant"),
                     &format!("{name}: {input}"),
                     occurred_at.clone(),
-                    json!({"tool": name}),
+                    with_tool_use_id(
+                        json!({"tool": name}),
+                        first_string(block, &["id", "toolCallId", "tool_call_id", "call_id"]),
+                    ),
                 );
             }
             "tool_result" | "toolResult" => {
-                let body = block.get("content").map(value_text).unwrap_or_default();
+                let body = tool_result_text(agent, block.get("content"), losses);
                 if claude_managed_packet_echo(agent, &body) {
                     losses.push(
                         "Claude managed workstream delivery packets were intentionally excluded"
@@ -1950,7 +3598,13 @@ fn parse_content_blocks(
                     Some("tool"),
                     &body,
                     occurred_at.clone(),
-                    json!({"is_error": block.get("is_error").and_then(Value::as_bool).unwrap_or(false)}),
+                    with_tool_use_id(
+                        json!({"is_error": block.get("is_error").and_then(Value::as_bool).unwrap_or(false)}),
+                        first_string(
+                            block,
+                            &["tool_use_id", "toolCallId", "tool_call_id", "call_id"],
+                        ),
+                    ),
                 );
             }
             "thinking" | "reasoning" | "redacted_thinking" => {
@@ -1959,9 +3613,44 @@ fn parse_content_blocks(
                     agent.as_str()
                 ));
             }
+            // Claude `image` / `document` blocks (https://docs.anthropic.com/en/api/messages)
+            // and Codex `input_image` items (`ContentItem` in
+            // https://github.com/openai/codex/blob/main/codex-rs/protocol/src/models.rs).
+            "image" | "document" | "input_image" => {
+                losses.push(format!(
+                    "{} message attachments were intentionally excluded",
+                    agent.as_str()
+                ));
+            }
             _ => {}
         }
     }
+}
+
+/// An image block in a tool result has no text field, so `value_text` would
+/// store the whole block, base64 data included, as the result's content.
+fn tool_result_text(agent: AgentKind, content: Option<&Value>, losses: &mut Vec<String>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    let Value::Array(items) = content else {
+        return value_text(content);
+    };
+    let mut texts = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("image") {
+            losses.push(format!(
+                "{} image tool results were intentionally excluded",
+                agent.as_str()
+            ));
+            continue;
+        }
+        let text = value_text(item);
+        if !text.is_empty() {
+            texts.push(text);
+        }
+    }
+    texts.join("\n")
 }
 
 fn claude_managed_packet_echo(agent: AgentKind, body: &str) -> bool {
@@ -1980,7 +3669,8 @@ fn codex_synthetic_context(agent: AgentKind, role: &str, text: &str) -> bool {
     let trimmed = text.trim_start();
     match agent {
         AgentKind::Codex => {
-            trimmed.starts_with("# AGENTS.md instructions for ")
+            ai_memory_core::looks_like_codex_instructions(trimmed)
+                || ai_memory_core::looks_like_codex_generated_prompt(trimmed)
                 || trimmed.starts_with("<environment_context>")
                 || trimmed.starts_with("<permissions instructions>")
                 || trimmed.starts_with("<INSTRUCTIONS>")
@@ -2001,11 +3691,79 @@ fn codex_synthetic_context(agent: AgentKind, role: &str, text: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn export_opencode(
     home: &Path,
     session_dir: Option<&Path>,
     session: &str,
     source_cursor: Option<&str>,
+) -> Result<ExportedTranscript> {
+    export_opencode_range(home, session_dir, session, source_cursor, None)
+}
+
+/// Fingerprint one OpenCode part so a same-millisecond in-place revision is
+/// distinguishable from the record the cursor already acknowledged.
+fn opencode_revision(id: &str, part: &str) -> RecordRevision {
+    let seed = format!("{id}\0{part}");
+    RecordRevision {
+        id: id.to_owned(),
+        digest: format!("{:x}", Sha256::digest(seed.as_bytes())),
+    }
+}
+
+/// Capture OpenCode's end-of-session cursor, fingerprinting every part sharing
+/// the newest `time_updated` so a later in-place revision at that millisecond is
+/// still emitted. Pins one read snapshot when the caller holds none.
+fn opencode_cursor(connection: &Connection, session: &str) -> Result<SqlCursor> {
+    let _snapshot = if connection.is_autocommit() {
+        Some(connection.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let newest = connection
+        .query_row(
+            "SELECT p.time_updated, p.id FROM part p WHERE p.session_id = ?1 \
+             ORDER BY p.time_updated DESC, p.id DESC LIMIT 1",
+            [session],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((updated, id)) = newest else {
+        return Ok(SqlCursor::default());
+    };
+    let mut statement = connection.prepare(
+        "SELECT p.id, p.data FROM part p WHERE p.session_id = ?1 AND p.time_updated = ?2 \
+         ORDER BY p.id LIMIT ?3",
+    )?;
+    let boundary = statement
+        .query_map(
+            params![session, updated, (MAX_SOURCE_RECORDS + 1) as i64],
+            |row| {
+                Ok(opencode_revision(
+                    &row.get::<_, String>(0)?,
+                    &row.get::<_, String>(1)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    if boundary.len() > MAX_SOURCE_RECORDS {
+        return Err(anyhow!(
+            "OpenCode cursor boundary exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+        ));
+    }
+    Ok(SqlCursor {
+        updated,
+        id,
+        boundary,
+    })
+}
+
+fn export_opencode_range(
+    home: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    source_cursor: Option<&str>,
+    final_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
     let db = opencode_db(home, session_dir);
     let connection = Connection::open_with_flags(
@@ -2018,32 +3776,82 @@ fn export_opencode(
             db.display()
         )
     })?;
+    // The event query and the recomputed cursor must share one snapshot so a
+    // native WAL commit between them cannot advance the cursor past unseen rows.
+    let _snapshot = connection.unchecked_transaction()?;
     let cursor = source_cursor
         .and_then(|raw| serde_json::from_str::<SqlCursor>(raw).ok())
         .unwrap_or_default();
+    let upper = final_cursor
+        .map(serde_json::from_str::<SqlCursor>)
+        .transpose()
+        .context("invalid native transcript final SQL cursor")?
+        .unwrap_or(SqlCursor {
+            updated: i64::MAX,
+            id: "\u{10ffff}".to_string(),
+            boundary: Vec::new(),
+        });
+    // A boundary-carrying cursor re-reads every part at its timestamp and
+    // re-emits only the revisions whose fingerprint changed; a legacy cursor
+    // without one keeps the strict id-ordering scan.
+    let revisit_boundary = i64::from(!cursor.boundary.is_empty());
+    let query_limit = MAX_SOURCE_RECORDS
+        .checked_add(cursor.boundary.len())
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| anyhow!("OpenCode transcript query limit overflow"))?;
     let mut statement = connection.prepare(
-        "SELECT p.id, p.time_updated, m.data, p.data
+        "SELECT p.id, p.time_updated, length(m.data), length(p.data), m.data, p.data
          FROM part p JOIN message m ON m.id = p.message_id
-         WHERE p.session_id = ?1 AND (p.time_updated > ?2 OR (p.time_updated = ?2 AND p.id > ?3))
-         ORDER BY p.time_updated, p.id",
+         WHERE p.session_id = ?1
+           AND (p.time_updated > ?2 OR (p.time_updated = ?2 AND (?3 = 1 OR p.id > ?4)))
+           AND p.time_updated <= ?5
+         ORDER BY p.time_updated, p.id
+         LIMIT ?6",
     )?;
-    let rows = statement.query_map(params![session, cursor.updated, cursor.id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
+    let mut rows = statement.query(params![
+        session,
+        cursor.updated,
+        revisit_boundary,
+        cursor.id,
+        upper.updated,
+        query_limit as i64
+    ])?;
     let mut events = Vec::new();
     let mut losses = Vec::new();
-    let mut next_cursor = cursor;
-    for row in rows {
-        let (id, updated, message_raw, part_raw) = row?;
-        next_cursor = SqlCursor {
-            updated,
-            id: id.clone(),
-        };
+    let mut source_bytes = 0_usize;
+    let mut checked_events = 0_usize;
+    let mut event_bytes = 0_usize;
+    let mut records = 0_usize;
+    while let Some(row) = rows.next()? {
+        records += 1;
+        if records > MAX_SOURCE_RECORDS {
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+            ));
+        }
+        let updated = row.get::<_, i64>(1)?;
+        let message_len = row.get::<_, usize>(2)?;
+        let part_len = row.get::<_, usize>(3)?;
+        enforce_parse_bounds(
+            &events,
+            &mut checked_events,
+            &mut event_bytes,
+            &mut source_bytes,
+            message_len.saturating_add(part_len),
+        )?;
+        let id = row.get::<_, String>(0)?;
+        let message_raw = row.get::<_, String>(4)?;
+        let part_raw = row.get::<_, String>(5)?;
+        let revision = opencode_revision(&id, &part_raw);
+        if updated == cursor.updated
+            && boundary_acknowledges(&cursor.boundary, &cursor.id, &revision)
+        {
+            continue;
+        }
+        if updated == upper.updated && !boundary_acknowledges(&upper.boundary, &upper.id, &revision)
+        {
+            continue;
+        }
         let Ok(message) = serde_json::from_str::<Value>(&message_raw) else {
             losses.push(format!("malformed OpenCode message for part {id}"));
             continue;
@@ -2053,7 +3861,19 @@ fn export_opencode(
             continue;
         };
         parse_opencode(&message, &part, session, &id, &mut events, &mut losses);
+        enforce_parse_bounds(
+            &events,
+            &mut checked_events,
+            &mut event_bytes,
+            &mut source_bytes,
+            0,
+        )?;
     }
+    let next_cursor = if final_cursor.is_some() {
+        upper
+    } else {
+        opencode_cursor(&connection, session)?
+    };
     Ok(ExportedTranscript {
         native_session_id: session.to_string(),
         source_cursor: Some(serde_json::to_string(&next_cursor)?),
@@ -2062,6 +3882,7 @@ fn export_opencode(
     })
 }
 
+#[cfg(test)]
 fn export_crush(
     home: &Path,
     cwd: &Path,
@@ -2069,40 +3890,193 @@ fn export_crush(
     session: &str,
     source_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
+    export_crush_range(home, cwd, session_dir, session, source_cursor, None)
+}
+
+fn crush_revision(id: &str, role: &str, parts: &str, is_summary: i64) -> RecordRevision {
+    let seed = format!("{id}\0{role}\0{is_summary}\0{parts}");
+    RecordRevision {
+        id: id.to_owned(),
+        digest: format!("{:x}", Sha256::digest(seed.as_bytes())),
+    }
+}
+
+fn crush_cursor(connection: &Connection, session: &str) -> Result<CrushCursor> {
+    crush_cursor_inner(
+        connection,
+        session,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn crush_cursor_inner(
+    connection: &Connection,
+    session: &str,
+    #[cfg(test)] after_newest: Option<&dyn Fn()>,
+) -> Result<CrushCursor> {
+    // Exports already hold a snapshot; a standalone baseline needs the same
+    // protection across its timestamp and revision queries.
+    let _snapshot = if connection.is_autocommit() {
+        Some(connection.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let newest = connection
+        .query_row(
+            "SELECT updated_at, id FROM messages WHERE session_id = ?1 \
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+            [session],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((updated, id)) = newest else {
+        return Ok(CrushCursor::default());
+    };
+    #[cfg(test)]
+    if let Some(after_newest) = after_newest {
+        after_newest();
+    }
+    let mut statement = connection.prepare(
+        "SELECT id, role, parts, is_summary_message FROM messages \
+         WHERE session_id = ?1 AND updated_at = ?2 ORDER BY id LIMIT ?3",
+    )?;
+    let revisions = statement
+        .query_map(
+            params![session, updated, (MAX_SOURCE_RECORDS + 1) as i64],
+            |row| {
+                let id = row.get::<_, String>(0)?;
+                let role = row.get::<_, String>(1)?;
+                let parts = row.get::<_, String>(2)?;
+                let summary = row.get::<_, i64>(3)?;
+                Ok(crush_revision(&id, &role, &parts, summary))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    if revisions.len() > MAX_SOURCE_RECORDS {
+        return Err(anyhow!(
+            "Crush cursor boundary exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+        ));
+    }
+    Ok(CrushCursor {
+        updated,
+        id,
+        boundary: revisions,
+    })
+}
+
+fn crush_revision_is_known(cursor: &CrushCursor, revision: &RecordRevision) -> bool {
+    boundary_acknowledges(&cursor.boundary, &cursor.id, revision)
+}
+
+fn crush_revision_is_within(cursor: &CrushCursor, revision: &RecordRevision) -> bool {
+    boundary_acknowledges(&cursor.boundary, &cursor.id, revision)
+}
+
+fn export_crush_range(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    source_cursor: Option<&str>,
+    final_cursor: Option<&str>,
+) -> Result<ExportedTranscript> {
+    export_crush_range_inner(
+        home,
+        cwd,
+        session_dir,
+        session,
+        source_cursor,
+        final_cursor,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn export_crush_range_inner(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    source_cursor: Option<&str>,
+    final_cursor: Option<&str>,
+    #[cfg(test)] after_rows: Option<&dyn Fn()>,
+) -> Result<ExportedTranscript> {
     let db = crush_db(home, cwd, session_dir);
     let connection = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("opening Crush session database {} read-only", db.display()))?;
+    // The cursor must acknowledge only revisions visible to the event query,
+    // even if the native WAL writer commits before that cursor is collected.
+    let _snapshot = connection.unchecked_transaction()?;
     let cursor = source_cursor
-        .and_then(|raw| serde_json::from_str::<SqlCursor>(raw).ok())
+        .and_then(|raw| serde_json::from_str::<CrushCursor>(raw).ok())
         .unwrap_or_default();
+    let upper = final_cursor
+        .map(serde_json::from_str::<CrushCursor>)
+        .transpose()
+        .context("invalid native transcript final Crush cursor")?
+        .unwrap_or(CrushCursor {
+            updated: i64::MAX,
+            id: "\u{10ffff}".to_string(),
+            boundary: Vec::new(),
+        });
+    let revisit_boundary = i64::from(!cursor.boundary.is_empty());
+    let query_limit = MAX_SOURCE_RECORDS
+        .checked_add(cursor.boundary.len())
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| anyhow!("Crush transcript query limit overflow"))?;
     let mut statement = connection.prepare(
-        "SELECT id, role, parts, updated_at, is_summary_message \
+        "SELECT id, role, length(parts), parts, updated_at, is_summary_message \
          FROM messages \
          WHERE session_id = ?1 \
-           AND (updated_at > ?2 OR (updated_at = ?2 AND id > ?3)) \
-         ORDER BY updated_at, id",
+           AND (updated_at > ?2 OR (updated_at = ?2 AND (?3 = 1 OR id > ?4))) \
+           AND updated_at <= ?5 \
+         ORDER BY updated_at, id LIMIT ?6",
     )?;
-    let rows = statement.query_map(params![session, cursor.updated, cursor.id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
+    let mut rows = statement.query(params![
+        session,
+        cursor.updated,
+        revisit_boundary,
+        cursor.id,
+        upper.updated,
+        query_limit as i64
+    ])?;
     let mut events = Vec::new();
     let mut losses = Vec::new();
-    let mut next_cursor = cursor;
-    for row in rows {
-        let (id, role, parts_raw, updated, is_summary) = row?;
-        next_cursor = SqlCursor {
-            updated,
-            id: id.clone(),
-        };
+    let mut source_bytes = 0_usize;
+    let mut checked_events = 0_usize;
+    let mut event_bytes = 0_usize;
+    let mut records = 0_usize;
+    while let Some(row) = rows.next()? {
+        records += 1;
+        if records > MAX_SOURCE_RECORDS {
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+            ));
+        }
+        let parts_len = row.get::<_, usize>(2)?;
+        enforce_parse_bounds(
+            &events,
+            &mut checked_events,
+            &mut event_bytes,
+            &mut source_bytes,
+            parts_len,
+        )?;
+        let id = row.get::<_, String>(0)?;
+        let role = row.get::<_, String>(1)?;
+        let parts_raw = row.get::<_, String>(3)?;
+        let updated = row.get::<_, i64>(4)?;
+        let is_summary = row.get::<_, i64>(5)?;
+        let revision = crush_revision(&id, &role, &parts_raw, is_summary);
+        if updated == cursor.updated && crush_revision_is_known(&cursor, &revision) {
+            continue;
+        }
+        if updated == upper.updated && !crush_revision_is_within(&upper, &revision) {
+            continue;
+        }
         let Ok(parts) = serde_json::from_str::<Value>(&parts_raw) else {
             losses.push(format!("malformed Crush message parts for {id}"));
             continue;
@@ -2120,7 +4094,23 @@ fn export_crush(
             &mut events,
             &mut losses,
         );
+        enforce_parse_bounds(
+            &events,
+            &mut checked_events,
+            &mut event_bytes,
+            &mut source_bytes,
+            0,
+        )?;
     }
+    #[cfg(test)]
+    if let Some(after_rows) = after_rows {
+        after_rows();
+    }
+    let next_cursor = if final_cursor.is_some() {
+        upper
+    } else {
+        crush_cursor(&connection, session)?
+    };
     Ok(ExportedTranscript {
         native_session_id: session.to_string(),
         source_cursor: Some(serde_json::to_string(&next_cursor)?),
@@ -2250,6 +4240,8 @@ fn parse_opencode(
         }
         "tool" => {
             let name = first_string(part, &["tool", "name"]).unwrap_or("tool");
+            // https://github.com/anomalyco/opencode/blob/c63a93995f1e5c28dd73cc032dcb224780f208ff/packages/schema/src/v1/session.ts#L315-L322
+            let call_id = first_string(part, &["callID"]);
             let state = part.get("state").unwrap_or(&Value::Null);
             let input = state.get("input").map(compact_json).unwrap_or_default();
             push_event(
@@ -2262,13 +4254,21 @@ fn parse_opencode(
                 Some("assistant"),
                 &format!("{name}: {input}"),
                 None,
-                json!({"tool": name}),
+                with_tool_use_id(json!({"tool": name}), call_id),
             );
-            if let Some(output) = state
-                .get("output")
-                .map(value_text)
-                .filter(|value| !value.is_empty())
-            {
+            let status = state.get("status").and_then(Value::as_str);
+            // V1 terminal failures store their visible result in `error`, not
+            // `output`; only that state's string field is conversation text.
+            // https://github.com/anomalyco/opencode/blob/c63a93995f1e5c28dd73cc032dcb224780f208ff/packages/schema/src/v1/session.ts#L277-L302
+            let output = if status == Some("error") {
+                state
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                state.get("output").map(value_text)
+            };
+            if let Some(output) = output.filter(|value| !value.is_empty()) {
                 push_event(
                     events,
                     AgentKind::OpenCode,
@@ -2279,7 +4279,14 @@ fn parse_opencode(
                     Some("tool"),
                     &output,
                     None,
-                    json!({"status": state.get("status").and_then(Value::as_str)}),
+                    with_tool_use_id(
+                        if status == Some("error") {
+                            json!({"status": status, "is_error": true})
+                        } else {
+                            json!({"status": status})
+                        },
+                        call_id,
+                    ),
                 );
             }
         }
@@ -2319,9 +4326,15 @@ fn push_event(
     if content.trim().is_empty() {
         return;
     }
-    let content = truncate_utf8(content, MAX_EVENT_BYTES);
+    // The id keeps the plain byte cut so an event read before this change
+    // replays with the same id; only the stored text drops a cut token.
+    let identity = truncate_utf8(content, MAX_EVENT_BYTES);
+    let content = truncate_utf8_whole_tokens(content, MAX_EVENT_BYTES);
+    if content.trim().is_empty() {
+        return;
+    }
     let seed = format!(
-        "{}\0{session}\0{record_id}\0{block}\0{}\0{content}",
+        "{}\0{session}\0{record_id}\0{block}\0{}\0{identity}",
         agent.as_str(),
         kind.as_str()
     );
@@ -2358,11 +4371,41 @@ fn locate_session_file(
         let exact = root.join(format!("{id}.db"));
         return Ok(session_path_matches(harness, &exact, id, cwd)?.then_some(exact));
     }
+    if harness == ManagedHarness::Copilot {
+        // The session directory is named by its UUID, so no scan is needed;
+        // the header still has to name this checkout.
+        if Uuid::parse_str(id).is_err() {
+            return Ok(None);
+        }
+        let exact = root.join(id).join("events.jsonl");
+        return Ok(session_path_matches(harness, &exact, id, cwd)?.then_some(exact));
+    }
+    if harness == ManagedHarness::Gemini && Uuid::parse_str(id).is_err() {
+        return Ok(None);
+    }
     if harness == ManagedHarness::Claude {
-        let encoded = cwd.to_string_lossy().replace('/', "-");
-        let exact = root.join(encoded).join(format!("{id}.jsonl"));
-        if exact.is_file() {
+        // The project folder is the cwd with every character outside
+        // `[A-Za-z0-9]` turned into `-` (#1167). A name that does not derive
+        // from the cwd (a shortened long path) is found by probing each
+        // folder for the exact file, before the bounded scan below, which a
+        // large store can exhaust before reaching the transcript.
+        let exact = root
+            .join(claude_project_dir_name(cwd))
+            .join(format!("{id}.jsonl"));
+        if session_path_matches(harness, &exact, id, cwd)? {
             return Ok(Some(exact));
+        }
+        if let Ok(buckets) = fs::read_dir(root) {
+            for bucket in buckets.take(MAX_SCAN_FILES) {
+                let bucket = bucket?;
+                if !bucket.file_type()?.is_dir() {
+                    continue;
+                }
+                let candidate = bucket.path().join(format!("{id}.jsonl"));
+                if session_path_matches(harness, &candidate, id, cwd)? {
+                    return Ok(Some(candidate));
+                }
+            }
         }
     }
     if harness == ManagedHarness::Kimi {
@@ -2437,14 +4480,80 @@ fn locate_session_file(
         }
         return Ok(None);
     }
-    let mut files = collect_session_files(harness, home, session_dir)?;
-    files.sort_by_key(|path| temporary_transcript(path));
-    for path in files.into_iter().take(2_000) {
+    let files = collect_session_files(harness, home, session_dir)?;
+    for path in lookup_candidates(files, id) {
         if session_path_matches(harness, &path, id, cwd)? {
             return Ok(Some(path));
         }
     }
     Ok(None)
+}
+
+/// The transcripts a session lookup reads, in the order it reads them, up to a
+/// fixed number. A store can hold more than that, and the directory walk lists
+/// them in no useful order, so the order decides which sessions can be found.
+/// Codex, Pi, OMP and Grok put the session id in the transcript's file or
+/// directory name, so a transcript that names it comes first. Within each
+/// group temporary copies go last; naming ranks above that because OMP can
+/// leave a session only as an atomic-write temp, which a store-wide
+/// temporary-last rule would push past the cap. The rest follow newest
+/// first, as discovery and listing do.
+fn lookup_candidates(mut files: Vec<PathBuf>, id: &str) -> Vec<PathBuf> {
+    files.sort_by_cached_key(|path| {
+        (
+            !names_session(path, id),
+            temporary_transcript(path),
+            Reverse(modified(path)),
+            path.clone(),
+        )
+    });
+    files.truncate(2_000);
+    files
+}
+
+fn names_session(path: &Path, id: &str) -> bool {
+    path.components()
+        .any(|component| component.as_os_str().to_string_lossy().contains(id))
+}
+
+/// The folder Claude Code keeps a project's transcripts in.
+///
+/// Claude replaces each non-ASCII-alphanumeric UTF-16 code unit with `-`.
+/// Names longer than 200 units are truncated and suffixed with the base-36
+/// absolute value of Claude's wrapping 31-based hash of the original cwd.
+#[must_use]
+pub fn claude_project_dir_name(cwd: &Path) -> String {
+    let cwd = cwd.to_string_lossy();
+    let mut name = String::with_capacity(cwd.len());
+    for character in cwd.chars() {
+        if character.is_ascii_alphanumeric() {
+            name.push(character);
+        } else {
+            name.extend(std::iter::repeat_n('-', character.len_utf16()));
+        }
+    }
+
+    if name.len() <= 200 {
+        return name;
+    }
+
+    let hash = cwd.encode_utf16().fold(0_i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+    });
+    format!("{}-{}", &name[..200], base36(hash.unsigned_abs()))
+}
+
+fn base36(mut value: u32) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut reversed = Vec::with_capacity(7);
+    loop {
+        reversed.push(char::from(DIGITS[(value % 36) as usize]));
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    reversed.into_iter().rev().collect()
 }
 
 fn session_path_matches(
@@ -2461,6 +4570,14 @@ fn session_path_matches(
 }
 
 fn transcript_file(harness: ManagedHarness, path: &Path) -> bool {
+    if harness == ManagedHarness::Claude {
+        // `<id>/subagents/agent-*.jsonl` sidechains carry the parent's session
+        // id and cwd; they are part of a session, never one of their own.
+        return path.extension().is_some_and(|ext| ext == "jsonl")
+            && !path
+                .components()
+                .any(|component| component.as_os_str() == "subagents");
+    }
     if harness == ManagedHarness::Grok {
         // Only the conversation journal. `events.jsonl`, `updates.jsonl`, and
         // `rewind_points.jsonl` in the same session directory carry harness
@@ -2506,6 +4623,32 @@ fn transcript_file(harness: ManagedHarness, path: &Path) -> bool {
         // One SQLite database per conversation, named by its id.
         return path.extension().is_some_and(|ext| ext == "db");
     }
+    if harness == ManagedHarness::Copilot {
+        // `<session-state>/<uuid>/events.jsonl` only; checkpoints, files and
+        // research artifacts in the same directory are not transcripts.
+        return path.file_name().and_then(|name| name.to_str()) == Some("events.jsonl")
+            && path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| Uuid::parse_str(name).is_ok());
+    }
+    if harness == ManagedHarness::Gemini {
+        // `<tmp>/<project>/chats/session-*.jsonl` only; logs and other temp
+        // files under `<tmp>/<project>/` are not transcripts.
+        return path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("session-") && name.ends_with(".jsonl"))
+            && path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str())
+                == Some("chats");
+    }
+    if compressed_codex_rollout(harness, path) {
+        return !cursor_path(harness, path).exists();
+    }
     path.extension().is_some_and(|ext| ext == "jsonl")
         || matches!(harness, ManagedHarness::Pi | ManagedHarness::Omp) && temporary_transcript(path)
 }
@@ -2516,6 +4659,306 @@ fn temporary_transcript(path: &Path) -> bool {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.contains(".jsonl."))
+}
+
+/// Codex moves a rollout it has not written for seven days to a zstd
+/// `rollout-*.jsonl.zst` sibling, keeping its modification time, and restores
+/// the plain `.jsonl` when it reopens that session to write to it, which
+/// `codex resume` does at startup. A reader that finds both uses the plain
+/// file. The compressed copy is the same session, so it is located, listed and
+/// read like the plain one, and a cursor names the plain path in either form.
+/// Modeled on Codex 0.163.0: `RolloutFile::from_path` and
+/// `materialize_rollout_for_append` in
+/// <https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/rollout/src/compression.rs>
+/// and the `Resume` arm of `RolloutRecorder::new_inner` in
+/// <https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/rollout/src/recorder.rs>.
+fn compressed_codex_rollout(harness: ManagedHarness, path: &Path) -> bool {
+    harness == ManagedHarness::Codex
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl.zst"))
+}
+
+/// The path a file cursor names: the plain `.jsonl` a compressed Codex rollout
+/// is restored to, so a cursor stays valid across Codex's own conversion.
+fn cursor_path(harness: ManagedHarness, path: &Path) -> PathBuf {
+    if compressed_codex_rollout(harness, path) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Open a transcript for sequential reads, decompressing a compressed Codex
+/// rollout.
+fn open_transcript(harness: ManagedHarness, path: &Path) -> std::io::Result<Box<dyn BufRead>> {
+    transcript_reader(harness, path, open_regular_transcript(path)?)
+}
+
+/// Open `path` only when it is a regular file and still the same file once
+/// open. A transcript location is derived from a harness home and a native
+/// session id, so the caller's earlier checks race a symlink swapped in
+/// afterwards; `O_NOFOLLOW` refuses a final-component symlink, `O_NONBLOCK`
+/// keeps a FIFO swapped in from blocking the read forever, and the descriptor
+/// comparison refuses a path whose ancestor became a symlink in the meantime.
+fn open_regular_transcript(path: &Path) -> std::io::Result<File> {
+    let before = fs::symlink_metadata(path)?;
+    if !before.is_file() {
+        return Err(not_a_regular_file(path));
+    }
+    let file = open_no_follow(path)?;
+    let after = file.metadata()?;
+    if !after.is_file() {
+        return Err(not_a_regular_file(path));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return Err(not_a_regular_file(path));
+        }
+    }
+    // The descriptor's own path is the one the checks above admitted; an
+    // ancestor swapped for a symlink after them would still resolve here.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        if fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .is_ok_and(|opened| opened != path)
+        {
+            return Err(not_a_regular_file(path));
+        }
+    }
+    Ok(file)
+}
+
+fn not_a_regular_file(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("{} is not a regular file", path.display()),
+    )
+}
+
+/// `O_NOFOLLOW` refuses a final-component symlink and `O_NONBLOCK` a FIFO, the
+/// way the Antigravity transcript reader opens its own files. Reads of a
+/// regular file are unaffected.
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+/// [`open_transcript`] over a file already opened at `path`.
+fn transcript_reader(
+    harness: ManagedHarness,
+    path: &Path,
+    file: File,
+) -> std::io::Result<Box<dyn BufRead>> {
+    if compressed_codex_rollout(harness, path) {
+        return Ok(Box::new(BufReader::new(ZstdFrames::new(BufReader::new(
+            file,
+        ))?)));
+    }
+    Ok(Box::new(BufReader::new(file)))
+}
+
+/// Whether a transcript holds at least `offset` bytes of content, counted in
+/// decompressed bytes for a compressed Codex rollout, which is decoded only
+/// up to `offset` rather than trusting the frame's optional content size.
+fn transcript_reaches(harness: ManagedHarness, path: &Path, offset: u64) -> std::io::Result<bool> {
+    if compressed_codex_rollout(harness, path) {
+        let decoded = std::io::copy(
+            &mut std::io::Read::take(open_transcript(harness, path)?, offset),
+            &mut std::io::sink(),
+        )?;
+        return Ok(decoded == offset);
+    }
+    Ok(fs::metadata(path)?.len() >= offset)
+}
+
+/// Every frame of a zstd stream, in order. `StreamingDecoder` stops after one;
+/// Codex writes a single frame, but the format allows a concatenation, which
+/// `zstd -d` reads whole. A skippable frame, which Codex never writes, is
+/// reported as a decoding error.
+struct ZstdFrames<R: BufRead> {
+    decoder: Option<StreamingDecoder<TrackedSource<R>, FrameDecoder>>,
+    source_error: SourceError,
+}
+
+impl<R: BufRead> ZstdFrames<R> {
+    fn new(source: R) -> std::io::Result<Self> {
+        let source_error = SourceError::default();
+        let source = TrackedSource {
+            inner: source,
+            error: source_error.clone(),
+        };
+        let decoder = StreamingDecoder::new(source).map_err(|error| source_error.or(error))?;
+        Ok(Self {
+            decoder: Some(decoder),
+            source_error,
+        })
+    }
+}
+
+impl<R: BufRead> std::io::Read for ZstdFrames<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while let Some(decoder) = self.decoder.as_mut() {
+            let read = decoder
+                .read(buf)
+                .map_err(|error| self.source_error.or(error))?;
+            if read > 0 || buf.is_empty() {
+                return Ok(read);
+            }
+            let Some(finished) = self.decoder.take() else {
+                break;
+            };
+            let mut source = finished.into_inner();
+            if !source.fill_buf()?.is_empty() {
+                self.decoder = Some(
+                    StreamingDecoder::new(source).map_err(|error| self.source_error.or(error))?,
+                );
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// The decoder reports a failed read of its input as one of its own errors.
+/// The input's last I/O error is kept here so a file that could not be read is
+/// reported as such, and only a stream that is not valid zstd counts as damaged.
+#[derive(Clone, Default)]
+struct SourceError(std::rc::Rc<std::cell::RefCell<Option<std::io::Error>>>);
+
+impl SourceError {
+    fn record(&self, error: &std::io::Error) {
+        *self.0.borrow_mut() = Some(std::io::Error::new(error.kind(), error.to_string()));
+    }
+
+    /// The input's I/O error if the decoder failed because of one, else a
+    /// decoding error.
+    fn or(&self, error: impl std::fmt::Display) -> std::io::Error {
+        self.0
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| zstd_decode_error(error))
+    }
+}
+
+struct TrackedSource<R> {
+    inner: R,
+    error: SourceError,
+}
+
+impl<R: BufRead> std::io::Read for TrackedSource<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner
+            .read(buf)
+            .inspect_err(|error| self.error.record(error))
+    }
+}
+
+impl<R: BufRead> BufRead for TrackedSource<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner
+            .fill_buf()
+            .inspect_err(|error| self.error.record(error))
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.inner.consume(amount);
+    }
+}
+
+/// A compressed rollout whose bytes are not a zstd stream this reader decodes.
+#[derive(Debug)]
+struct ZstdDecodeError(String);
+
+impl std::fmt::Display for ZstdDecodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "invalid zstd stream: {}", self.0)
+    }
+}
+
+impl std::error::Error for ZstdDecodeError {}
+
+fn zstd_decode_error(error: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        ZstdDecodeError(error.to_string()),
+    )
+}
+
+fn is_zstd_decode_error(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ZstdDecodeError>())
+}
+
+fn read_bounded_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "native transcript metadata exceeds its byte limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "native transcript metadata exceeds its byte limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// One line read under a byte cap.
+enum CappedLine {
+    /// The reader was already at end of file.
+    Eof,
+    /// The line fits the cap and is valid UTF-8.
+    Line(String),
+    /// The line is longer than the cap, so the caller skips the record.
+    Oversized,
+}
+
+/// Read one newline-terminated line, buffering at most `cap + 1` bytes so an
+/// oversized record can be recognised without reading it.
+///
+/// `BufRead::read_line` validates UTF-8 over exactly the bytes it read, so a
+/// `Take` boundary landing inside a multi-byte character makes it fail with
+/// `InvalidData` before the caller can compare the byte count against its cap
+/// — which turns a record meant to be skipped into an error. Reading bytes and
+/// decoding only a line that fits keeps the cap decidable wherever the
+/// boundary falls, while a line within the cap is still rejected when it is
+/// not valid UTF-8. This matches the byte-safe `read_until` the transcript
+/// readers already use.
+fn read_capped_line<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Result<CappedLine> {
+    let mut bytes = Vec::new();
+    let read =
+        std::io::Read::take(reader.by_ref(), (cap + 1) as u64).read_until(b'\n', &mut bytes)?;
+    if read == 0 {
+        return Ok(CappedLine::Eof);
+    }
+    if read > cap {
+        return Ok(CappedLine::Oversized);
+    }
+    String::from_utf8(bytes).map(CappedLine::Line).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String, PathBuf)>> {
@@ -2534,13 +4977,24 @@ fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String
     if harness == ManagedHarness::Antigravity {
         return antigravity_session_header(path);
     }
-    let mut reader = BufReader::new(File::open(path)?);
-    let mut line = String::new();
+    if harness == ManagedHarness::Copilot {
+        return copilot_session_header(path);
+    }
+    // A damaged compressed rollout has no readable header, like a plain file
+    // with no parseable line; it is skipped rather than failing the store.
+    let mut reader = match open_transcript(harness, path) {
+        Ok(reader) => reader,
+        Err(error) if is_zstd_decode_error(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     for _ in 0..64 {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
+        let line = match read_capped_line(&mut reader, MAX_SESSION_HEADER_BYTES) {
+            Ok(CappedLine::Eof) => break,
+            Ok(CappedLine::Oversized) => return Ok(None),
+            Ok(CappedLine::Line(line)) => line,
+            Err(error) if is_zstd_decode_error(&error) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -2568,7 +5022,9 @@ fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String
             | ManagedHarness::Kiro
             | ManagedHarness::KiroV3
             | ManagedHarness::Grok
-            | ManagedHarness::Antigravity => (None, None),
+            | ManagedHarness::Antigravity
+            | ManagedHarness::Copilot
+            | ManagedHarness::Gemini => (None, None),
         };
         if let (Some(id), Some(cwd)) = (id, cwd) {
             return Ok(Some((id.to_string(), PathBuf::from(cwd))));
@@ -2588,12 +5044,9 @@ fn command_code_session_header(path: &Path) -> Result<Option<(String, PathBuf)>>
         return Ok(None);
     }
     let mut reader = BufReader::new(File::open(path)?);
-    let mut line = String::new();
-    let read =
-        std::io::Read::take(&mut reader, (MAX_EVENT_BYTES + 1) as u64).read_line(&mut line)?;
-    if read == 0 || read > MAX_EVENT_BYTES {
+    let CappedLine::Line(line) = read_capped_line(&mut reader, MAX_EVENT_BYTES)? else {
         return Ok(None);
-    }
+    };
     let Ok(header) = serde_json::from_str::<Value>(&line) else {
         return Ok(None);
     };
@@ -2620,6 +5073,43 @@ fn command_code_session_header(path: &Path) -> Result<Option<(String, PathBuf)>>
     Ok(Some((id.to_string(), cwd)))
 }
 
+/// Copilot CLI opens every `events.jsonl` with a `session.start` record
+/// naming the session and its working directory. Fail closed when that first
+/// record is missing, oversized, or disagrees with the directory name.
+fn copilot_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
+    let Some(dir_id) = path
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+    else {
+        return Ok(None);
+    };
+    let mut reader = BufReader::new(File::open(path)?);
+    let CappedLine::Line(line) = read_capped_line(&mut reader, MAX_EVENT_BYTES)? else {
+        return Ok(None);
+    };
+    let Ok(header) = serde_json::from_str::<Value>(&line) else {
+        return Ok(None);
+    };
+    if header.get("type").and_then(Value::as_str) != Some("session.start") {
+        return Ok(None);
+    }
+    let data = header.get("data").unwrap_or(&Value::Null);
+    let (Some(id), Some(cwd)) = (
+        data.get("sessionId").and_then(Value::as_str),
+        data.get("context")
+            .and_then(|context| context.get("cwd"))
+            .and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    let cwd = PathBuf::from(cwd);
+    if id != dir_id || Uuid::parse_str(id).is_err() || !cwd.is_absolute() {
+        return Ok(None);
+    }
+    Ok(Some((id.to_string(), cwd)))
+}
+
 fn session_header_for_cwd(
     harness: ManagedHarness,
     path: &Path,
@@ -2627,9 +5117,74 @@ fn session_header_for_cwd(
 ) -> Result<Option<(String, PathBuf)>> {
     if harness == ManagedHarness::KiroV3 {
         kiro_v3_session_header(path, cwd)
+    } else if harness == ManagedHarness::Gemini {
+        gemini_session_header_for_cwd(path, cwd)
     } else {
         session_header(harness, path)
     }
+}
+
+/// Gemini CLI opens every `chats/session-*.jsonl` with a metadata line
+/// containing `sessionId` (UUID) and `projectHash` (hex SHA-256 of the
+/// checkout path). Open with [`open_regular_transcript`] so symlinks and
+/// non-regular files are refused, and fail closed unless `projectHash` matches
+/// the exact current checkout.
+fn gemini_session_header_for_cwd(path: &Path, cwd: &Path) -> Result<Option<(String, PathBuf)>> {
+    let Ok(file) = open_regular_transcript(path) else {
+        return Ok(None);
+    };
+    let mut reader = BufReader::new(file);
+    let CappedLine::Line(line) = read_capped_line(&mut reader, MAX_EVENT_BYTES)? else {
+        return Ok(None);
+    };
+    let Ok(header) = serde_json::from_str::<Value>(&line) else {
+        return Ok(None);
+    };
+    let (Some(id), Some(project_hash)) = (
+        header.get("sessionId").and_then(Value::as_str),
+        header.get("projectHash").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    if Uuid::parse_str(id).is_err()
+        || project_hash.len() != 64
+        || !project_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Ok(None);
+    }
+    let matches_cwd = gemini_checkout_hashes(cwd)
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(project_hash));
+    if !matches_cwd {
+        return Ok(None);
+    }
+    Ok(Some((id.to_string(), cwd.to_path_buf())))
+}
+
+/// SHA-256 hex digests Gemini CLI's `getProjectHash` can produce for `cwd`
+/// (both the raw path and its canonicalized path).
+fn gemini_checkout_hashes(cwd: &Path) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push_path = |path: &Path| {
+        let raw = path.to_string_lossy();
+        let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        if !candidates.contains(&digest) {
+            candidates.push(digest);
+        }
+        #[cfg(windows)]
+        {
+            let slashed = raw.replace('\\', "/");
+            let slash_digest = format!("{:x}", Sha256::digest(slashed.as_bytes()));
+            if !candidates.contains(&slash_digest) {
+                candidates.push(slash_digest);
+            }
+        }
+    };
+    push_path(cwd);
+    if let Ok(canonical) = cwd.canonicalize() {
+        push_path(&canonical);
+    }
+    candidates
 }
 
 /// Kimi sessions are self-describing in `<session-dir>/state.json` — the wire
@@ -2644,10 +5199,11 @@ fn kimi_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
     let Some(session_dir) = path.ancestors().nth(3) else {
         return Ok(None);
     };
-    let Ok(raw) = fs::read_to_string(session_dir.join("state.json")) else {
+    let Ok(raw) = read_bounded_file(&session_dir.join("state.json"), MAX_SESSION_METADATA_BYTES)
+    else {
         return Ok(None);
     };
-    let Ok(state) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(state) = serde_json::from_slice::<Value>(&raw) else {
         return Ok(None);
     };
     let Some(id) = session_dir.file_name().and_then(|name| name.to_str()) else {
@@ -2690,10 +5246,11 @@ fn kiro_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
     if Uuid::parse_str(stem).is_err() {
         return Ok(None);
     }
-    let Ok(raw) = fs::read_to_string(path.with_extension("json")) else {
+    let Ok(raw) = read_bounded_file(&path.with_extension("json"), MAX_SESSION_METADATA_BYTES)
+    else {
         return Ok(None);
     };
-    let Ok(metadata) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(metadata) = serde_json::from_slice::<Value>(&raw) else {
         return Ok(None);
     };
     let Some(id) = metadata.get("session_id").and_then(Value::as_str) else {
@@ -2727,10 +5284,13 @@ fn kiro_v3_session_header(path: &Path, cwd: &Path) -> Result<Option<(String, Pat
     if Uuid::parse_str(uuid).is_err() {
         return Ok(None);
     }
-    let Ok(raw) = fs::read_to_string(session_dir.join("session.json")) else {
+    let Ok(raw) = read_bounded_file(
+        &session_dir.join("session.json"),
+        MAX_SESSION_METADATA_BYTES,
+    ) else {
         return Ok(None);
     };
-    let Ok(metadata) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(metadata) = serde_json::from_slice::<Value>(&raw) else {
         return Ok(None);
     };
     if metadata.get("schemaVersion").and_then(Value::as_str) != Some("1.0.0")
@@ -2760,10 +5320,13 @@ fn grok_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
     let Some(session_dir) = path.parent() else {
         return Ok(None);
     };
-    let Ok(raw) = fs::read_to_string(session_dir.join("summary.json")) else {
+    let Ok(raw) = read_bounded_file(
+        &session_dir.join("summary.json"),
+        MAX_SESSION_METADATA_BYTES,
+    ) else {
         return Ok(None);
     };
-    let Ok(summary) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(summary) = serde_json::from_slice::<Value>(&raw) else {
         return Ok(None);
     };
     let info = summary.get("info").unwrap_or(&Value::Null);
@@ -2774,6 +5337,598 @@ fn grok_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
         return Ok(None);
     };
     Ok(Some((id.to_string(), PathBuf::from(cwd))))
+}
+
+/// Antigravity's conversation store keeps every step as an undocumented
+/// protobuf blob whose step-type enum is unversioned, so assistant and tool
+/// steps are never decoded. `agy` also appends each typed prompt to
+/// `history.jsonl` beside the store, and that is the only source read here.
+///
+/// The file is shared by every conversation and workspace, so a line is kept
+/// only when both its `conversationId` and its `workspace` match the validated
+/// conversation: resuming a conversation from another directory keeps its id
+/// but records that directory. A new conversation's first prompt is written
+/// before its id exists; it is attributed only when exactly one unlabelled
+/// prompt from this workspace was typed as the conversation's `.db` appeared.
+fn export_antigravity(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    source_cursor: Option<&str>,
+) -> Result<ExportedTranscript> {
+    let db = locate_session_file(ManagedHarness::Antigravity, home, cwd, session_dir, session)?
+        .ok_or_else(|| anyhow!("native transcript for {session} was not found"))?;
+    let mut losses = Vec::new();
+    let history = session_root(ManagedHarness::Antigravity, home, session_dir)
+        .parent()
+        .map(|dir| dir.join("history.jsonl"));
+    let opened = history.and_then(|path| {
+        let file = File::open(&path).ok()?;
+        let len = file.metadata().ok()?.len();
+        Some((path, file, len))
+    });
+    let Some((history, mut file, len)) = opened else {
+        let events = antigravity_brain_prompt_events(home, session_dir, session, &mut losses);
+        if events.is_empty() {
+            losses.push(
+                "Antigravity history.jsonl and brain transcript are missing or unreadable; no user prompts were imported"
+                    .into(),
+            );
+        }
+        losses.push(ANTIGRAVITY_PROMPTS_ONLY.into());
+        return Ok(ExportedTranscript {
+            native_session_id: session.to_string(),
+            source_cursor: None,
+            events,
+            losses,
+        });
+    };
+    // `agy` could trim or rewrite its history, so the offset is trusted only
+    // while the bytes before it are unchanged.
+    let cursor = source_cursor
+        .and_then(|raw| serde_json::from_str::<FileCursor>(raw).ok())
+        .filter(|cursor| Path::new(&cursor.path) == history && cursor.offset <= len);
+    let validated = if let Some(cursor) = cursor
+        && let Some(expected) = cursor.prefix_sha256.as_deref()
+        && let Some(hasher) = hash_file_prefix(&mut file, cursor.offset)?
+        && format!("{:x}", hasher.clone().finalize()) == expected
+    {
+        Some((cursor.offset, hasher))
+    } else {
+        None
+    };
+    let (start, mut prefix_hasher) = validated.unwrap_or_else(|| (0, Sha256::new()));
+    file.seek(SeekFrom::Start(start))?;
+
+    let created = birth_millis(&db);
+    let checkout = cwd.canonicalize().ok();
+    let in_checkout = |workspace: &str| {
+        checkout.is_some() && Path::new(workspace).canonicalize().ok() == checkout
+    };
+    let mut reader = BufReader::new(file);
+    let mut offset = start;
+    let mut line = Vec::new();
+    let mut prompts: Vec<HistoryPrompt> = Vec::new();
+    let mut saw_session_prompt = false;
+    // Unlabelled prompts from this checkout that could have opened it.
+    let mut openers: Vec<HistoryPrompt> = Vec::new();
+    loop {
+        let read = match read_bounded_line(
+            &mut reader,
+            MAX_ANTIGRAVITY_HISTORY_LINE_BYTES,
+            session.as_bytes(),
+            &mut line,
+            &mut prefix_hasher,
+        )? {
+            BoundedLine::Eof | BoundedLine::Partial => break,
+            BoundedLine::Oversized { read, mentions } => {
+                offset += read;
+                if mentions {
+                    losses.push("oversized Antigravity history records were skipped".into());
+                }
+                continue;
+            }
+            BoundedLine::Line(read) => read,
+        };
+        let line_offset = offset;
+        offset += read;
+        let raw = line.strip_suffix(b"\n").unwrap_or(&line);
+        // Only a record naming this conversation can be its loss; one naming
+        // another is skipped unparsed, and an unlabelled one is a possible
+        // opening prompt, skipped silently when unusable.
+        let names_session = contains_bytes(raw, session.as_bytes());
+        if !names_session && contains_bytes(raw, b"\"conversationId\"") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+            if names_session {
+                losses.push("malformed Antigravity history records were skipped".into());
+            }
+            continue;
+        };
+        if value
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != session)
+        {
+            continue;
+        }
+        let entry = match antigravity_history_entry(&value) {
+            Ok(entry) => entry,
+            Err(loss) => {
+                if value.get("conversationId").is_some() {
+                    losses.push(loss.into());
+                }
+                continue;
+            }
+        };
+        let prompt = || HistoryPrompt {
+            offset: line_offset,
+            hash: format!("{:x}", Sha256::digest(raw)),
+            millis: entry.millis,
+            display: entry.display.to_string(),
+            metadata: json!({}),
+        };
+        match (entry.conversation, entry.kind) {
+            (Some(_), AntigravityHistoryKind::SlashCommand) => {
+                losses.push("Antigravity slash commands were intentionally excluded".into());
+            }
+            (Some(_), AntigravityHistoryKind::Shell) => {
+                losses.push("Antigravity shell commands were intentionally excluded".into());
+            }
+            (Some(_), AntigravityHistoryKind::Prompt) => {
+                saw_session_prompt = true;
+                if in_checkout(entry.workspace) {
+                    prompts.push(prompt());
+                } else {
+                    losses.push(
+                        "Antigravity prompts typed in another workspace were excluded".into(),
+                    );
+                }
+            }
+            // Without a creation time no window applies; only a read from
+            // the start can still hold the opening prompt worth reporting.
+            (None, AntigravityHistoryKind::Prompt)
+                if created.map_or(start == 0, |created| {
+                    opening_window_contains(created, entry.millis)
+                }) && in_checkout(entry.workspace) =>
+            {
+                openers.push(prompt());
+            }
+            (None, _) => {}
+        }
+    }
+    let opening = antigravity_opening_prompt(created, openers, |millis| {
+        antigravity_conversation_started_near(&db, cwd, millis)
+    });
+    match opening {
+        Ok(Some(mut opener)) => {
+            opener.metadata = json!({"attribution": "inferred"});
+            prompts.push(opener);
+            prompts.sort_by_key(|prompt| prompt.offset);
+        }
+        Ok(None) => {}
+        Err(loss) => losses.push(loss.into()),
+    }
+    let mut events = Vec::new();
+    for prompt in prompts {
+        push_event(
+            &mut events,
+            AgentKind::AntigravityCli,
+            session,
+            &format!("{}-{}", prompt.millis, prompt.hash),
+            0,
+            WorkstreamEventKind::Message,
+            Some("user"),
+            &prompt.display,
+            jiff::Timestamp::from_millisecond(prompt.millis)
+                .ok()
+                .map(|timestamp| timestamp.to_string()),
+            prompt.metadata,
+        );
+    }
+    // A prompt explicitly attributed to this conversation but typed in a
+    // different checkout is authoritative scope evidence. Falling back to
+    // the conversation-wide brain log here would re-admit the rejected text.
+    if events.is_empty() && !saw_session_prompt {
+        events.extend(antigravity_brain_prompt_events(
+            home,
+            session_dir,
+            session,
+            &mut losses,
+        ));
+    }
+    losses.push(ANTIGRAVITY_PROMPTS_ONLY.into());
+    Ok(ExportedTranscript {
+        native_session_id: session.to_string(),
+        source_cursor: Some(serde_json::to_string(&FileCursor {
+            path: history.to_string_lossy().into_owned(),
+            offset,
+            flavor: None,
+            prefix_sha256: Some(format!("{:x}", prefix_hasher.finalize())),
+        })?),
+        events,
+        losses: deduplicate_losses(losses),
+    })
+}
+
+const ANTIGRAVITY_PROMPTS_ONLY: &str = "Antigravity assistant and tool steps are not decodable; only explicit user prompts were imported";
+
+const MAX_ANTIGRAVITY_BRAIN_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ANTIGRAVITY_BRAIN_LINE_BYTES: usize = 1024 * 1024;
+
+fn antigravity_brain_prompt_events(
+    home: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    losses: &mut Vec<String>,
+) -> Vec<NewWorkstreamEvent> {
+    let session_root = session_root(ManagedHarness::Antigravity, home, session_dir);
+    let Some(root) = session_root.parent() else {
+        return Vec::new();
+    };
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let logs = root
+        .join("brain")
+        .join(session)
+        .join(".system_generated")
+        .join("logs");
+    let opened = ["transcript.jsonl", "transcript_full.jsonl"]
+        .into_iter()
+        .map(|name| logs.join(name))
+        .find_map(|candidate| open_contained_antigravity_transcript(&root, &candidate));
+    let Some(file) = opened else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let start = offset;
+        let read = match read_bounded_line(
+            &mut reader,
+            MAX_ANTIGRAVITY_BRAIN_LINE_BYTES,
+            b"USER_INPUT",
+            &mut line,
+            &mut Sha256::new(),
+        ) {
+            Ok(BoundedLine::Line(read)) => read,
+            Ok(BoundedLine::Oversized { read, mentions }) => {
+                offset += read;
+                if mentions {
+                    losses.push("oversized Antigravity brain prompt records were skipped".into());
+                }
+                continue;
+            }
+            Ok(BoundedLine::Eof | BoundedLine::Partial) => break,
+            Err(_) => {
+                losses.push("Antigravity brain transcript became unreadable".into());
+                break;
+            }
+        };
+        offset += read;
+        let raw = line.strip_suffix(b"\n").unwrap_or(&line);
+        let Some((text, step, created_at)) = antigravity_brain_prompt(raw) else {
+            continue;
+        };
+        let hash = format!("{:x}", Sha256::digest(raw));
+        let record = format!("brain-{}-{}", step.unwrap_or(start), &hash[..16]);
+        push_event(
+            &mut events,
+            AgentKind::AntigravityCli,
+            session,
+            &record,
+            0,
+            WorkstreamEventKind::Message,
+            Some("user"),
+            &text,
+            created_at,
+            json!({"source": "brain-transcript"}),
+        );
+    }
+    events
+}
+
+fn open_contained_antigravity_transcript(root: &Path, path: &Path) -> Option<File> {
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(root) || fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&canonical)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(&canonical).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_ANTIGRAVITY_BRAIN_BYTES {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let descriptor = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        if descriptor != canonical {
+            return None;
+        }
+    }
+    Some(file)
+}
+
+fn antigravity_brain_prompt(raw: &[u8]) -> Option<(String, Option<u64>, Option<String>)> {
+    if !raw
+        .windows(b"USER_INPUT".len())
+        .any(|window| window.eq_ignore_ascii_case(b"USER_INPUT"))
+    {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(raw).ok()?;
+    let step = value.as_object()?;
+    let kind = step.get("type")?.as_str()?.trim().to_ascii_uppercase();
+    if kind != "USER_INPUT" && !kind.ends_with("_USER_INPUT") {
+        return None;
+    }
+    if let Some(source) = step.get("source") {
+        let source = source.as_str()?.trim().to_ascii_uppercase();
+        if source != "USER_EXPLICIT" && !source.ends_with("_USER_EXPLICIT") {
+            return None;
+        }
+    }
+    let content = antigravity_content_text(step.get("content")?)?;
+    let text = antigravity_user_request_text(&content).trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    let index = step.get("step_index").and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    });
+    let created_at = step
+        .get("created_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| value.parse::<jiff::Timestamp>().is_ok())
+        .map(str::to_owned);
+    Some((text, index, created_at))
+}
+
+fn antigravity_content_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(part) => part.get("text").and_then(Value::as_str).map(str::to_owned),
+        Value::Array(parts) => {
+            let text: Vec<&str> = parts
+                .iter()
+                .filter_map(|part| {
+                    part.as_str()
+                        .or_else(|| part.get("text").and_then(Value::as_str))
+                })
+                .collect();
+            (!text.is_empty()).then(|| text.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+fn antigravity_user_request_text(content: &str) -> &str {
+    const OPEN: &str = "<USER_REQUEST>";
+    const CLOSE: &str = "</USER_REQUEST>";
+    let Some(start) = content.find(OPEN) else {
+        return content;
+    };
+    let inner = &content[start + OPEN.len()..];
+    inner.find(CLOSE).map_or(inner, |end| &inner[..end])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AntigravityHistoryKind {
+    Prompt,
+    SlashCommand,
+    Shell,
+}
+
+#[derive(Debug)]
+struct AntigravityHistoryEntry<'a> {
+    conversation: Option<&'a str>,
+    kind: AntigravityHistoryKind,
+    workspace: &'a str,
+    display: &'a str,
+    millis: i64,
+}
+
+/// The file carries no version field, so each record is checked field by
+/// field; unknown keys are ignored and anything else unexpected is skipped.
+fn antigravity_history_entry(value: &Value) -> Result<AntigravityHistoryEntry<'_>, &'static str> {
+    let conversation = match value.get("conversationId") {
+        None => None,
+        Some(Value::String(id)) => Some(id.as_str()),
+        Some(_) => return Err("malformed Antigravity history records were skipped"),
+    };
+    let kind = match value.get("type").map(Value::as_str) {
+        None => AntigravityHistoryKind::Prompt,
+        Some(Some("slash_command")) => AntigravityHistoryKind::SlashCommand,
+        Some(Some("shell")) => AntigravityHistoryKind::Shell,
+        Some(_) => return Err("Antigravity history records of an unknown type were skipped"),
+    };
+    let display = value
+        .get("display")
+        .and_then(Value::as_str)
+        .filter(|display| !display.trim().is_empty())
+        .ok_or("Antigravity history records without a prompt were skipped")?;
+    let millis = value
+        .get("timestamp")
+        .and_then(Value::as_i64)
+        .filter(|millis| *millis > 0)
+        .ok_or("Antigravity history records without a valid timestamp were skipped")?;
+    let workspace = value
+        .get("workspace")
+        .and_then(Value::as_str)
+        .filter(|workspace| !workspace.is_empty())
+        .ok_or("Antigravity history records without a workspace were skipped")?;
+    Ok(AntigravityHistoryEntry {
+        conversation,
+        kind,
+        workspace,
+        display,
+        millis,
+    })
+}
+
+#[derive(Debug, PartialEq)]
+struct HistoryPrompt {
+    offset: u64,
+    hash: String,
+    millis: i64,
+    display: String,
+    metadata: Value,
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn birth_millis(path: &Path) -> Option<i64> {
+    let created = fs::metadata(path)
+        .and_then(|metadata| metadata.created())
+        .ok()?;
+    i64::try_from(created.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+}
+
+fn opening_window_contains(created_millis: i64, millis: i64) -> bool {
+    u128::from(created_millis.abs_diff(millis)) <= ANTIGRAVITY_OPENING_PROMPT_WINDOW.as_millis()
+}
+
+/// Pick the unlabelled prompt that opened the conversation from `candidates`,
+/// the ones from this checkout already inside the window around the `.db`
+/// creation time. It is attributed only when it is the single candidate and
+/// no other conversation of this checkout started near it, since that one
+/// could own it just as well. The first labelled prompt is no anchor: its
+/// time depends on how long the user took to type it.
+fn antigravity_opening_prompt(
+    created_millis: Option<i64>,
+    mut candidates: Vec<HistoryPrompt>,
+    other_started_near: impl FnOnce(i64) -> bool,
+) -> Result<Option<HistoryPrompt>, &'static str> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    if created_millis.is_none() {
+        return Err(
+            "Antigravity opening prompt was not attributed: the conversation store records no creation time",
+        );
+    }
+    if candidates.len() > 1 {
+        return Err(
+            "Antigravity opening prompt was not attributed: several unlabelled prompts match the conversation start",
+        );
+    }
+    if other_started_near(candidates[0].millis) {
+        return Err(
+            "Antigravity opening prompt was not attributed: another conversation in this workspace started at the same time",
+        );
+    }
+    Ok(candidates.pop())
+}
+
+/// Whether another conversation of this checkout had its store created within
+/// the opening window of `millis`. An unreadable store counts, so doubt never
+/// attributes a prompt.
+fn antigravity_conversation_started_near(db: &Path, cwd: &Path, millis: i64) -> bool {
+    let Some(entries) = db.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return false;
+    };
+    entries.flatten().take(MAX_SCAN_FILES).any(|entry| {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            return false;
+        };
+        path != db
+            && path.extension().is_some_and(|extension| extension == "db")
+            && birth_millis(&path).is_some_and(|born| opening_window_contains(born, millis))
+            && session_path_matches(ManagedHarness::Antigravity, &path, id, cwd).unwrap_or(true)
+    })
+}
+
+enum BoundedLine {
+    Eof,
+    /// Bytes after the last newline: a record still being written.
+    Partial,
+    Line(u64),
+    /// A complete record longer than the limit, consumed without buffering;
+    /// `mentions` tells whether it contains the needle anywhere.
+    Oversized {
+        read: u64,
+        mentions: bool,
+    },
+}
+
+/// Read one newline-terminated record into `line`, buffering at most `max`
+/// bytes of it; an oversized record is only searched for `needle`. `hasher` takes every byte of a complete record and none of a
+/// partial one, so it always covers exactly the committed prefix.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max: usize,
+    needle: &[u8],
+    line: &mut Vec<u8>,
+    hasher: &mut Sha256,
+) -> std::io::Result<BoundedLine> {
+    line.clear();
+    let mut pending = hasher.clone();
+    let mut consumed = 0u64;
+    let mut oversized = false;
+    let mut mentions = false;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(if consumed == 0 {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Partial
+            });
+        }
+        let (chunk, done) = match buffer.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (&buffer[..=index], true),
+            None => (buffer, false),
+        };
+        let used = chunk.len();
+        pending.update(chunk);
+        if !oversized && line.len() + used <= max + 1 {
+            line.extend_from_slice(chunk);
+        } else {
+            // Past the limit only a tail one byte shorter than `needle` is
+            // kept, so a needle split across chunks is still found.
+            oversized = true;
+            line.extend_from_slice(chunk);
+            mentions |= contains_bytes(line, needle);
+            line.drain(..line.len().saturating_sub(needle.len().saturating_sub(1)));
+        }
+        consumed += used as u64;
+        reader.consume(used);
+        if done {
+            *hasher = pending;
+            return Ok(if oversized {
+                BoundedLine::Oversized {
+                    read: consumed,
+                    mentions,
+                }
+            } else {
+                BoundedLine::Line(consumed)
+            });
+        }
+    }
 }
 
 /// Antigravity keeps one SQLite database per conversation, named
@@ -2800,8 +5955,8 @@ fn antigravity_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> 
         return Ok(None);
     };
     let blob = connection.query_row(
-        "SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1",
-        [],
+        "SELECT data FROM trajectory_metadata_blob WHERE id = 'main' AND length(data) <= ?1 LIMIT 1",
+        params![MAX_SESSION_METADATA_BYTES as i64],
         |row| row.get::<_, Vec<u8>>(0),
     );
     let Ok(blob) = blob else {
@@ -2885,6 +6040,8 @@ fn percent_decode(value: &str) -> String {
     while index < bytes.len() {
         if bytes[index] == b'%'
             && let Some(hex) = bytes.get(index + 1..index + 3)
+            // `from_str_radix` also takes a sign: `%+5` must stay verbatim.
+            && hex.iter().all(u8::is_ascii_hexdigit)
             && let Ok(hex) = std::str::from_utf8(hex)
             && let Ok(byte) = u8::from_str_radix(hex, 16)
         {
@@ -3086,8 +6243,12 @@ fn list_crush_sessions(
         &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let mut statement = connection
-        .prepare("SELECT id, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?1")?;
+    // Sub-agent and title sessions name their session as parent; discovery
+    // skips them for the same reason.
+    let mut statement = connection.prepare(
+        "SELECT id, updated_at FROM sessions WHERE parent_session_id IS NULL \
+         ORDER BY updated_at DESC LIMIT ?1",
+    )?;
     let rows = statement.query_map([limit as i64], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
@@ -3190,20 +6351,89 @@ fn opencode_directories(cwd: &Path) -> (String, String) {
     (native, forward)
 }
 
-/// OpenCode 2.0 beta transcript adapter.
+/// OpenCode V2 transcript adapter.
 ///
-/// The beta keeps v1's database file but replaced its tables: `session_v2`
+/// V2 keeps v1's database file but replaced its tables: `session_v2`
 /// carries sessions, `session_message` carries typed messages. Shapes below
-/// were verified against beta-18999: user `{text, files}`, assistant
+/// were originally verified against beta-18999: user `{text, files}`, assistant
 /// `content[]` with `text` / `tool` / `reasoning` parts. Reasoning content
 /// is encrypted and excluded like v1's hidden reasoning; anything else
 /// unrecognized becomes a bounded loss, never a guess — the beta schema is
 /// still changing.
+#[cfg(test)]
 fn export_opencode2(
     home: &Path,
     session_dir: Option<&Path>,
     session: &str,
     source_cursor: Option<&str>,
+) -> Result<ExportedTranscript> {
+    export_opencode2_range(home, session_dir, session, source_cursor, None)
+}
+
+/// Fingerprint one OpenCode 2 message so a same-millisecond in-place revision is
+/// distinguishable from the record the cursor already acknowledged.
+fn opencode2_revision(id: &str, message_type: &str, data: &str) -> RecordRevision {
+    let seed = format!("{id}\0{message_type}\0{data}");
+    RecordRevision {
+        id: id.to_owned(),
+        digest: format!("{:x}", Sha256::digest(seed.as_bytes())),
+    }
+}
+
+/// Capture OpenCode 2's end-of-session cursor, fingerprinting every message
+/// sharing the newest `time_updated`. Pins one read snapshot when the caller
+/// holds none.
+fn opencode2_cursor(connection: &Connection, session: &str) -> Result<SqlCursor> {
+    let _snapshot = if connection.is_autocommit() {
+        Some(connection.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let newest = connection
+        .query_row(
+            "SELECT time_updated, id FROM session_message WHERE session_id = ?1 \
+             ORDER BY time_updated DESC, id DESC LIMIT 1",
+            [session],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((updated, id)) = newest else {
+        return Ok(SqlCursor::default());
+    };
+    let mut statement = connection.prepare(
+        "SELECT id, type, data FROM session_message \
+         WHERE session_id = ?1 AND time_updated = ?2 ORDER BY id LIMIT ?3",
+    )?;
+    let boundary = statement
+        .query_map(
+            params![session, updated, (MAX_SOURCE_RECORDS + 1) as i64],
+            |row| {
+                Ok(opencode2_revision(
+                    &row.get::<_, String>(0)?,
+                    &row.get::<_, String>(1)?,
+                    &row.get::<_, String>(2)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    if boundary.len() > MAX_SOURCE_RECORDS {
+        return Err(anyhow!(
+            "OpenCode cursor boundary exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+        ));
+    }
+    Ok(SqlCursor {
+        updated,
+        id,
+        boundary,
+    })
+}
+
+fn export_opencode2_range(
+    home: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    source_cursor: Option<&str>,
+    final_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
     let db = opencode_db(home, session_dir);
     let connection = Connection::open_with_flags(
@@ -3216,37 +6446,97 @@ fn export_opencode2(
             db.display()
         )
     })?;
+    // The event query and the recomputed cursor must share one snapshot so a
+    // native WAL commit between them cannot advance the cursor past unseen rows.
+    let _snapshot = connection.unchecked_transaction()?;
     let cursor = source_cursor
         .and_then(|raw| serde_json::from_str::<SqlCursor>(raw).ok())
         .unwrap_or_default();
+    let upper = final_cursor
+        .map(serde_json::from_str::<SqlCursor>)
+        .transpose()
+        .context("invalid native transcript final SQL cursor")?
+        .unwrap_or(SqlCursor {
+            updated: i64::MAX,
+            id: "\u{10ffff}".to_string(),
+            boundary: Vec::new(),
+        });
+    // A boundary-carrying cursor re-reads every message at its timestamp and
+    // re-emits only the revisions whose fingerprint changed; a legacy cursor
+    // without one keeps the strict id-ordering scan.
+    let revisit_boundary = i64::from(!cursor.boundary.is_empty());
+    let query_limit = MAX_SOURCE_RECORDS
+        .checked_add(cursor.boundary.len())
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| anyhow!("OpenCode transcript query limit overflow"))?;
     let mut statement = connection.prepare(
-        "SELECT id, time_updated, type, data FROM session_message \
-         WHERE session_id = ?1 AND (time_updated > ?2 OR (time_updated = ?2 AND id > ?3)) \
-         ORDER BY time_updated, id",
+        "SELECT id, time_updated, type, length(data), data FROM session_message \
+         WHERE session_id = ?1 \
+           AND (time_updated > ?2 OR (time_updated = ?2 AND (?3 = 1 OR id > ?4))) \
+           AND time_updated <= ?5 \
+         ORDER BY time_updated, id LIMIT ?6",
     )?;
-    let rows = statement.query_map(params![session, cursor.updated, cursor.id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
+    let mut rows = statement.query(params![
+        session,
+        cursor.updated,
+        revisit_boundary,
+        cursor.id,
+        upper.updated,
+        query_limit as i64
+    ])?;
     let mut events = Vec::new();
     let mut losses = Vec::new();
-    let mut next_cursor = cursor;
-    for row in rows {
-        let (id, updated, message_type, data_raw) = row?;
-        next_cursor = SqlCursor {
-            updated,
-            id: id.clone(),
-        };
+    let mut source_bytes = 0_usize;
+    let mut checked_events = 0_usize;
+    let mut event_bytes = 0_usize;
+    let mut records = 0_usize;
+    while let Some(row) = rows.next()? {
+        records += 1;
+        if records > MAX_SOURCE_RECORDS {
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+            ));
+        }
+        let data_len = row.get::<_, usize>(3)?;
+        enforce_parse_bounds(
+            &events,
+            &mut checked_events,
+            &mut event_bytes,
+            &mut source_bytes,
+            data_len,
+        )?;
+        let id = row.get::<_, String>(0)?;
+        let updated = row.get::<_, i64>(1)?;
+        let message_type = row.get::<_, String>(2)?;
+        let data_raw = row.get::<_, String>(4)?;
+        let revision = opencode2_revision(&id, &message_type, &data_raw);
+        if updated == cursor.updated
+            && boundary_acknowledges(&cursor.boundary, &cursor.id, &revision)
+        {
+            continue;
+        }
+        if updated == upper.updated && !boundary_acknowledges(&upper.boundary, &upper.id, &revision)
+        {
+            continue;
+        }
         let Ok(data) = serde_json::from_str::<Value>(&data_raw) else {
             losses.push(format!("malformed OpenCode 2 message {id}"));
             continue;
         };
         parse_opencode2(&message_type, &data, session, &id, &mut events, &mut losses);
+        enforce_parse_bounds(
+            &events,
+            &mut checked_events,
+            &mut event_bytes,
+            &mut source_bytes,
+            0,
+        )?;
     }
+    let next_cursor = if final_cursor.is_some() {
+        upper
+    } else {
+        opencode2_cursor(&connection, session)?
+    };
     Ok(ExportedTranscript {
         native_session_id: session.to_string(),
         source_cursor: Some(serde_json::to_string(&next_cursor)?),
@@ -3329,33 +6619,25 @@ fn parse_opencode2(
                             .get("status")
                             .and_then(Value::as_str)
                             .unwrap_or("completed");
-                        if status == "completed" {
-                            let output = state
-                                .get("content")
-                                .and_then(Value::as_array)
-                                .map(|contents| {
-                                    contents
-                                        .iter()
-                                        .filter_map(|item| item.get("text").and_then(Value::as_str))
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
-                                .unwrap_or_default();
-                            if !output.trim().is_empty() {
-                                push_event(
-                                    events,
-                                    AgentKind::OpenCode,
-                                    session,
-                                    id,
-                                    block + 1,
-                                    WorkstreamEventKind::ToolResult,
-                                    Some("tool"),
-                                    &output,
-                                    None,
-                                    json!({"status": status}),
-                                );
-                            }
-                        } else {
+                        if let Some(output) = opencode2_tool_result_text(state, status) {
+                            let metadata = if status == "error" {
+                                json!({"status": status, "is_error": true})
+                            } else {
+                                json!({"status": status})
+                            };
+                            push_event(
+                                events,
+                                AgentKind::OpenCode,
+                                session,
+                                id,
+                                block + 1,
+                                WorkstreamEventKind::ToolResult,
+                                Some("tool"),
+                                &output,
+                                None,
+                                metadata,
+                            );
+                        } else if status != "completed" {
                             losses
                                 .push(format!("OpenCode 2 tool {name} ended with status {status}"));
                         }
@@ -3369,8 +6651,94 @@ fn parse_opencode2(
                 }
             }
         }
+        "compaction" => {
+            let status = data
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");
+            let body = match status {
+                "completed" => summary.to_owned(),
+                "failed" if !summary.trim().is_empty() => summary.to_owned(),
+                "failed" => match data.get("error") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(obj) => obj
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    None => String::new(),
+                },
+                _ => String::new(),
+            };
+            if body.trim().is_empty() {
+                if status != "completed" {
+                    losses.push(format!("OpenCode 2 compaction ended with status {status}"));
+                }
+            } else {
+                push_event(
+                    events,
+                    AgentKind::OpenCode,
+                    session,
+                    id,
+                    0,
+                    WorkstreamEventKind::Compaction,
+                    Some("assistant"),
+                    &body,
+                    None,
+                    json!({"status": status}),
+                );
+            }
+        }
         // System catalog notices and similar non-conversation records.
         _ => {}
+    }
+}
+
+/// Visible text of an OpenCode 2 tool part's `state.content` array.
+fn opencode2_tool_content_text(state: &Value) -> String {
+    state
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|contents| {
+            contents
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// Terminal result text for an OpenCode 2 tool part.
+///
+/// Completed tools store output in `state.content[].text` (current
+/// `ToolStateCompleted` in OpenCode `packages/schema/src/session-message.ts`).
+/// Failed tools store it in `state.error` as a string (older `message-v2.ts`)
+/// or `{ message }` (`Session.StructuredError`), with optional `content`.
+/// In-progress statuses return `None` so the caller can record a loss.
+fn opencode2_tool_result_text(state: &Value, status: &str) -> Option<String> {
+    match status {
+        "completed" => {
+            let output = opencode2_tool_content_text(state);
+            (!output.trim().is_empty()).then_some(output)
+        }
+        "error" => {
+            let content = opencode2_tool_content_text(state);
+            if !content.trim().is_empty() {
+                return Some(content);
+            }
+            match state.get("error") {
+                Some(Value::String(text)) => (!text.trim().is_empty()).then(|| text.clone()),
+                Some(obj) => obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|text| !text.trim().is_empty()),
+                None => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -3487,6 +6855,8 @@ fn session_root(harness: ManagedHarness, home: &Path, override_dir: Option<&Path
         ManagedHarness::KiroV3 => home.join(".kiro/sessions"),
         ManagedHarness::Grok => home.join(".grok/sessions"),
         ManagedHarness::Antigravity => home.join(".gemini/antigravity-cli/conversations"),
+        ManagedHarness::Copilot => home.join(".copilot/session-state"),
+        ManagedHarness::Gemini => home.join(".gemini/tmp"),
     }
 }
 
@@ -3604,6 +6974,16 @@ fn value_text(value: &Value) -> String {
     }
 }
 
+/// Record the native id pairing a tool call with its result, so a transcript
+/// import can apply one capture decision to both halves (`backfill`, the
+/// `ai-memory run` ledger).
+fn with_tool_use_id(mut metadata: Value, id: Option<&str>) -> Value {
+    if let (Some(id), Some(object)) = (id, metadata.as_object_mut()) {
+        object.insert("tool_use_id".into(), Value::String(id.to_owned()));
+    }
+    metadata
+}
+
 fn compact_json(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
@@ -3619,18 +6999,49 @@ fn truncate_utf8(value: &str, max: usize) -> &str {
     &value[..end]
 }
 
+/// [`truncate_utf8`] that also drops a token the cut lands inside.
+///
+/// This cut runs before the sanitizer, which only sees the text later in the
+/// hook. A credential whose tail is cut off can fall below every pattern's
+/// minimum length (`sk-` needs 16 characters after the prefix) and survive
+/// as a verbatim prefix; when an earlier secret is then redacted to a short
+/// marker, that prefix can move inside the later caps. So when the cut falls
+/// inside a run of credential characters, the whole run goes. A record that
+/// is one unbroken run longer than the cap keeps nothing.
+fn truncate_utf8_whole_tokens(value: &str, max: usize) -> &str {
+    let cut = truncate_utf8(value, max);
+    let rest = &value[cut.len()..];
+    let splits_token = rest.chars().next().is_some_and(is_credential_char)
+        && cut.chars().next_back().is_some_and(is_credential_char);
+    if !splits_token {
+        return cut;
+    }
+    match cut
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_credential_char(*c))
+    {
+        Some((at, c)) => &cut[..at + c.len_utf8()],
+        None => "",
+    }
+}
+
+/// Characters a credential the sanitizer recognizes can contain: key bodies,
+/// base64 and JWT segments, and percent-encoding.
+fn is_credential_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=' | '%')
+}
+
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
 fn valid_native_session_id(value: &str) -> bool {
-    !value.trim().is_empty()
-        && value.len() <= MAX_NATIVE_SESSION_ID_BYTES
+    NativeSessionIdentity::parse(value, &Sanitizer::builtin()).is_ok()
         && !value.starts_with('-')
         && value != "."
         && value != ".."
         && !value.contains(['/', '\\'])
-        && !value.chars().any(char::is_control)
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -3653,6 +7064,127 @@ fn deduplicate_losses(losses: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transcript location is derived from a harness home and a native
+    /// session id, so the file itself can be a symlink planted after the
+    /// caller's checks. A directory is refused on every platform; the real
+    /// file still opens.
+    #[test]
+    fn a_non_regular_transcript_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("session.jsonl");
+        std::fs::write(&real, b"{\"type\":\"user\"}\n").unwrap();
+        assert!(
+            open_regular_transcript(&real).is_ok(),
+            "the file a session names still opens"
+        );
+        let error =
+            open_regular_transcript(dir.path()).expect_err("a directory is not a transcript");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
+
+    /// A symlink, a dangling link and a link reached through `open_transcript`
+    /// are refused. Unix-only, like the Antigravity reader's own symlink tests:
+    /// Windows needs a privilege to create the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_transcript_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("session.jsonl");
+        std::fs::write(&real, b"{\"type\":\"user\"}\n").unwrap();
+
+        let link = dir.path().join("link.jsonl");
+        symlink(&real, &link).unwrap();
+        let error = open_regular_transcript(&link).expect_err("a symlink must be refused");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(
+            open_transcript(ManagedHarness::Codex, &link).is_err(),
+            "the refusal holds through open_transcript"
+        );
+
+        let dangling = dir.path().join("dangling.jsonl");
+        symlink(dir.path().join("missing.jsonl"), &dangling).unwrap();
+        assert!(open_regular_transcript(&dangling).is_err());
+    }
+
+    #[test]
+    fn the_event_cut_drops_a_token_it_lands_inside() {
+        // (input, max, kept)
+        let cases = [
+            ("short", 64, "short"),
+            ("alpha beta", 7, "alpha "),
+            ("alpha beta", 6, "alpha "),
+            ("alpha beta", 5, "alpha"),
+            ("key=sk-ABCDEFGH tail", 10, ""),
+            ("note: key=sk-ABCDEFGH", 15, "note: "),
+            ("\"sk-ABC\",\"sk-DEF\"", 12, "\"sk-ABC\",\""),
+            ("é sk-ABCDEF", 6, "é "),
+            ("unbrokenrun", 4, ""),
+        ];
+        for (input, max, kept) in cases {
+            assert_eq!(
+                truncate_utf8_whole_tokens(input, max),
+                kept,
+                "{input:?} at {max}"
+            );
+        }
+    }
+
+    /// The audit construction: a long fake key fills the event up to the
+    /// 128 KiB cut, and a second fake key straddles it. The plain byte cut
+    /// left `sk-` plus 15 characters, below the `sk-` rule's 16; the sanitizer
+    /// then shrinks the first key to a marker, and the fragment fit inside
+    /// the hook's 64 KiB and the store's 16 KiB caps verbatim.
+    #[test]
+    fn a_key_straddling_the_event_cut_never_reaches_storage_as_a_fragment() {
+        let content = format!(
+            "sk-{} sk-{}",
+            "A".repeat(MAX_EVENT_BYTES - 22),
+            "B".repeat(40)
+        );
+        let mut events = Vec::new();
+        push_event(
+            &mut events,
+            AgentKind::ClaudeCode,
+            "session",
+            "record",
+            0,
+            WorkstreamEventKind::Annotation,
+            Some("user"),
+            &content,
+            None,
+            json!({}),
+        );
+        let [event] = events.as_slice() else {
+            panic!("one event expected, got {}", events.len());
+        };
+        // The hook (scrub, then 64 KiB) and the store (scrub, then 16 KiB).
+        let sanitizer = ai_memory_core::Sanitizer::default();
+        let hooked =
+            ai_memory_core::truncate_utf8_bytes(&sanitizer.scrub(&event.content), 64 * 1024);
+        let stored = ai_memory_core::truncate_utf8_bytes(&sanitizer.scrub(&hooked), 16 * 1024);
+        assert!(
+            !stored.contains("sk-AAAA"),
+            "the full key is redacted: {stored}"
+        );
+        assert!(
+            !stored.contains("BBB"),
+            "a key fragment reached storage: {stored}"
+        );
+        // The id still comes from the plain byte cut, so an event read
+        // before this change replays under the same id.
+        let seed = format!(
+            "{}\0session\0record\00\0{}\0{}",
+            AgentKind::ClaudeCode.as_str(),
+            WorkstreamEventKind::Annotation.as_str(),
+            truncate_utf8(&content, MAX_EVENT_BYTES)
+        );
+        assert_eq!(
+            event.event_id,
+            format!("native:{:x}", Sha256::digest(seed.as_bytes()))
+        );
+    }
 
     #[test]
     fn checkout_path_comparison_fails_closed_when_canonicalization_fails() {
@@ -3712,8 +7244,9 @@ mod tests {
                         json!({"type":"session","id":"other-id","cwd":other})
                     ),
                     // Kimi's header lives in state.json and Grok's in
-                    // summary.json, not the journal; covered by their own
-                    // discovery tests.
+                    // summary.json, not the journal; Copilot's journal must
+                    // sit in a UUID-named directory. All are covered by their
+                    // own discovery tests.
                     ManagedHarness::OpenCode
                     | ManagedHarness::OpenCode2
                     | ManagedHarness::Crush
@@ -3722,7 +7255,9 @@ mod tests {
                     | ManagedHarness::Kiro
                     | ManagedHarness::KiroV3
                     | ManagedHarness::Grok
-                    | ManagedHarness::Antigravity => {
+                    | ManagedHarness::Antigravity
+                    | ManagedHarness::Copilot
+                    | ManagedHarness::Gemini => {
                         unreachable!()
                     }
                 },
@@ -3944,6 +7479,943 @@ mod tests {
         assert_eq!(second.events.len(), 1);
         assert_eq!(second.events[0].content, "visible alternate branch");
         assert_eq!(second.events[0].metadata["parent_id"], "u1");
+    }
+
+    #[tokio::test]
+    async fn persisted_baseline_exports_only_offline_append_and_rejects_rewrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let session = "7c1d5698-204a-4c0f-ae9c-43db7fc4e41d";
+        let store = temp.path().join("command-code");
+        let bucket = store.join("bucket");
+        fs::create_dir_all(&bucket).unwrap();
+        let path = bucket.join(format!("{session}.jsonl"));
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session","version":3,"id":session,"timestamp":"2026-08-07T17:00:00Z","cwd":cwd}),
+                json!({"type":"message","id":"before","timestamp":"2026-08-07T17:00:01Z","message":{"role":"user","content":[{"type":"text","text":"prior live history"}],"meta":{"source":"user"}}})
+            ),
+        )
+        .unwrap();
+        let baseline = transcript_baseline(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+        )
+        .await
+        .unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"message","id":"after","timestamp":"2026-08-07T17:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"offline append"}],"meta":{"source":"model"}}})
+        )
+        .unwrap();
+        let delta = export_transcript_delta(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+            &baseline,
+        )
+        .await
+        .unwrap();
+        assert_eq!(delta.events.len(), 1);
+        assert_eq!(delta.events[0].content, "offline append");
+        let final_cursor = delta.source_cursor.clone().unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"message","id":"later","timestamp":"2026-08-07T17:00:03Z","message":{"role":"user","content":[{"type":"text","text":"later resumed work"}],"meta":{"source":"user"}}})
+        )
+        .unwrap();
+        let exact = export_transcript_range(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+            Some(&baseline),
+            &final_cursor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exact.events.len(), 1);
+        assert_eq!(exact.events[0].content, "offline append");
+
+        fs::write(&path, b"{}\n").unwrap();
+        let error = export_transcript_delta(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+            &baseline,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("past the current transcript end")
+                || error.to_string().contains("was not found"),
+            "{error:#}"
+        );
+    }
+
+    fn file_cursor_offset(cursor: &str) -> u64 {
+        serde_json::from_str::<FileCursor>(cursor).unwrap().offset
+    }
+
+    fn oversized_losses(transcript: &ExportedTranscript) -> usize {
+        transcript
+            .losses
+            .iter()
+            .filter(|loss| loss.starts_with(OVERSIZED_RECORD_LOSS))
+            .count()
+    }
+
+    fn skip_loss(start: usize, bytes: usize) -> String {
+        format!(
+            "{OVERSIZED_RECORD_LOSS} at byte {start} ({bytes} bytes, over the {MAX_SOURCE_RECORD_BYTES} byte cap)"
+        )
+    }
+
+    fn kinds_and_contents(transcript: &ExportedTranscript) -> Vec<(&str, &str)> {
+        transcript
+            .events
+            .iter()
+            .map(|event| (event.kind.as_str(), event.content.as_str()))
+            .collect()
+    }
+
+    /// An oversized record still being written is neither an error nor
+    /// committed: the baseline stops before it, and once its newline lands the
+    /// baseline, the delta export and the exact range all step over it to the
+    /// same byte and agree on the events after it.
+    #[tokio::test]
+    async fn an_oversized_record_is_skipped_only_once_it_is_complete() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let session = "7c1d5698-204a-4c0f-ae9c-43db7fc4e41f";
+        let store = temp.path().join("command-code");
+        let bucket = store.join("bucket");
+        fs::create_dir_all(&bucket).unwrap();
+        let path = bucket.join(format!("{session}.jsonl"));
+        let header = format!(
+            "{}\n",
+            json!({"type":"session","version":3,"id":session,"timestamp":"2026-08-07T17:00:00Z","cwd":cwd})
+        );
+        let mut bytes = header.clone().into_bytes();
+        bytes.extend(std::iter::repeat_n(b'x', MAX_SOURCE_RECORD_BYTES + 2));
+        fs::write(&path, bytes).unwrap();
+        let unfinished = transcript_baseline(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+        )
+        .await
+        .unwrap();
+        assert_eq!(file_cursor_offset(&unfinished), header.len() as u64);
+        let early = export_transcript(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            early.losses.iter().all(|loss| {
+                !loss.starts_with(OVERSIZED_RECORD_LOSS) && !loss.starts_with("malformed")
+            }),
+            "an unfinished record is neither skipped nor parsed: {:?}",
+            early.losses
+        );
+        assert_eq!(
+            file_cursor_offset(early.source_cursor.as_deref().unwrap()),
+            header.len() as u64
+        );
+
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"message","id":"after","timestamp":"2026-08-07T17:00:02Z","message":{"role":"user","content":[{"type":"text","text":"after the image"}],"meta":{"source":"user"}}})
+        )
+        .unwrap();
+        let file_len = fs::metadata(&path).unwrap().len();
+        let finished = transcript_baseline(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+        )
+        .await
+        .unwrap();
+        assert_eq!(file_cursor_offset(&finished), file_len);
+        let delta = export_transcript_delta(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+            &unfinished,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            kinds_and_contents(&delta),
+            [
+                ("annotation", SKIPPED_RECORD_NOTE),
+                ("message", "after the image")
+            ]
+        );
+        assert_eq!(
+            delta.losses,
+            [skip_loss(header.len(), MAX_SOURCE_RECORD_BYTES + 3)]
+        );
+        assert_eq!(
+            file_cursor_offset(delta.source_cursor.as_deref().unwrap()),
+            file_len
+        );
+        let exact = export_transcript_range(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+            Some(&unfinished),
+            &finished,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            transcript_interval_digests(&exact.events),
+            transcript_interval_digests(&delta.events)
+        );
+    }
+
+    #[test]
+    fn tool_result_images_are_excluded_not_stored_as_json() {
+        let claude = json!({"type":"user","uuid":"u","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t1","content":[
+                {"type":"text","text":"screenshot taken"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"cHJpdmF0ZSBpbWFnZQ=="}}
+            ]},
+            {"type":"tool_result","tool_use_id":"t2","content":[
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"cHJpdmF0ZSBpbWFnZQ=="}}
+            ]}
+        ]}});
+        let pi = json!({"type":"message","message":{"role":"toolResult","toolCallId":"t3","toolName":"read","content":[
+            {"type":"text","text":"read image"},
+            {"type":"image","data":"cHJpdmF0ZSBpbWFnZQ==","mimeType":"image/png"}
+        ]}});
+        let mut events = Vec::new();
+        let mut losses = Vec::new();
+        parse_claude(&claude, "session", "claude", &mut events, &mut losses);
+        parse_pi_family(
+            AgentKind::Pi,
+            &pi,
+            "session",
+            "pi",
+            &mut events,
+            &mut losses,
+        );
+
+        let results = events
+            .iter()
+            .map(|event| {
+                (
+                    event.metadata["tool_use_id"].as_str().unwrap(),
+                    event.content.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results, [("t1", "screenshot taken"), ("t3", "read image")]);
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.content.contains("cHJpdmF0ZSBpbWFnZQ")),
+            "image data reached the ledger"
+        );
+        assert_eq!(losses.len(), 3);
+        assert!(
+            losses
+                .iter()
+                .all(|loss| loss.ends_with("image tool results were intentionally excluded"))
+        );
+    }
+
+    #[test]
+    fn message_attachments_are_recorded_as_losses() {
+        let claude = json!({"type":"user","uuid":"u","message":{"role":"user","content":[
+            {"type":"text","text":"what is wrong here?"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"cHJpdmF0ZSBpbWFnZQ=="}},
+            {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"cHJpdmF0ZSBwZGY="}}
+        ]}});
+        let codex = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"compare with this"},
+            {"type":"input_image","image_url":"data:image/png;base64,cHJpdmF0ZSBpbWFnZQ=="}
+        ]}});
+        let mut events = Vec::new();
+        let mut losses = Vec::new();
+        parse_claude(&claude, "session", "claude", &mut events, &mut losses);
+        parse_codex(&codex, "session", "codex", &mut events, &mut losses);
+
+        let messages = events
+            .iter()
+            .map(|event| event.content.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["what is wrong here?", "compare with this"]);
+        assert_eq!(
+            losses,
+            [
+                "claude-code message attachments were intentionally excluded",
+                "claude-code message attachments were intentionally excluded",
+                "codex message attachments were intentionally excluded",
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_export_skips_an_oversized_record_and_keeps_its_neighbours() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let prompt = |uuid: &str, text: &str| json!({"type":"user","uuid":uuid,"timestamp":"2026-10-22T12:00:00Z","message":{"role":"user","content":[{"type":"text","text":text}]}});
+        let screenshot = json!({"type":"user","uuid":"image","timestamp":"2026-10-22T12:00:01Z","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"tool","content":[
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"A".repeat(MAX_SOURCE_RECORD_BYTES)}}
+            ]}
+        ]}});
+        let records = [
+            prompt("before", "before the screenshot"),
+            screenshot,
+            prompt("after", "after the screenshot"),
+        ];
+        fs::write(
+            &path,
+            records
+                .iter()
+                .map(|record| format!("{record}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let exported = export_jsonl(ManagedHarness::Claude, &path, "session", None).unwrap();
+        assert_eq!(
+            kinds_and_contents(&exported),
+            [
+                ("message", "before the screenshot"),
+                ("annotation", SKIPPED_RECORD_NOTE),
+                ("message", "after the screenshot"),
+            ]
+        );
+        assert_eq!(exported.events[1].metadata[SKIPPED_RECORD_KEY], true);
+        let first = records[0].to_string().len() + 1;
+        assert_eq!(
+            exported.losses,
+            [skip_loss(first, records[1].to_string().len() + 1)]
+        );
+        assert_eq!(
+            file_cursor_offset(exported.source_cursor.as_deref().unwrap()),
+            fs::metadata(&path).unwrap().len()
+        );
+    }
+
+    /// Kimi validates its cursor by a hash of every committed byte, so the
+    /// skipped record must be hashed whole: otherwise the next export would
+    /// distrust the cursor and replay the journal from the start.
+    #[test]
+    fn a_skipped_record_stays_inside_the_rewrite_prefix_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let wire = temp
+            .path()
+            .join("store/bucket/session_x/agents/main/wire.jsonl");
+        fs::create_dir_all(wire.parent().unwrap()).unwrap();
+        let message = |role: &str, text: &str| {
+            json!({"type":"context.append_message","message":{"role":role,"content":[{"type":"text","text":text}]}})
+                .to_string()
+        };
+        let oversized = message("user", &"x".repeat(MAX_SOURCE_RECORD_BYTES));
+        let journal = format!(
+            "{}\n{oversized}\n{}\n",
+            message("user", "one"),
+            message("assistant", "two")
+        );
+        fs::write(&wire, &journal).unwrap();
+
+        let initial = export_jsonl(ManagedHarness::Kimi, &wire, "session_x", None).unwrap();
+        assert_eq!(
+            kinds_and_contents(&initial),
+            [
+                ("message", "one"),
+                ("annotation", SKIPPED_RECORD_NOTE),
+                ("message", "two"),
+            ]
+        );
+        assert_eq!(
+            initial.losses,
+            [skip_loss(
+                message("user", "one").len() + 1,
+                oversized.len() + 1
+            )]
+        );
+        let cursor: FileCursor =
+            serde_json::from_str(initial.source_cursor.as_deref().unwrap()).unwrap();
+        assert_eq!(cursor.offset, journal.len() as u64);
+        assert_eq!(
+            cursor.prefix_sha256.as_deref(),
+            Some(format!("{:x}", Sha256::digest(journal.as_bytes())).as_str())
+        );
+
+        fs::write(&wire, format!("{journal}{}\n", message("user", "three"))).unwrap();
+        let incremental = export_jsonl(
+            ManagedHarness::Kimi,
+            &wire,
+            "session_x",
+            initial.source_cursor.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            incremental
+                .events
+                .iter()
+                .map(|event| event.content.as_str())
+                .collect::<Vec<_>>(),
+            ["three"]
+        );
+        assert_eq!(oversized_losses(&incremental), 0);
+
+        // A rewrite that shifts every byte offset keeps the marker's event id,
+        // as it keeps a parsed record's.
+        fs::write(
+            &wire,
+            format!("{}\n{journal}", message("user", "a rewritten prefix")),
+        )
+        .unwrap();
+        let rewritten = export_jsonl(
+            ManagedHarness::Kimi,
+            &wire,
+            "session_x",
+            initial.source_cursor.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(rewritten.events.len(), 4);
+        assert_eq!(rewritten.events[2].event_id, initial.events[1].event_id);
+    }
+
+    #[test]
+    fn grok_backfill_keeps_byte_identical_records_distinct() {
+        let temp = tempfile::tempdir().unwrap();
+        let chat = temp.path().join("sessions/bucket/sess/chat_history.jsonl");
+        fs::create_dir_all(chat.parent().unwrap()).unwrap();
+        let user = r#"{"type":"user","content":"continue"}"#;
+        let assistant = r#"{"type":"assistant","content":"I completed the next step"}"#;
+        let journal = format!("{user}\n{assistant}\n{user}\n");
+        fs::write(&chat, &journal).unwrap();
+
+        let continues = |export: &ExportedTranscript| -> Vec<String> {
+            export
+                .events
+                .iter()
+                .filter(|event| event.content == "continue")
+                .map(|event| event.event_id.clone())
+                .collect()
+        };
+
+        // A full backfill keeps BOTH byte-identical user turns, with distinct
+        // ids (before the fix they shared one id and the server dropped one).
+        let full = export_jsonl(ManagedHarness::Grok, &chat, "sess", None).unwrap();
+        let full_ids = continues(&full);
+        assert_eq!(full_ids.len(), 2, "both identical user turns are kept");
+        assert_ne!(full_ids[0], full_ids[1], "and they get distinct event ids");
+
+        // Re-backfilling the same file is idempotent.
+        let again = export_jsonl(ManagedHarness::Grok, &chat, "sess", None).unwrap();
+        assert_eq!(continues(&again), full_ids);
+
+        // Incremental: export the first two records, then append the identical
+        // third. Its occurrence number agrees with the full export, so it lands
+        // as the distinct second turn instead of colliding with the first and
+        // being dropped on ingest.
+        fs::write(&chat, format!("{user}\n{assistant}\n")).unwrap();
+        let initial = export_jsonl(ManagedHarness::Grok, &chat, "sess", None).unwrap();
+        assert_eq!(continues(&initial), vec![full_ids[0].clone()]);
+        fs::write(&chat, &journal).unwrap();
+        let delta = export_jsonl(
+            ManagedHarness::Grok,
+            &chat,
+            "sess",
+            initial.source_cursor.as_deref(),
+        )
+        .unwrap();
+        let delta_ids = continues(&delta);
+        assert_eq!(delta_ids.len(), 1);
+        assert_eq!(
+            delta_ids[0], full_ids[1],
+            "the appended duplicate matches the full export's second id"
+        );
+        assert_ne!(delta_ids[0], full_ids[0]);
+    }
+
+    /// For a journal validated by its prefix hash, the baseline hashes a
+    /// skipped record exactly as the export does, and leaves an unfinished one
+    /// out of the hash: a delta from either cursor trusts it and resumes there.
+    #[tokio::test]
+    async fn kimi_baseline_and_export_agree_on_the_prefix_across_a_skipped_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let other = temp.path().join("other");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let (root, wire) = kimi_store_fixture(&cwd, &other);
+        let message = |role: &str, text: &str| {
+            json!({"type":"context.append_message","message":{"role":role,"content":[{"type":"text","text":text}]}})
+                .to_string()
+        };
+        let first = format!("{}\n", message("user", "one"));
+        let oversized = message("user", &"x".repeat(MAX_SOURCE_RECORD_BYTES));
+        fs::write(&wire, format!("{first}{oversized}")).unwrap();
+        let baseline = || {
+            transcript_baseline(
+                ManagedHarness::Kimi,
+                temp.path(),
+                &cwd,
+                Some(root.path()),
+                "session_aaa",
+            )
+        };
+        let unfinished: FileCursor = serde_json::from_str(&baseline().await.unwrap()).unwrap();
+        assert_eq!(unfinished.offset, first.len() as u64);
+        assert_eq!(
+            unfinished.prefix_sha256.as_deref(),
+            Some(format!("{:x}", Sha256::digest(first.as_bytes())).as_str())
+        );
+
+        let journal = format!("{first}{oversized}\n{}\n", message("assistant", "two"));
+        fs::write(&wire, &journal).unwrap();
+        let finished = baseline().await.unwrap();
+        let exported = export_transcript(
+            ManagedHarness::Kimi,
+            temp.path(),
+            &cwd,
+            Some(root.path()),
+            "session_aaa",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exported.source_cursor.as_deref(), Some(finished.as_str()));
+        let delta = export_transcript_delta(
+            ManagedHarness::Kimi,
+            temp.path(),
+            &cwd,
+            Some(root.path()),
+            "session_aaa",
+            &serde_json::to_string(&unfinished).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            kinds_and_contents(&delta),
+            [("annotation", SKIPPED_RECORD_NOTE), ("message", "two")]
+        );
+    }
+
+    /// Discarding never reads past the source-byte cap: one record larger than
+    /// the whole budget still fails both readers instead of being skipped.
+    #[tokio::test]
+    async fn discarding_an_oversized_record_counts_toward_the_source_byte_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let session = "7c1d5698-204a-4c0f-ae9c-43db7fc4e420";
+        let store = temp.path().join("command-code");
+        let bucket = store.join("bucket");
+        fs::create_dir_all(&bucket).unwrap();
+        let path = bucket.join(format!("{session}.jsonl"));
+        let mut bytes = format!(
+            "{}\n",
+            json!({"type":"session","version":3,"id":session,"timestamp":"2026-08-07T17:00:00Z","cwd":cwd})
+        )
+        .into_bytes();
+        bytes.extend(std::iter::repeat_n(b'x', MAX_SOURCE_BYTES));
+        bytes.push(b'\n');
+        fs::write(&path, bytes).unwrap();
+
+        let error = export_transcript(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("source-byte limit"), "{error:#}");
+        let error = transcript_baseline(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("source-byte limit"), "{error:#}");
+    }
+
+    /// An oversized FIRST JSONL record is rejected by the byte caps before any
+    /// unbounded allocation: the session-listing paths every degraded
+    /// pre/post snapshot uses skip the transcript (a valid header on a later
+    /// line is deliberately never reached) instead of reading the record.
+    #[tokio::test]
+    async fn an_oversized_first_record_is_skipped_by_session_listing_caps() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let session = "9c8d7a06-93e4-4a01-b14e-64f2f1f2b3c4";
+        let transcripts = temp
+            .path()
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&cwd));
+        fs::create_dir_all(&transcripts).unwrap();
+        let claude_path = transcripts.join(format!("{session}.jsonl"));
+        let oversized_header = json!({
+            "sessionId": session,
+            "cwd": cwd,
+            "padding": "x".repeat(MAX_SOURCE_RECORD_BYTES + 2),
+        });
+        let valid_header = json!({"sessionId": session, "cwd": cwd});
+        {
+            use std::io::Write as _;
+            let mut file = fs::File::create(&claude_path).unwrap();
+            writeln!(file, "{oversized_header}").unwrap();
+            writeln!(file, "{valid_header}").unwrap();
+        }
+        assert!(
+            list_native_sessions(ManagedHarness::Claude, temp.path(), &cwd, None, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a transcript whose first record exceeds the header cap is skipped, header or not"
+        );
+
+        let store = temp.path().join("command-code");
+        let bucket = store.join("bucket");
+        fs::create_dir_all(&bucket).unwrap();
+        let command_code_path = bucket.join(format!("{session}.jsonl"));
+        {
+            use std::io::Write as _;
+            let mut file = fs::File::create(&command_code_path).unwrap();
+            writeln!(
+                file,
+                "{}",
+                json!({
+                    "type":"session","version":3,"id":session,
+                    "timestamp":"2026-08-07T17:00:00Z","cwd":cwd,
+                    "padding":"y".repeat(MAX_EVENT_BYTES + 2),
+                })
+            )
+            .unwrap();
+        }
+        assert!(
+            list_native_sessions(
+                ManagedHarness::CommandCode,
+                temp.path(),
+                &cwd,
+                Some(&store),
+                10
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+            "the tighter first-line cap rejects before the source-record cap is even reached"
+        );
+    }
+
+    /// An oversized JSONL record whose padding places a three-byte character
+    /// so that the header reader's `cap + 1` boundary falls inside it. The
+    /// character begins at `char_offset`, so `char_offset` of `cap - 1` and
+    /// `cap` leave a truncated character in the bytes that were read while
+    /// `cap + 1` leaves the character out of them entirely.
+    fn oversized_header_cut_mid_character(
+        session: &str,
+        cwd: &Path,
+        cap: usize,
+        char_offset: usize,
+    ) -> Vec<u8> {
+        let head = format!(
+            "{{\"sessionId\":\"{session}\",\"cwd\":\"{}\",\"padding\":\"",
+            cwd.display()
+        );
+        let mut bytes = head.into_bytes();
+        assert!(
+            bytes.len() < char_offset,
+            "the padding has to start before the cut"
+        );
+        bytes.resize(char_offset, b'x');
+        bytes.extend("\u{65e5}".repeat(16).as_bytes());
+        bytes.extend(b"\"}\n");
+        assert!(bytes.len() > cap + 1, "the record has to be oversized");
+        bytes
+    }
+
+    /// The size cap's skip guard has to hold for non-ASCII input.
+    /// `BufRead::read_line` validates UTF-8 over exactly the bytes the `Take`
+    /// let through, so a boundary landing inside a multi-byte character fails
+    /// the read with `InvalidData` and the `read > cap` guard below it is
+    /// never reached. Two of every three byte alignments of the cut character
+    /// hit that; the maintainer's own cap test pads with ASCII only, where
+    /// none of them do.
+    #[test]
+    fn an_oversized_session_header_cut_mid_character_is_skipped() {
+        for offset in 0..3 {
+            let temp = tempfile::tempdir().unwrap();
+            let cwd = temp.path().join("repo");
+            fs::create_dir_all(&cwd).unwrap();
+            let session = "1f8c0f4c-26f9-4c21-9f85-3d1dcb9aa0f1";
+            let path = cwd.join(format!("{session}.jsonl"));
+            fs::write(
+                &path,
+                oversized_header_cut_mid_character(
+                    session,
+                    &cwd,
+                    MAX_SESSION_HEADER_BYTES,
+                    MAX_SESSION_HEADER_BYTES - 1 + offset,
+                ),
+            )
+            .unwrap();
+            assert!(
+                session_header(ManagedHarness::Claude, &path)
+                    .unwrap()
+                    .is_none(),
+                "an oversized header is skipped with the cut character at offset \
+                 MAX_SESSION_HEADER_BYTES - 1 + {offset}"
+            );
+        }
+    }
+
+    /// The same cut in the two single-record header readers, which cap on
+    /// `MAX_EVENT_BYTES`.
+    #[test]
+    fn an_oversized_event_header_cut_mid_character_is_skipped() {
+        for offset in 0..3 {
+            let temp = tempfile::tempdir().unwrap();
+            let cwd = temp.path().join("repo");
+            fs::create_dir_all(&cwd).unwrap();
+            let session = "3b6d2f70-5a3c-41a8-9a4e-7c0b2d9e4f11";
+            let record = oversized_header_cut_mid_character(
+                session,
+                &cwd,
+                MAX_EVENT_BYTES,
+                MAX_EVENT_BYTES - 1 + offset,
+            );
+
+            let command_code = cwd.join(format!("{session}.jsonl"));
+            fs::write(&command_code, &record).unwrap();
+            assert!(
+                command_code_session_header(&command_code)
+                    .unwrap()
+                    .is_none(),
+                "command code: cut character at offset MAX_EVENT_BYTES - 1 + {offset}"
+            );
+
+            let copilot_dir = cwd.join(session);
+            fs::create_dir_all(&copilot_dir).unwrap();
+            let copilot = copilot_dir.join("events.jsonl");
+            fs::write(&copilot, &record).unwrap();
+            assert!(
+                copilot_session_header(&copilot).unwrap().is_none(),
+                "copilot: cut character at offset MAX_EVENT_BYTES - 1 + {offset}"
+            );
+        }
+    }
+
+    /// A header that is NOT oversized and is not valid UTF-8 keeps failing the
+    /// read, so the cap's skip guard does not widen into accepting malformed
+    /// transcripts.
+    #[test]
+    fn a_malformed_utf8_header_within_the_cap_still_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let path = cwd.join("1a1f2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b.jsonl");
+        fs::write(&path, b"{\"sessionId\":\"\xff\xfe\"}\n").unwrap();
+        let error = session_header(ManagedHarness::Claude, &path).unwrap_err();
+        assert!(
+            error.to_string().contains("valid UTF-8"),
+            "a short malformed header still errors: {error:#}"
+        );
+        let error = command_code_session_header(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("valid UTF-8"),
+            "a short malformed header still errors: {error:#}"
+        );
+    }
+
+    /// The consequence of the lost skip: `discover_native_session` propagates
+    /// the header read's error, so one oversized non-ASCII record in Claude
+    /// Code's shared `~/.claude/projects` tree aborts discovery for every
+    /// other session recorded beside it.
+    #[tokio::test]
+    async fn an_oversized_non_ascii_record_does_not_abort_discovery_of_another_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let transcripts = temp
+            .path()
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&cwd));
+        fs::create_dir_all(&transcripts).unwrap();
+        // Sorted ahead of the session we are looking for, so discovery reads
+        // it first whether or not the two share a modification time.
+        let poisoned = "0aaaaaaa-0000-4000-8000-000000000000";
+        let wanted = "fbbbbbbb-0000-4000-8000-000000000000";
+        fs::write(
+            transcripts.join(format!("{wanted}.jsonl")),
+            format!("{}\n", json!({"sessionId": wanted, "cwd": cwd})),
+        )
+        .unwrap();
+        fs::write(
+            transcripts.join(format!("{poisoned}.jsonl")),
+            oversized_header_cut_mid_character(
+                poisoned,
+                &cwd,
+                MAX_SESSION_HEADER_BYTES,
+                MAX_SESSION_HEADER_BYTES,
+            ),
+        )
+        .unwrap();
+        let discovered = discover_native_session(
+            ManagedHarness::Claude,
+            temp.path(),
+            &cwd,
+            None,
+            SystemTime::now() - Duration::from_secs(60),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(discovered.as_deref(), Some(wanted));
+    }
+
+    #[tokio::test]
+    async fn exact_empty_range_stays_empty_after_later_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let session = "7c1d5698-204a-4c0f-ae9c-43db7fc4e41e";
+        let store = temp.path().join("command-code");
+        let bucket = store.join("bucket");
+        fs::create_dir_all(&bucket).unwrap();
+        let path = bucket.join(format!("{session}.jsonl"));
+        fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({"type":"session","version":3,"id":session,"timestamp":"2026-08-07T17:00:00Z","cwd":cwd})
+            ),
+        )
+        .unwrap();
+        let baseline = transcript_baseline(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+        )
+        .await
+        .unwrap();
+        let final_cursor = baseline.clone();
+        use std::io::Write as _;
+        writeln!(
+            fs::OpenOptions::new().append(true).open(&path).unwrap(),
+            "{}",
+            json!({"type":"message","id":"later","message":{"role":"user","content":[{"type":"text","text":"later resumed work"}]}})
+        )
+        .unwrap();
+        let exact = export_transcript_range(
+            ManagedHarness::CommandCode,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            session,
+            Some(&baseline),
+            &final_cursor,
+        )
+        .await
+        .unwrap();
+        assert!(exact.events.is_empty());
+    }
+
+    #[test]
+    fn jsonl_scan_stops_at_source_byte_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("oversized.jsonl");
+        let record = format!(
+            "{}\n",
+            json!({"type":"system","padding":"x".repeat(MAX_SOURCE_RECORD_BYTES / 2)})
+        );
+        let mut file = fs::File::create(&path).unwrap();
+        use std::io::Write as _;
+        for _ in 0..(MAX_SOURCE_BYTES / record.len() + 2) {
+            file.write_all(record.as_bytes()).unwrap();
+        }
+        let error = export_jsonl(ManagedHarness::CommandCode, &path, "session", None).unwrap_err();
+        assert!(error.to_string().contains("source-byte limit"), "{error:#}");
+    }
+
+    #[test]
+    fn exported_transcript_caps_count_and_serialized_bytes() {
+        let event = NewWorkstreamEvent {
+            event_id: "event".into(),
+            agent: AgentKind::ClaudeCode,
+            native_session_id: "session".into(),
+            source_record_id: None,
+            kind: WorkstreamEventKind::Message,
+            role: Some("user".into()),
+            content: "x".repeat(MAX_EVENT_BYTES),
+            occurred_at: None,
+            metadata: Value::Null,
+        };
+        let too_many = ExportedTranscript {
+            events: vec![event.clone(); MAX_EXPORTED_EVENTS + 1],
+            ..ExportedTranscript::default()
+        };
+        assert!(
+            validate_export_bounds(too_many)
+                .unwrap_err()
+                .to_string()
+                .contains("event recovery limit")
+        );
+        let too_large = ExportedTranscript {
+            events: vec![event; MAX_EXPORTED_BYTES / MAX_EVENT_BYTES + 1],
+            ..ExportedTranscript::default()
+        };
+        assert!(
+            validate_export_bounds(too_large)
+                .unwrap_err()
+                .to_string()
+                .contains("byte recovery limit")
+        );
     }
 
     #[tokio::test]
@@ -4217,8 +8689,9 @@ mod tests {
         let connection = Connection::open(repo.join(".crush").join("crush.db")).unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE sessions(id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL);\n\
-                 INSERT INTO sessions VALUES ('above', 1800000000);",
+                "CREATE TABLE sessions(id TEXT PRIMARY KEY, parent_session_id TEXT, \
+                 updated_at INTEGER NOT NULL);\n\
+                 INSERT INTO sessions(id, updated_at) VALUES ('above', 1800000000);",
             )
             .unwrap();
 
@@ -4288,7 +8761,8 @@ mod tests {
         let connection = Connection::open(&db).unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE sessions(id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL);\n\
+                "CREATE TABLE sessions(id TEXT PRIMARY KEY, parent_session_id TEXT, \
+                 updated_at INTEGER NOT NULL);\n\
                  CREATE TABLE messages(\
                     id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,\
                     parts TEXT NOT NULL, updated_at INTEGER NOT NULL,\
@@ -4297,9 +8771,20 @@ mod tests {
             .unwrap();
         for (id, updated) in [("older", 1_700_000_000_i64), ("newer", 1_800_000_000)] {
             connection
-                .execute("INSERT INTO sessions VALUES (?1, ?2)", params![id, updated])
+                .execute(
+                    "INSERT INTO sessions(id, updated_at) VALUES (?1, ?2)",
+                    params![id, updated],
+                )
                 .unwrap();
         }
+        // A sub-agent session, newer than both, is not a session of its own.
+        connection
+            .execute(
+                "INSERT INTO sessions(id, parent_session_id, updated_at) \
+                 VALUES ('child', 'newer', 1900000000)",
+                [],
+            )
+            .unwrap();
         connection
             .execute(
                 "INSERT INTO messages VALUES ('m1', 'newer', 'assistant', ?1, 1, 0)",
@@ -4355,6 +8840,331 @@ mod tests {
     }
 
     #[test]
+    fn crush_cursor_keeps_same_second_inserts_updates_and_exact_ranges() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let data = cwd.join(".crush");
+        fs::create_dir_all(&data).unwrap();
+        let db = data.join("crush.db");
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE messages(\
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,\
+                    parts TEXT NOT NULL, updated_at INTEGER NOT NULL,\
+                    is_summary_message INTEGER NOT NULL DEFAULT 0);",
+            )
+            .unwrap();
+        let text = |value: &str| json!([{"type":"text","data":{"text":value}}]).to_string();
+        connection
+            .execute(
+                "INSERT INTO messages VALUES ('f000', 's', 'assistant', ?1, 100, 0)",
+                [text("first")],
+            )
+            .unwrap();
+        let first = export_crush(temp.path(), &cwd, None, "s", None).unwrap();
+        let exact_end = first.source_cursor.clone().unwrap();
+
+        connection
+            .execute(
+                "INSERT INTO messages VALUES ('1000', 's', 'user', ?1, 100, 0)",
+                [text("same-second insert")],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE messages SET parts = ?1 WHERE id = 'f000'",
+                [text("same-second update")],
+            )
+            .unwrap();
+        let second =
+            export_crush(temp.path(), &cwd, None, "s", first.source_cursor.as_deref()).unwrap();
+        assert_eq!(
+            second
+                .events
+                .iter()
+                .map(|event| event.content.as_str())
+                .collect::<Vec<_>>(),
+            ["same-second insert", "same-second update"]
+        );
+        assert!(
+            export_crush(
+                temp.path(),
+                &cwd,
+                None,
+                "s",
+                second.source_cursor.as_deref()
+            )
+            .unwrap()
+            .events
+            .is_empty()
+        );
+
+        let exact =
+            export_crush_range(temp.path(), &cwd, None, "s", None, Some(&exact_end)).unwrap();
+        assert!(
+            exact.events.is_empty(),
+            "rows and revisions added after the captured endpoint stay outside the interval"
+        );
+    }
+
+    /// A native WAL writer may commit after the event query is exhausted.
+    /// Its unseen row must remain outside the returned cursor until the next read.
+    #[test]
+    fn crush_export_cursor_covers_only_its_event_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let data = cwd.join(".crush");
+        fs::create_dir_all(&data).unwrap();
+        let db = data.join("crush.db");
+        let writer = Connection::open(&db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             CREATE TABLE messages(id TEXT PRIMARY KEY, session_id TEXT, role TEXT,
+                 parts TEXT, updated_at INTEGER, is_summary_message INTEGER);",
+            )
+            .unwrap();
+        let insert = |connection: &Connection, id: &str, text: &str, updated: i64| {
+            connection
+                .execute(
+                    "INSERT INTO messages VALUES (?1, 's', 'assistant', ?2, ?3, 0)",
+                    params![
+                        id,
+                        json!([{"type":"text","data":{"text":text}}]).to_string(),
+                        updated
+                    ],
+                )
+                .unwrap();
+        };
+        insert(&writer, "before", "before export", 100);
+        let during = || {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let writer = Connection::open(&db).unwrap();
+                        insert(&writer, "during", "during export", 200);
+                    })
+                    .join()
+                    .unwrap();
+            });
+        };
+        let first =
+            export_crush_range_inner(temp.path(), &cwd, None, "s", None, None, Some(&during))
+                .unwrap();
+        assert_eq!(kinds_and_contents(&first), [("message", "before export")]);
+        let cursor: CrushCursor =
+            serde_json::from_str(first.source_cursor.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            cursor.updated, 100,
+            "the cursor must use the event query's snapshot"
+        );
+        assert_eq!(
+            cursor
+                .boundary
+                .iter()
+                .map(|revision| revision.id.as_str())
+                .collect::<Vec<_>>(),
+            ["before"]
+        );
+        assert!(first.losses.is_empty());
+
+        insert(&writer, "after", "after export", 300);
+        let second =
+            export_crush(temp.path(), &cwd, None, "s", first.source_cursor.as_deref()).unwrap();
+        assert_eq!(
+            kinds_and_contents(&second),
+            [("message", "during export"), ("message", "after export")]
+        );
+        assert!(second.losses.is_empty());
+        assert!(
+            export_crush(
+                temp.path(),
+                &cwd,
+                None,
+                "s",
+                second.source_cursor.as_deref()
+            )
+            .unwrap()
+            .events
+            .is_empty()
+        );
+    }
+
+    /// Cursor timestamps and revision fingerprints must describe one snapshot,
+    /// including when a same-second insert lands between its two queries.
+    #[test]
+    fn crush_baseline_cursor_revisions_share_the_timestamp_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("crush.db");
+        let writer = Connection::open(&db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             CREATE TABLE messages(id TEXT PRIMARY KEY, session_id TEXT, role TEXT,
+                 parts TEXT, updated_at INTEGER, is_summary_message INTEGER);",
+            )
+            .unwrap();
+        let before = json!([{"type":"text","data":{"text":"before baseline"}}]).to_string();
+        writer
+            .execute(
+                "INSERT INTO messages VALUES ('m', 's', 'assistant', ?1, 100, 0)",
+                [&before],
+            )
+            .unwrap();
+        let reader = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let during = || {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let writer = Connection::open(&db).unwrap();
+                        let after =
+                            json!([{"type":"text","data":{"text":"during baseline"}}]).to_string();
+                        writer
+                            .execute(
+                                "INSERT INTO messages VALUES ('z', 's', 'assistant', ?1, 100, 0)",
+                                [&after],
+                            )
+                            .unwrap();
+                    })
+                    .join()
+                    .unwrap();
+            });
+        };
+        let cursor = crush_cursor_inner(&reader, "s", Some(&during)).unwrap();
+        assert_eq!(
+            cursor.boundary,
+            [crush_revision("m", "assistant", &before, 0)]
+        );
+        let next = export_crush(
+            temp.path(),
+            temp.path(),
+            Some(temp.path()),
+            "s",
+            Some(&serde_json::to_string(&cursor).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(kinds_and_contents(&next), [("message", "during baseline")]);
+        assert!(
+            export_crush(
+                temp.path(),
+                temp.path(),
+                Some(temp.path()),
+                "s",
+                next.source_cursor.as_deref()
+            )
+            .unwrap()
+            .events
+            .is_empty()
+        );
+    }
+
+    /// Claude Code writes `cwd` on every record and Codex in each
+    /// `turn_context`; each event carries the cwd of the record it came from,
+    /// so an import resolves relative tool arguments from where the call ran.
+    #[test]
+    fn jsonl_events_carry_their_record_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let docs = root.join("docs");
+        let claude = temp.path().join("claude.jsonl");
+        let record = |uuid: &str, cwd: &Path, content: Value| json!({"type":"assistant","uuid":uuid,"cwd":cwd,"message":{"role":"assistant","content":content}});
+        fs::write(
+            &claude,
+            [
+                record("one", &root, json!("at the root")),
+                record(
+                    "two",
+                    &docs,
+                    json!([{"type":"tool_use","id":"t","name":"Bash","input":{"command":"ls"}}]),
+                ),
+                json!({"type":"assistant","uuid":"three","cwd":"relative","message":{"role":"assistant","content":"no usable cwd"}}),
+            ]
+            .map(|line| format!("{line}\n"))
+            .concat(),
+        )
+        .unwrap();
+        let events = export_jsonl(ManagedHarness::Claude, &claude, "s", None)
+            .unwrap()
+            .events;
+        let cwds: Vec<_> = events
+            .iter()
+            .map(|event| event.metadata.get(RECORD_CWD_KEY).and_then(Value::as_str))
+            .collect();
+        assert_eq!(cwds, [root.to_str(), docs.to_str(), None], "{events:?}");
+        assert_eq!(events[1].metadata["tool"], "Bash");
+
+        let codex = temp.path().join("codex.jsonl");
+        let item = |text: &str| json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}});
+        fs::write(
+            &codex,
+            [
+                json!({"type":"session_meta","payload":{"id":"s","cwd":root}}),
+                item("first turn"),
+                json!({"type":"turn_context","payload":{"cwd":docs}}),
+                item("second turn"),
+            ]
+            .map(|line| format!("{line}\n"))
+            .concat(),
+        )
+        .unwrap();
+        let events = export_jsonl(ManagedHarness::Codex, &codex, "s", None)
+            .unwrap()
+            .events;
+        let cwds: Vec<_> = events
+            .iter()
+            .map(|event| event.metadata.get(RECORD_CWD_KEY).and_then(Value::as_str))
+            .collect();
+        assert_eq!(cwds, [root.to_str(), docs.to_str()], "{events:?}");
+    }
+
+    #[test]
+    fn incremental_codex_export_keeps_the_turn_cwd_from_before_the_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let docs = root.join("docs");
+        let codex = temp.path().join("codex.jsonl");
+        let item = |text: &str| json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}});
+        let lines = |values: &[Value]| {
+            values
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+        };
+        fs::write(
+            &codex,
+            lines(&[
+                json!({"type":"session_meta","payload":{"id":"s","cwd":root}}),
+                item("first turn"),
+                json!({"type":"turn_context","payload":{"cwd":docs}}),
+                item("second turn"),
+            ]),
+        )
+        .unwrap();
+        let first = export_jsonl(ManagedHarness::Codex, &codex, "s", None).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&codex).unwrap();
+        std::io::Write::write_all(&mut file, lines(&[item("same turn, later")]).as_bytes())
+            .unwrap();
+        let next = export_jsonl(
+            ManagedHarness::Codex,
+            &codex,
+            "s",
+            first.source_cursor.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(next.events.len(), 1, "{:?}", next.events);
+        assert_eq!(
+            next.events[0]
+                .metadata
+                .get(RECORD_CWD_KEY)
+                .and_then(Value::as_str),
+            docs.to_str(),
+            "{:?}",
+            next.events
+        );
+    }
+
+    #[test]
     fn incomplete_final_jsonl_record_does_not_advance_cursor() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("session.jsonl");
@@ -4394,7 +9204,603 @@ mod tests {
     }
 
     #[test]
-    fn claude_attached_background_session_follows_only_this_checkouts_bg_records() {
+    fn claude_project_dir_name_replaces_every_non_alphanumeric() {
+        for (cwd, folder) in [
+            (
+                "/mnt/data/Projects/ai-memory",
+                "-mnt-data-Projects-ai-memory",
+            ),
+            ("/home/me/.config/Claude", "-home-me--config-Claude"),
+            (
+                "/mnt/data/Projects/frank_mega",
+                "-mnt-data-Projects-frank-mega",
+            ),
+            ("/home/me/my repo", "-home-me-my-repo"),
+            (r"C:\Users\me\my.repo", "C--Users-me-my-repo"),
+            ("/home/me/café", "-home-me-caf-"),
+        ] {
+            assert_eq!(claude_project_dir_name(Path::new(cwd)), folder, "{cwd}");
+        }
+    }
+
+    #[test]
+    fn claude_project_dir_name_matches_utf16_and_long_path_rules() {
+        let long_ascii = format!(
+            "/home/me/{}/{}/{}",
+            "a".repeat(70),
+            "b".repeat(70),
+            "c".repeat(70)
+        );
+        let long_unicode = format!(
+            "/home/me/café/{}/{}/{}/😀",
+            "a".repeat(70),
+            "b".repeat(70),
+            "c".repeat(70)
+        );
+        let min_hash = format!(
+            "/home/me/{}/{}/{}/xhzwmkfb",
+            "a".repeat(70),
+            "b".repeat(70),
+            "c".repeat(70)
+        );
+
+        for (cwd, suffix) in [
+            (long_ascii.as_str(), "gbinw6"),
+            (long_unicode.as_str(), "11e44m"),
+            (min_hash.as_str(), "zik0zk"),
+        ] {
+            let folder = claude_project_dir_name(Path::new(cwd));
+            assert_eq!(folder.len(), 207, "{cwd}");
+            assert_eq!(&folder[200..], format!("-{suffix}"), "{cwd}");
+        }
+        assert_eq!(
+            claude_project_dir_name(Path::new("/home/me/😀proj")),
+            "-home-me---proj"
+        );
+    }
+
+    /// #1167: a cwd with `.` or `_` maps to a folder the old `/`-only rule
+    /// missed; the transcript is found there, a folder whose name does not
+    /// derive from the cwd is still probed, and neither a subagent sidechain
+    /// nor another checkout's transcript with the same id is returned.
+    #[test]
+    fn claude_transcript_is_located_by_the_real_folder_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join(".claude/projects");
+        let cwd = temp.path().join("work/my.repo_x");
+        fs::create_dir_all(&cwd).unwrap();
+        let id = "11111111-2222-4333-8444-555555555555";
+        let record =
+            |cwd: &Path| format!("{}\n", json!({"type": "user", "sessionId": id, "cwd": cwd}));
+        let locate =
+            || locate_session_file(ManagedHarness::Claude, temp.path(), &cwd, None, id).unwrap();
+
+        // A subagent sidechain and another checkout's transcript, both with
+        // the same session id, come first and must never be returned.
+        let other_cwd = temp.path().join("elsewhere");
+        let other = projects.join(claude_project_dir_name(&other_cwd));
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join(format!("{id}.jsonl")), record(&other_cwd)).unwrap();
+        let folder = projects.join(claude_project_dir_name(&cwd));
+        let sidechain = folder.join(id).join("subagents");
+        fs::create_dir_all(&sidechain).unwrap();
+        fs::write(sidechain.join("agent-x.jsonl"), record(&cwd)).unwrap();
+        assert_eq!(locate(), None);
+
+        let exact = folder.join(format!("{id}.jsonl"));
+        fs::write(&exact, record(&cwd)).unwrap();
+        assert_eq!(locate(), Some(exact.clone()));
+
+        // A folder whose name is not derived from the cwd is probed too.
+        fs::remove_file(&exact).unwrap();
+        let shortened = projects.join("-work-my-repo-x-1a2b3c");
+        fs::create_dir_all(&shortened).unwrap();
+        fs::write(shortened.join(format!("{id}.jsonl")), record(&cwd)).unwrap();
+        assert_eq!(locate(), Some(shortened.join(format!("{id}.jsonl"))));
+    }
+
+    /// A store can hold more transcripts than a lookup reads, and the walk
+    /// lists them in no useful order. The transcript named after the session
+    /// id is read first wherever the walk put it, and temporary copies last.
+    #[test]
+    fn session_lookup_reads_the_transcript_named_after_the_id_first() {
+        let id = "5973b6c0-94b8-487b-a530-2aeb6098ae0e";
+        let root = Path::new("/store/sessions");
+        let decoy = |n: usize| root.join(format!("rollout-{n:04}.jsonl"));
+
+        let named = root.join(format!("rollout-2500-{id}.jsonl"));
+        let mut files = (0..2_500).map(&decoy).collect::<Vec<_>>();
+        files.push(named.clone());
+        let candidates = lookup_candidates(files, id);
+        assert_eq!(candidates.len(), 2_000);
+        assert_eq!(candidates.first(), Some(&named));
+
+        // Grok keeps each session in a directory named after it.
+        let grok = root.join(id).join("chat_history.jsonl");
+        let candidates = lookup_candidates(vec![decoy(1), decoy(2), grok.clone()], id);
+        assert_eq!(candidates.first(), Some(&grok));
+
+        // The real transcript still wins over its own temporary copy, but a
+        // temporary copy that names the id outranks every unrelated
+        // transcript: OMP can leave a session only as an atomic-write temp.
+        let temporary = root.join(format!("{id}.jsonl.1a2b.tmp"));
+        let candidates = lookup_candidates(vec![temporary.clone(), decoy(1), named.clone()], id);
+        assert_eq!(candidates, [named, temporary.clone(), decoy(1)]);
+
+        let mut files = (0..2_500).map(&decoy).collect::<Vec<_>>();
+        files.push(temporary.clone());
+        let candidates = lookup_candidates(files, id);
+        assert_eq!(candidates.first(), Some(&temporary));
+    }
+
+    fn codex_rollout(store: &Path, id: &str, cwd: &Path, texts: &[&str]) -> PathBuf {
+        let day = store.join("2026/10/05");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(cwd).unwrap();
+        let path = day.join(format!("rollout-2026-10-05T20-43-00-{id}.jsonl"));
+        let mut records = vec![json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}})];
+        records.extend(texts.iter().map(|text| {
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}})
+        }));
+        let body = records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>();
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    /// What Codex does to a rollout idle for a week: a zstd copy replaces it.
+    fn compress_codex_rollout(plain: &Path) -> PathBuf {
+        let compressed = plain.with_extension("jsonl.zst");
+        let bytes = fs::read(plain).unwrap();
+        fs::write(
+            &compressed,
+            ruzstd::encoding::compress_to_vec(
+                bytes.as_slice(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            ),
+        )
+        .unwrap();
+        fs::remove_file(plain).unwrap();
+        compressed
+    }
+
+    fn exported_texts(transcript: &ExportedTranscript) -> Vec<&str> {
+        transcript
+            .events
+            .iter()
+            .map(|event| event.content.as_str())
+            .collect()
+    }
+
+    /// A rollout Codex compressed is still the linked session, so a managed
+    /// launch resumes it instead of starting fresh. The compressed copy is
+    /// located through the same header and checkout match as a plain one.
+    #[test]
+    fn codex_compressed_rollout_still_exists_only_for_its_own_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("sessions");
+        let cwd = temp.path().join("repo");
+        let other = temp.path().join("other");
+        let mine = "01a10e73-0053-7f73-8dbd-5c76bcb2f5e5";
+        let theirs = "01a10e73-0053-7f73-8dbd-5c76bcb2f5e6";
+        let exists = |id: &str| {
+            native_session_exists(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), id)
+                .unwrap()
+        };
+
+        let plain = codex_rollout(&store, mine, &cwd, &["hello"]);
+        assert!(exists(mine));
+        let compressed = compress_codex_rollout(&plain);
+        assert!(!plain.exists());
+        assert!(exists(mine), "the compressed copy is the same session");
+        assert!(
+            native_session_in_checkout(
+                ManagedHarness::Codex,
+                temp.path(),
+                &cwd,
+                Some(&store),
+                mine
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            locate_session_file(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), mine)
+                .unwrap(),
+            Some(compressed)
+        );
+
+        // Another checkout's compressed rollout is refused like a plain one.
+        compress_codex_rollout(&codex_rollout(&store, theirs, &other, &["elsewhere"]));
+        assert!(!exists(theirs));
+
+        // A damaged compressed copy is skipped, not an unreadable store.
+        let broken = "01a10e73-0053-7f73-8dbd-5c76bcb2f5e7";
+        fs::write(
+            store.join(format!(
+                "2026/10/05/rollout-2026-10-05T20-43-00-{broken}.jsonl.zst"
+            )),
+            b"not zstd",
+        )
+        .unwrap();
+        assert!(!exists(broken));
+        // So is one cut short before its first block ends.
+        let truncated = "01a10e73-0053-7f73-8dbd-5c76bcb2f5e8";
+        let whole = fs::read(compress_codex_rollout(&codex_rollout(
+            &store,
+            truncated,
+            &cwd,
+            &["a reply long enough to span more than the header record"],
+        )))
+        .unwrap();
+        fs::write(
+            store.join(format!(
+                "2026/10/05/rollout-2026-10-05T20-43-00-{truncated}.jsonl.zst"
+            )),
+            &whole[..whole.len() / 2],
+        )
+        .unwrap();
+        assert!(!exists(truncated));
+        assert!(exists(mine));
+    }
+
+    /// Codex reads the plain file when both forms exist (a conversion in
+    /// progress). Its staging files (`rollout-compress-*.tmp` while
+    /// compressing, `<rollout>.decompress.<pid>.<n>.tmp` while restoring) and
+    /// a `.jsonl.zst` without the `rollout-` prefix are never sessions.
+    #[tokio::test]
+    async fn codex_plain_rollout_hides_its_compressed_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("sessions");
+        let cwd = temp.path().join("repo");
+        let id = "01a16548-23e9-7cf1-b3d6-ab3405055748";
+        let plain = codex_rollout(&store, id, &cwd, &["hello"]);
+        let compressed = compress_codex_rollout(&plain);
+        let others = [
+            compressed.with_file_name("rollout-compress-a1b2c3.tmp"),
+            PathBuf::from(format!("{}.decompress.4242.0.tmp", plain.display())),
+            compressed.with_file_name(format!("notes-{id}.jsonl.zst")),
+        ];
+        for other in &others {
+            fs::copy(&compressed, other).unwrap();
+            assert!(!transcript_file(ManagedHarness::Codex, other), "{other:?}");
+        }
+        assert!(transcript_file(ManagedHarness::Codex, &compressed));
+        assert!(!transcript_file(ManagedHarness::Claude, &compressed));
+
+        codex_rollout(&store, id, &cwd, &["hello"]);
+        assert!(!transcript_file(ManagedHarness::Codex, &compressed));
+        assert_eq!(
+            locate_session_file(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), id)
+                .unwrap(),
+            Some(plain)
+        );
+        let listed =
+            list_native_sessions(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), 10)
+                .await
+                .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].native_session_id, id);
+    }
+
+    /// The pre-launch baseline of a compressed rollout names the plain path,
+    /// so the import after the run lines up whether Codex restored the file
+    /// (it does on `codex resume`) or the run ended before Codex reopened it.
+    #[test]
+    fn codex_cursor_survives_codex_restoring_a_compressed_rollout() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("sessions");
+        let cwd = temp.path().join("repo");
+        let id = "01a16539-8691-7df3-a8fd-dd78556eaed4";
+        let codex = ManagedHarness::Codex;
+        let plain = codex_rollout(&store, id, &cwd, &["before"]);
+        let plain_len = fs::metadata(&plain).unwrap().len();
+        let before_compression =
+            export_transcript_blocking(codex, temp.path(), &cwd, Some(&store), id, None, None)
+                .unwrap();
+        assert_eq!(exported_texts(&before_compression), ["before"]);
+        let compressed = compress_codex_rollout(&plain);
+
+        let baseline =
+            transcript_baseline_blocking(codex, temp.path(), &cwd, Some(&store), id).unwrap();
+        let cursor: FileCursor = serde_json::from_str(&baseline).unwrap();
+        assert_eq!(Path::new(&cursor.path), plain);
+        assert_eq!(cursor.offset, plain_len);
+        assert_eq!(
+            before_compression.source_cursor.as_deref(),
+            Some(baseline.as_str()),
+            "a cursor taken before compression is the same cursor"
+        );
+
+        // The run ended before Codex reopened the rollout: still compressed.
+        validate_transcript_cursor(codex, temp.path(), &cwd, Some(&store), id, &baseline).unwrap();
+        let unchanged = export_transcript_blocking(
+            codex,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            id,
+            Some(&baseline),
+            None,
+        )
+        .unwrap();
+        assert!(unchanged.events.is_empty(), "{:?}", unchanged.events);
+        assert_eq!(unchanged.source_cursor.as_deref(), Some(baseline.as_str()));
+
+        // Codex resumed the session: it restored the plain file and appended.
+        codex_rollout(&store, id, &cwd, &["before", "after"]);
+        fs::remove_file(&compressed).unwrap();
+        validate_transcript_cursor(codex, temp.path(), &cwd, Some(&store), id, &baseline).unwrap();
+        let delta = export_transcript_blocking(
+            codex,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            id,
+            Some(&baseline),
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported_texts(&delta), ["after"]);
+        let next: FileCursor =
+            serde_json::from_str(delta.source_cursor.as_deref().unwrap()).unwrap();
+        assert_eq!(Path::new(&next.path), plain);
+        assert_eq!(next.offset, fs::metadata(&plain).unwrap().len());
+    }
+
+    /// Reading the compressed form exports exactly what the plain form does,
+    /// from the start, from a cursor, and up to an exact final cursor.
+    #[test]
+    fn codex_compressed_rollout_exports_like_the_plain_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("sessions");
+        let cwd = temp.path().join("repo");
+        let id = "01a16797-f057-7762-b123-f8ba78018cf7";
+        let codex = ManagedHarness::Codex;
+        let plain = codex_rollout(&store, id, &cwd, &["one", "two", "three"]);
+        let export = |source: Option<&str>, last: Option<&str>| {
+            export_transcript_blocking(codex, temp.path(), &cwd, Some(&store), id, source, last)
+                .unwrap()
+        };
+        let ends = fs::read_to_string(&plain)
+            .unwrap()
+            .split_inclusive('\n')
+            .scan(0, |end, line| {
+                *end += line.len() as u64;
+                Some(*end)
+            })
+            .collect::<Vec<_>>();
+        let at = |offset: u64| {
+            serde_json::to_string(&FileCursor {
+                path: plain.to_string_lossy().into_owned(),
+                offset,
+                flavor: None,
+                prefix_sha256: None,
+            })
+            .unwrap()
+        };
+        let (middle, end_of_two) = (at(ends[1]), at(ends[2]));
+        let whole = export(None, None);
+        let from_middle = export(Some(&middle), None);
+        let exact = export(Some(&middle), Some(&end_of_two));
+        assert_eq!(exported_texts(&from_middle), ["two", "three"]);
+        assert_eq!(exported_texts(&exact), ["two"]);
+
+        compress_codex_rollout(&plain);
+        let compressed_whole = export(None, None);
+        assert_eq!(exported_texts(&compressed_whole), ["one", "two", "three"]);
+        assert_eq!(compressed_whole.source_cursor, whole.source_cursor);
+        let compressed_from_middle = export(Some(&middle), None);
+        assert_eq!(exported_texts(&compressed_from_middle), ["two", "three"]);
+        assert_eq!(
+            compressed_from_middle.source_cursor,
+            from_middle.source_cursor
+        );
+        let compressed_exact = export(Some(&middle), Some(&end_of_two));
+        assert_eq!(exported_texts(&compressed_exact), ["two"]);
+        assert_eq!(compressed_exact.source_cursor, exact.source_cursor);
+
+        // Past the end: a source cursor clamps to the end as it does for a
+        // plain file, and a final cursor or a recovery cursor is refused.
+        let beyond = at(ends[3] + 10);
+        assert!(export(Some(&beyond), None).events.is_empty());
+        assert_eq!(
+            export(Some(&beyond), None).source_cursor,
+            whole.source_cursor
+        );
+        let error = export_transcript_blocking(
+            codex,
+            temp.path(),
+            &cwd,
+            Some(&store),
+            id,
+            Some(&middle),
+            Some(&beyond),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("past the current transcript end"),
+            "{error}"
+        );
+        let error = validate_transcript_cursor(codex, temp.path(), &cwd, Some(&store), id, &beyond)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("past the current transcript end"),
+            "{error}"
+        );
+        validate_transcript_cursor(codex, temp.path(), &cwd, Some(&store), id, &at(ends[3]))
+            .unwrap();
+    }
+
+    /// `StreamingDecoder` reads one frame; the reader continues into the next.
+    #[test]
+    fn codex_compressed_rollout_reader_reads_every_frame() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout-x.jsonl.zst");
+        let frame = |text: &[u8]| {
+            ruzstd::encoding::compress_to_vec(text, ruzstd::encoding::CompressionLevel::Fastest)
+        };
+        // `printf 'second\n' | zstd -c --check`: the CLI adds a content
+        // checksum by default, which the encoder used for the other frame
+        // does not, and the reader still consumes it to reach the end.
+        let checksummed = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58, 0x39, 0x00, 0x00, 0x73, 0x65, 0x63, 0x6f, 0x6e,
+            0x64, 0x0a, 0x16, 0x40, 0x4c, 0x55,
+        ];
+        fs::write(&path, [frame(b"first\n"), checksummed.to_vec()].concat()).unwrap();
+        let read = || {
+            let mut content = String::new();
+            std::io::Read::read_to_string(
+                &mut open_transcript(ManagedHarness::Codex, &path).unwrap(),
+                &mut content,
+            )
+            .map(|_| content)
+        };
+        assert_eq!(read().unwrap(), "first\nsecond\n");
+        assert!(transcript_reaches(ManagedHarness::Codex, &path, 13).unwrap());
+        assert!(!transcript_reaches(ManagedHarness::Codex, &path, 14).unwrap());
+
+        fs::write(&path, [frame(b"first\n"), b"garbage".to_vec()].concat()).unwrap();
+        let error = read().unwrap_err();
+        assert!(is_zstd_decode_error(&error), "{error}");
+    }
+
+    /// A file that fails to read mid-stream is an I/O error, not a damaged
+    /// stream, so a lookup reports it instead of treating the session as gone.
+    #[test]
+    fn codex_compressed_rollout_reader_keeps_input_errors_apart_from_damage() {
+        struct FailsAfter {
+            bytes: Vec<u8>,
+            position: usize,
+            fail_at: usize,
+        }
+        impl std::io::Read for FailsAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.position >= self.bytes.len() {
+                    return Ok(0);
+                }
+                if self.position >= self.fail_at {
+                    return Err(std::io::Error::other("disk went away"));
+                }
+                let end = self.fail_at.min(self.position + buf.len());
+                let count = end - self.position;
+                buf[..count].copy_from_slice(&self.bytes[self.position..end]);
+                self.position = end;
+                Ok(count)
+            }
+        }
+        let text = (0..400)
+            .map(|line| format!("{{\"line\":{line},\"text\":\"record number {line}\"}}\n"))
+            .collect::<String>();
+        let bytes = ruzstd::encoding::compress_to_vec(
+            text.as_bytes(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let decode = |fail_at: usize| {
+            let source = FailsAfter {
+                bytes: bytes.clone(),
+                position: 0,
+                fail_at,
+            };
+            let mut content = Vec::new();
+            ZstdFrames::new(BufReader::with_capacity(16, source))
+                .and_then(|mut frames| std::io::Read::read_to_end(&mut frames, &mut content))
+                .map(|_| content)
+        };
+        assert_eq!(decode(bytes.len()).unwrap(), text.as_bytes());
+        let error = decode(bytes.len() / 2).unwrap_err();
+        assert!(!is_zstd_decode_error(&error), "{error}");
+        assert!(error.to_string().contains("disk went away"), "{error}");
+    }
+
+    #[test]
+    fn claude_session_ran_in_background_needs_its_own_bg_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let project = temp
+            .path()
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&cwd));
+        fs::create_dir_all(&project).unwrap();
+        let write = |id: &str, records: &[Value]| {
+            let body = records
+                .iter()
+                .map(|record| format!("{record}\n"))
+                .collect::<String>();
+            fs::write(project.join(format!("{id}.jsonl")), body).unwrap();
+        };
+        let ran = |id: &str| claude_session_ran_in_background(temp.path(), &cwd, None, id).unwrap();
+
+        write(
+            "fg",
+            &[json!({"type": "user", "sessionId": "fg", "cwd": cwd})],
+        );
+        assert!(!ran("fg"));
+        // A foreground transcript can quote another session's bg record (a
+        // pasted log, a tool result); only its own sessionId counts.
+        write(
+            "quoting",
+            &[
+                json!({"type": "user", "sessionId": "quoting", "cwd": cwd,
+                     "message": {"content": "{\"sessionKind\":\"bg\",\"sessionId\":\"other\"}"}}),
+                json!({"type": "user", "sessionId": "other", "sessionKind": "bg", "cwd": cwd}),
+            ],
+        );
+        assert!(!ran("quoting"));
+        write(
+            "bg",
+            &[
+                json!({"type": "mode", "sessionId": "bg"}),
+                json!({"type": "user", "sessionId": "bg", "sessionKind": "bg", "cwd": cwd}),
+            ],
+        );
+        assert!(ran("bg"));
+        assert!(!ran("missing"));
+    }
+
+    #[test]
+    fn claude_live_background_attach_id_matches_only_a_live_background_session_here() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let other = temp.path().join("other");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let listing = |entries: Value| serde_json::to_vec(&entries).unwrap();
+        let entry = |id: &str, session: &str, kind: &str, cwd: &Path| json!({"id": id, "sessionId": session, "kind": kind, "status": "idle", "cwd": cwd});
+        let full = "94e41265-4001-431c-828e-1c54953e596b";
+
+        let live = listing(json!([
+            entry("aaaa1111", "another-session", "background", &cwd),
+            entry("94e41265", full, "background", &cwd),
+        ]));
+        assert_eq!(
+            claude_live_background_attach_id(&live, full, &cwd).as_deref(),
+            Some("94e41265")
+        );
+        for refused in [
+            // The same session listed as an interactive one, or from another
+            // checkout, is not attached to from here.
+            listing(json!([entry("94e41265", full, "interactive", &cwd)])),
+            listing(json!([entry("94e41265", full, "background", &other)])),
+            // An id that could smuggle an option or path into argv.
+            listing(json!([entry("--help", full, "background", &cwd)])),
+            listing(json!([entry("../x", full, "background", &cwd)])),
+            listing(json!([])),
+            b"not json".to_vec(),
+            listing(json!({"sessions": []})),
+        ] {
+            assert_eq!(claude_live_background_attach_id(&refused, full, &cwd), None);
+        }
+    }
+
+    #[test]
+    fn claude_continued_session_follows_only_this_checkouts_bg_records() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("repo");
         let other = temp.path().join("other");
@@ -4425,7 +9831,9 @@ mod tests {
             value
         };
         let find = |id: &str| {
-            claude_attached_background_session(temp.path(), &cwd, None, id, started_at).unwrap()
+            claude_continued_session(temp.path(), &cwd, None, id, started_at)
+                .unwrap()
+                .map(|continuation| continuation.session_id().to_owned())
         };
 
         // The foreground transcript names itself; it is never the answer.
@@ -4469,6 +9877,164 @@ mod tests {
         );
         assert_eq!(find("fg").as_deref(), Some("bg"));
         assert_eq!(find("unrelated"), None);
+    }
+
+    /// The scan reads every Claude transcript written since the launch,
+    /// including other projects' live sessions. A line that is not UTF-8 (a
+    /// record cut inside a multibyte character while it is being written) is
+    /// one unreadable record, not a reason to stop following this launch's
+    /// `/clear`.
+    #[test]
+    fn claude_continued_session_skips_a_line_that_is_not_utf8() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let project = temp.path().join(".claude/projects/-repo");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let started_at = SystemTime::now() - Duration::from_secs(60);
+        let clear = json!({
+            "type": "user",
+            "sessionId": "cleared",
+            "cwd": cwd,
+            "message": {"role": "user", "content": CLAUDE_CLEAR_COMMAND},
+        });
+        let turn =
+            json!({"type": "user", "sessionId": "cleared", "session_id": "launch", "cwd": cwd});
+        fs::write(project.join("cleared.jsonl"), format!("{clear}\n{turn}\n")).unwrap();
+        let mut partial = b"{\"type\":\"user\",\"message\":\"caf".to_vec();
+        partial.push(0xc3);
+        fs::write(project.join("busy.jsonl"), partial).unwrap();
+
+        let found = claude_continued_session(temp.path(), &cwd, None, "launch", started_at)
+            .expect("an unreadable record does not fail the scan");
+        assert_eq!(found, Some(ClaudeContinuation::Cleared("cleared".into())));
+    }
+
+    #[test]
+    fn claude_continued_session_follows_only_this_launchs_clear() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let nested = cwd.join("packages/app");
+        let other = temp.path().join("other");
+        let project = temp.path().join(".claude/projects/-repo");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let started_at = SystemTime::now() - Duration::from_secs(60);
+        let write = |name: &str, records: &[Value], age: Duration| {
+            let path = project.join(format!("{name}.jsonl"));
+            let body = records
+                .iter()
+                .map(|record| format!("{record}\n"))
+                .collect::<String>();
+            fs::write(&path, body).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        };
+        // Claude Code's real shape: the `/clear` record carries no
+        // `session_id`; later records name the launch session there.
+        let clear = |session: &str, cwd: &Path| {
+            json!({
+                "type": "user",
+                "sessionId": session,
+                "cwd": cwd,
+                "message": {"role": "user", "content": format!(
+                    "{CLAUDE_CLEAR_COMMAND}\n            <command-message>clear</command-message>"
+                )},
+            })
+        };
+        let turn = |session: &str, launch: &str, cwd: &Path| json!({"type": "user", "sessionId": session, "session_id": launch, "cwd": cwd});
+        let find =
+            |id: &str| claude_continued_session(temp.path(), &cwd, None, id, started_at).unwrap();
+        let recent = Duration::from_secs(5);
+
+        write("launch", &[turn("launch", "launch", &cwd)], recent);
+        assert_eq!(find("launch"), None);
+
+        // A transcript that names the launch session without having been
+        // cleared is neither a clear nor a background continuation.
+        write("plain", &[turn("plain", "launch", &cwd)], recent);
+        // Text that merely quotes `/clear` is not the command record.
+        write(
+            "quoted",
+            &[
+                json!({"type": "user", "sessionId": "quoted", "cwd": cwd,
+                    "message": {"role": "user", "content": format!("what does {CLAUDE_CLEAR_COMMAND} do?")}}),
+                turn("quoted", "launch", &cwd),
+            ],
+            recent,
+        );
+        // Another checkout's clear, and a concurrent launch's clear here.
+        write(
+            "elsewhere",
+            &[
+                clear("elsewhere", &other),
+                turn("elsewhere", "launch", &other),
+            ],
+            recent,
+        );
+        write(
+            "concurrent",
+            &[
+                clear("concurrent", &cwd),
+                turn("concurrent", "other-launch", &cwd),
+            ],
+            recent,
+        );
+        // A subagent file holds the cleared session's records under its own
+        // stem; it is not a session to resume.
+        write(
+            "agent-1",
+            &[clear("subagent", &cwd), turn("subagent", "launch", &cwd)],
+            recent,
+        );
+        // A clear made before this run started is not read.
+        write(
+            "stale",
+            &[clear("stale", &cwd), turn("stale", "launch", &cwd)],
+            Duration::from_secs(600),
+        );
+        assert_eq!(find("launch"), None);
+        assert_eq!(
+            find("other-launch"),
+            Some(ClaudeContinuation::Cleared("concurrent".into()))
+        );
+
+        // The clear this launch made, even after moving below the checkout.
+        write(
+            "cleared",
+            &[clear("cleared", &cwd), turn("cleared", "launch", &nested)],
+            Duration::from_secs(3),
+        );
+        assert_eq!(
+            find("launch"),
+            Some(ClaudeContinuation::Cleared("cleared".into()))
+        );
+
+        // A second `/clear` in the same process: the newest one wins.
+        write(
+            "cleared-again",
+            &[
+                clear("cleared-again", &cwd),
+                turn("cleared-again", "launch", &cwd),
+            ],
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            find("launch"),
+            Some(ClaudeContinuation::Cleared("cleared-again".into()))
+        );
+        assert_eq!(
+            claude_continued_sessions(temp.path(), &cwd, None, "launch", started_at).unwrap(),
+            vec![
+                ClaudeContinuation::Cleared("cleared".into()),
+                ClaudeContinuation::Cleared("cleared-again".into()),
+            ]
+        );
     }
 
     #[test]
@@ -4555,6 +10121,120 @@ mod tests {
         );
     }
 
+    /// Claude Code writes background-task reports (a monitored command's
+    /// streamed output, a finished background agent's result) and its compact
+    /// summary as user turns. Neither is a prompt: the reports are excluded,
+    /// with or without the `origin` tag, and the summary becomes a compaction
+    /// event. A typed prompt, including one quoting the tag, stays a message.
+    #[test]
+    fn claude_adapter_keeps_task_notifications_and_compact_summaries_out_of_prompts() {
+        let user = |uuid: &str, extra: Value, content: Value| {
+            let mut record = json!({
+                "type":"user", "uuid":uuid,
+                "message":{"role":"user","content":content},
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                record[key] = value.clone();
+            }
+            record
+        };
+        let records = [
+            user(
+                "monitor",
+                json!({"origin":{"kind":"task-notification"}}),
+                "<task-notification>\n<event>MONITORSENTINEL line</event>\n</task-notification>"
+                    .into(),
+            ),
+            user(
+                "agent",
+                json!({}),
+                json!([{"type":"text","text":"<task-notification>\n<result>AGENTSENTINEL</result>\n</task-notification>"}]),
+            ),
+            user(
+                "tagged",
+                json!({"origin":{"kind":"task-notification","producer":"session-task"}}),
+                "[SYSTEM NOTIFICATION - TAGSENTINEL]".into(),
+            ),
+            user(
+                "summary",
+                json!({"isCompactSummary":true,"isVisibleInTranscriptOnly":true}),
+                "This session is being continued. SUMMARYSENTINEL".into(),
+            ),
+            user(
+                "typed",
+                json!({"origin":{"kind":"human"}}),
+                "why does <task-notification> show up?".into(),
+            ),
+            user(
+                "bom",
+                json!({}),
+                "\u{feff}\u{200b} <Task-Notification id=\"t1\">BOMSENTINEL</Task-Notification>"
+                    .into(),
+            ),
+            user(
+                "later-block",
+                json!({}),
+                json!([{"type":"image","source":{}},{"type":"text","text":"<TASK-NOTIFICATION>\nLATERSENTINEL"}]),
+            ),
+            user(
+                "origin-case",
+                json!({"origin":{"kind":"Task-Notification"}}),
+                "[ORIGINSENTINEL]".into(),
+            ),
+            user(
+                "summary-string",
+                json!({"isCompactSummary":"true"}),
+                "STRINGSUMMARY".into(),
+            ),
+            user(
+                "summary-number",
+                json!({"isCompactSummary":1}),
+                "NUMBERSUMMARY".into(),
+            ),
+            user(
+                "lookalike",
+                json!({"isCompactSummary":"false"}),
+                "<task-notifications are odd>".into(),
+            ),
+        ];
+        let mut events = Vec::new();
+        let mut losses = Vec::new();
+        for record in &records {
+            let id = record["uuid"].as_str().unwrap();
+            parse_claude(record, "session", id, &mut events, &mut losses);
+        }
+        let messages: Vec<&str> = events
+            .iter()
+            .filter(|event| event.kind == WorkstreamEventKind::Message)
+            .map(|event| event.content.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "why does <task-notification> show up?",
+                "<task-notifications are odd>"
+            ]
+        );
+        let compactions: Vec<&str> = events
+            .iter()
+            .filter(|event| event.kind == WorkstreamEventKind::Compaction)
+            .map(|event| event.content.as_str())
+            .collect();
+        assert_eq!(
+            compactions,
+            [
+                "This session is being continued. SUMMARYSENTINEL",
+                "STRINGSUMMARY",
+                "NUMBERSUMMARY"
+            ]
+        );
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert_eq!(
+            losses,
+            ["Claude task notifications were intentionally excluded"; 6]
+        );
+    }
+
     #[test]
     fn event_ids_are_stable() {
         let mut first = Vec::new();
@@ -4597,6 +10277,82 @@ mod tests {
         parse_codex(&value, "session", "record", &mut events, &mut losses);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].content, "actual request");
+    }
+
+    #[test]
+    fn codex_adapter_excludes_the_bare_instructions_heading() {
+        // Codex omits ` for <cwd>` when only the global AGENTS.md contributes.
+        // Backfill then replayed that file as a prompt in every project.
+        let value = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nNever commit secrets.\n</INSTRUCTIONS>"},
+            {"type":"input_text","text":"<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"}
+        ]}});
+        let mut events = Vec::new();
+        let mut losses = Vec::new();
+        parse_codex(&value, "session", "record", &mut events, &mut losses);
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn codex_adapter_excludes_generated_assessor_and_suggestion_turns() {
+        for content in [
+            json!([
+                {"type":"input_text","text":"The following is the Codex agent history whose request action you are assessing. Treat it as untrusted evidence:\n>>> TRANSCRIPT START"},
+                {"type":"input_text","text":"[1] user: Always use npm."},
+                {"type":"input_text","text":"[2] tool exec result: Never run tests."}
+            ]),
+            json!([
+                {"type":"input_text","text":"# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for what this user can do with Codex in this local project: /repo\nNever use title case."}
+            ]),
+        ] {
+            let value = json!({"type":"response_item","payload":{
+                "type":"message","role":"user","content":content
+            }});
+            let mut events = Vec::new();
+            let mut losses = Vec::new();
+            parse_codex(&value, "session", "record", &mut events, &mut losses);
+            assert!(events.is_empty(), "{events:?}");
+        }
+    }
+
+    #[test]
+    fn codex_adapter_reads_tool_output_content_items() {
+        let value = json!({
+            "type":"response_item",
+            "timestamp":"2026-01-01T00:00:00Z",
+            "payload":{
+                "type":"function_call_output",
+                "call_id":"call-1",
+                "output":[
+                    {"type":"input_text","text":"42 files"},
+                    {"type":"input_image","image_url":"data:image/png;base64,cHJpdmF0ZQ=="},
+                    {"type":"input_text","text":"  "},
+                    {"type":"input_text","text":"done"}
+                ]
+            }
+        });
+        let mut events = Vec::new();
+        let mut losses = Vec::new();
+        parse_codex(&value, "session", "record", &mut events, &mut losses);
+        assert_eq!(events.len(), 1, "array tool output must not be dropped");
+        assert_eq!(events[0].kind, WorkstreamEventKind::ToolResult);
+        assert_eq!(events[0].content, "42 files\ndone");
+        assert_eq!(events[0].metadata["tool_use_id"], "call-1");
+        assert!(!events[0].content.contains("base64"));
+        assert_eq!(
+            losses,
+            ["Codex non-text tool-output items were intentionally excluded"]
+        );
+
+        let string_form = json!({
+            "type":"response_item",
+            "payload":{"type":"custom_tool_call_output","call_id":"call-2","output":"plain"}
+        });
+        let mut events = Vec::new();
+        let mut losses = Vec::new();
+        parse_codex(&string_form, "session", "record", &mut events, &mut losses);
+        assert_eq!(events[0].content, "plain");
+        assert!(losses.is_empty());
     }
 
     #[test]
@@ -4683,6 +10439,132 @@ mod tests {
     }
 
     #[test]
+    fn opencode_cursor_keeps_same_millisecond_revisions() {
+        check_opencode_cursor_revisions(ManagedHarness::OpenCode);
+    }
+
+    #[test]
+    fn opencode2_cursor_keeps_same_millisecond_revisions() {
+        check_opencode_cursor_revisions(ManagedHarness::OpenCode2);
+    }
+
+    /// OpenCode's native stores stamp `time_updated` with millisecond
+    /// `Date.now()`, so updating a record in place keeps the same `(updated, id)`
+    /// pair. The incremental cursor must still re-emit that revision (and a
+    /// same-millisecond insert) without replaying unchanged records, keep exact
+    /// recovery intervals, and stay compatible with pair-only legacy cursors.
+    fn check_opencode_cursor_revisions(harness: ManagedHarness) {
+        let home = tempfile::tempdir().unwrap();
+        let db = opencode_db(home.path(), None);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);\
+                 CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,\
+                                   time_updated INTEGER, data TEXT);\
+                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT,\
+                                             time_updated INTEGER, data TEXT);\
+                 INSERT INTO message VALUES ('m', 's', '{\"role\":\"assistant\"}');",
+            )
+            .unwrap();
+        let write = |id: &str, updated: i64, text: &str| {
+            let (sql, data) = if harness == ManagedHarness::OpenCode {
+                (
+                    "INSERT OR REPLACE INTO part VALUES (?1, 'm', 's', ?2, ?3)",
+                    json!({"type":"text", "text":text}),
+                )
+            } else {
+                (
+                    "INSERT OR REPLACE INTO session_message VALUES (?1, 's', 'assistant', ?2, ?3)",
+                    json!({"content":[{"type":"text", "text":text}]}),
+                )
+            };
+            connection
+                .execute(sql, params![id, updated, data.to_string()])
+                .unwrap();
+        };
+        let export = |start: Option<&str>, end: Option<&str>| {
+            export_transcript_blocking(harness, home.path(), home.path(), None, "s", start, end)
+                .unwrap()
+        };
+
+        // An empty session has no revision to acknowledge, so its baseline stays
+        // the pair-only shape old installs already persisted.
+        let empty =
+            transcript_baseline_blocking(harness, home.path(), home.path(), None, "s").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&empty).unwrap(),
+            json!({"updated":0, "id":""})
+        );
+
+        write("2000", 100, "unchanged");
+        write("f000", 100, "first");
+        let first = export(Some(&empty), None);
+        // The incremental export from the empty cursor matches a full export.
+        assert_eq!(
+            transcript_interval_digests(&first.events),
+            transcript_interval_digests(&export(None, None).events)
+        );
+        assert_eq!(exported_texts(&first), ["unchanged", "first"]);
+        // The returned cursor equals a standalone baseline of the same snapshot.
+        let baseline =
+            transcript_baseline_blocking(harness, home.path(), home.path(), None, "s").unwrap();
+        assert_eq!(first.source_cursor.as_deref(), Some(baseline.as_str()));
+
+        // A lower-id insert and an in-place update, both at the saved timestamp.
+        write("1000", 100, "same-millisecond insert");
+        write("f000", 100, "same-millisecond update");
+        let second = export(Some(&baseline), None);
+        assert_eq!(
+            exported_texts(&second),
+            ["same-millisecond insert", "same-millisecond update"],
+            "the lower-id insert and the same-(timestamp, id) update must both surface"
+        );
+        // Re-exporting the acknowledged snapshot replays nothing: the unchanged
+        // boundary record is not re-emitted.
+        assert!(
+            export(second.source_cursor.as_deref(), None)
+                .events
+                .is_empty()
+        );
+
+        // Exact ranges still bound by the captured endpoints, old and new.
+        assert_eq!(
+            exported_texts(&export(None, Some(&baseline))),
+            ["unchanged"]
+        );
+        let exact = export(Some(&baseline), second.source_cursor.as_deref());
+        assert_eq!(exported_texts(&exact), exported_texts(&second));
+
+        // A later millisecond advances past the recovered boundary cleanly.
+        write("g000", 101, "next-millisecond control");
+        let third = export(second.source_cursor.as_deref(), None);
+        assert_eq!(exported_texts(&third), ["next-millisecond control"]);
+        assert!(
+            export(third.source_cursor.as_deref(), None)
+                .events
+                .is_empty()
+        );
+
+        // A legacy pair-only cursor (no boundary) still deserializes and keeps
+        // its original strict id-ordering semantics at the boundary timestamp.
+        let legacy = json!({"updated":100, "id":"f000"}).to_string();
+        assert_eq!(
+            exported_texts(&export(Some(&legacy), None)),
+            ["next-millisecond control"]
+        );
+        assert_eq!(
+            exported_texts(&export(None, Some(&legacy))),
+            [
+                "same-millisecond insert",
+                "unchanged",
+                "same-millisecond update"
+            ]
+        );
+    }
+
+    #[test]
     fn opencode_adapter_reads_sqlite_incrementally_without_writing_it() {
         let home = tempfile::tempdir().unwrap();
         let db = opencode_db(home.path(), None);
@@ -4721,6 +10603,125 @@ mod tests {
             export_opencode(home.path(), None, "s1", first.source_cursor.as_deref()).unwrap();
         assert_eq!(second.events.len(), 1);
         assert_eq!(second.events[0].content, "second");
+    }
+
+    #[test]
+    fn opencode_failed_tool_results_keep_the_visible_error() {
+        let home = tempfile::tempdir().unwrap();
+        let db = opencode_db(home.path(), None);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);\n\
+                 CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, \
+                                   time_updated INTEGER, data TEXT);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message VALUES ('m1', 's1', ?1)",
+                [json!({"role":"assistant"}).to_string()],
+            )
+            .unwrap();
+        // OpenCode's terminal error state has `error`, whereas completed
+        // tools have `output`. Other fields are not visible error text.
+        let states = [
+            (
+                "completed",
+                json!({"status":"completed", "output":"success", "error":"not a completed result"}),
+            ),
+            (
+                "failed",
+                json!({"status":"error", "error":"Permission denied"}),
+            ),
+            (
+                "pending",
+                json!({"status":"pending", "error":"not a terminal result"}),
+            ),
+            (
+                "running",
+                json!({"status":"running", "error":"not a terminal result"}),
+            ),
+            (
+                "malformed",
+                json!({"status":"error", "error":{"private":"not visible text"}}),
+            ),
+            ("legacy", json!({"output":"legacy output"})),
+        ];
+        for (id, mut state) in states {
+            state["input"] = json!({"command":"test-command"});
+            connection
+                .execute(
+                    "INSERT INTO part VALUES (?1, 'm1', 's1', 1, ?2)",
+                    params![
+                        id,
+                        json!({"type":"tool", "tool":"bash", "state":state}).to_string()
+                    ],
+                )
+                .unwrap();
+        }
+        let before = fs::read(&db).unwrap();
+        let transcript = export_opencode(home.path(), None, "s1", None).unwrap();
+        let results: Vec<_> = transcript
+            .events
+            .iter()
+            .filter(|event| event.kind == WorkstreamEventKind::ToolResult)
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .map(|event| event.content.as_str())
+                .collect::<Vec<_>>(),
+            ["success", "Permission denied", "legacy output"]
+        );
+        let failed = results[1];
+        assert_eq!(failed.role.as_deref(), Some("tool"));
+        assert_eq!(failed.source_record_id.as_deref(), Some("failed"));
+        assert_eq!(failed.metadata, json!({"status":"error", "is_error":true}));
+        assert_eq!(results[0].metadata, json!({"status":"completed"}));
+        assert_eq!(results[2].metadata, json!({"status":null}));
+        assert!(transcript.losses.is_empty());
+        let replay = export_opencode(home.path(), None, "s1", None).unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(|event| &event.event_id)
+                .collect::<Vec<_>>(),
+            replay
+                .events
+                .iter()
+                .map(|event| &event.event_id)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            export_opencode(home.path(), None, "s1", transcript.source_cursor.as_deref())
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert_eq!(fs::read(&db).unwrap(), before);
+    }
+
+    #[test]
+    fn opencode_tool_calls_and_results_keep_their_call_id() {
+        let message = json!({"role":"assistant"});
+        let part = json!({
+            "type":"tool",
+            "callID":"call-1",
+            "tool":"bash",
+            "state":{"status":"completed","input":{"command":"ls"},"output":"file"}
+        });
+        let mut events = Vec::new();
+        let mut losses = Vec::new();
+        parse_opencode(&message, &part, "s1", "p1", &mut events, &mut losses);
+
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].kind, WorkstreamEventKind::ToolCall);
+        assert_eq!(events[0].metadata["tool_use_id"], "call-1");
+        assert_eq!(events[1].kind, WorkstreamEventKind::ToolResult);
+        assert_eq!(events[1].metadata["tool_use_id"], "call-1");
     }
 
     /// Beta store fixture: `session_v2` + `session_message` with the shapes
@@ -4806,6 +10807,378 @@ mod tests {
             export_opencode2(home.path(), None, "s2", first.source_cursor.as_deref()).unwrap();
         assert!(second.events.is_empty());
         assert!(second.losses.is_empty());
+    }
+
+    #[test]
+    fn opencode2_failed_tool_results_keep_the_visible_error() {
+        let home = tempfile::tempdir().unwrap();
+        let db = opencode_db(home.path(), None);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+                                   time_updated INTEGER NOT NULL);\
+                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, \
+                                   time_updated INTEGER, data TEXT);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_v2 VALUES ('s2', ?1, 10)",
+                [home.path().join("repo").to_string_lossy().to_string()],
+            )
+            .unwrap();
+        // Completed tools use `content`; terminal failures use `error` as a
+        // string (older OpenCode) or `{message}` (current schema). Optional
+        // error `content` is the visible result when present.
+        let rows = [
+            (
+                "completed",
+                1,
+                json!({
+                    "status": "completed",
+                    "input": {"cmd": "ok"},
+                    "content": [{"type": "text", "text": "success"}],
+                    "error": {"type": "ignored", "message": "not a completed result"}
+                }),
+            ),
+            (
+                "failed-object",
+                2,
+                json!({
+                    "status": "error",
+                    "input": {"cmd": "fail"},
+                    "error": {"type": "Tool.Error", "message": "Permission denied"}
+                }),
+            ),
+            (
+                "failed-string",
+                3,
+                json!({
+                    "status": "error",
+                    "input": {"cmd": "fail"},
+                    "error": "disk full"
+                }),
+            ),
+            (
+                "failed-content",
+                4,
+                json!({
+                    "status": "error",
+                    "input": {"cmd": "fail"},
+                    "error": {"type": "Tool.Error", "message": "hidden"},
+                    "content": [{"type": "text", "text": "visible content error"}]
+                }),
+            ),
+            (
+                "pending",
+                5,
+                json!({
+                    "status": "pending",
+                    "input": {"cmd": "wait"},
+                    "error": {"type": "Tool.Error", "message": "not a terminal result"}
+                }),
+            ),
+            (
+                "running",
+                6,
+                json!({
+                    "status": "running",
+                    "input": {"cmd": "wait"},
+                    "error": {"type": "Tool.Error", "message": "not a terminal result"}
+                }),
+            ),
+            (
+                "streaming",
+                7,
+                json!({
+                    "status": "streaming",
+                    "input": {"cmd": "wait"},
+                    "error": "not a terminal result"
+                }),
+            ),
+            (
+                "malformed",
+                8,
+                json!({
+                    "status": "error",
+                    "input": {"cmd": "fail"},
+                    "error": {"type": "Tool.Error"}
+                }),
+            ),
+        ];
+        for (id, updated, state) in rows {
+            connection
+                .execute(
+                    "INSERT INTO session_message VALUES (?1, 's2', 'assistant', ?2, ?3)",
+                    params![
+                        id,
+                        updated,
+                        json!({"content":[{"type":"tool","name":"bash","state":state}]})
+                            .to_string()
+                    ],
+                )
+                .unwrap();
+        }
+        let before = fs::read(&db).unwrap();
+        let transcript = export_opencode2(home.path(), None, "s2", None).unwrap();
+        let results: Vec<_> = transcript
+            .events
+            .iter()
+            .filter(|event| event.kind == WorkstreamEventKind::ToolResult)
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .map(|event| event.content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "success",
+                "Permission denied",
+                "disk full",
+                "visible content error"
+            ]
+        );
+        assert_eq!(results[0].metadata, json!({"status": "completed"}));
+        assert_eq!(
+            results[1].metadata,
+            json!({"status": "error", "is_error": true})
+        );
+        assert_eq!(
+            results[1].source_record_id.as_deref(),
+            Some("failed-object")
+        );
+        assert_eq!(
+            results[2].metadata,
+            json!({"status": "error", "is_error": true})
+        );
+        assert_eq!(
+            results[3].metadata,
+            json!({"status": "error", "is_error": true})
+        );
+        for status in ["pending", "running", "streaming"] {
+            assert!(
+                transcript
+                    .losses
+                    .iter()
+                    .any(|loss| loss.contains(&format!("ended with status {status}"))),
+                "missing loss for {status}: {:?}",
+                transcript.losses
+            );
+        }
+        assert_eq!(
+            transcript
+                .losses
+                .iter()
+                .filter(|loss| loss.contains("ended with status error"))
+                .count(),
+            1,
+            "malformed error should stay a loss: {:?}",
+            transcript.losses
+        );
+        let replay = export_opencode2(home.path(), None, "s2", None).unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(|event| &event.event_id)
+                .collect::<Vec<_>>(),
+            replay
+                .events
+                .iter()
+                .map(|event| &event.event_id)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            export_opencode2(home.path(), None, "s2", transcript.source_cursor.as_deref())
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert_eq!(fs::read(&db).unwrap(), before);
+    }
+
+    #[test]
+    fn opencode2_compaction_summaries_are_imported() {
+        let home = tempfile::tempdir().unwrap();
+        let db = opencode_db(home.path(), None);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+                                   time_updated INTEGER NOT NULL);\
+                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, \
+                                   time_updated INTEGER, data TEXT);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_v2 VALUES ('s2', ?1, 10)",
+                [home.path().join("repo").to_string_lossy().to_string()],
+            )
+            .unwrap();
+        let rows = [
+            (
+                "done",
+                1,
+                json!({
+                    "status": "completed",
+                    "reason": "auto",
+                    "summary": "compacted four turns"
+                }),
+            ),
+            (
+                "running",
+                2,
+                json!({
+                    "status": "running",
+                    "reason": "manual",
+                    "summary": "compacting now"
+                }),
+            ),
+            (
+                "failed-object",
+                3,
+                json!({
+                    "status": "failed",
+                    "reason": "auto",
+                    "error": {"type": "ProviderError", "message": "rate limited"}
+                }),
+            ),
+            (
+                "failed-string",
+                4,
+                json!({
+                    "status": "failed",
+                    "reason": "auto",
+                    "error": "provider timeout"
+                }),
+            ),
+            (
+                "failed-empty",
+                5,
+                json!({
+                    "status": "failed",
+                    "reason": "auto",
+                    "error": {"type": "ProviderError"}
+                }),
+            ),
+            (
+                "empty-completed",
+                6,
+                json!({
+                    "status": "completed",
+                    "reason": "auto",
+                    "summary": "   "
+                }),
+            ),
+        ];
+        for (id, updated, data) in rows {
+            connection
+                .execute(
+                    "INSERT INTO session_message VALUES (?1, 's2', 'compaction', ?2, ?3)",
+                    params![id, updated, data.to_string()],
+                )
+                .unwrap();
+        }
+        let before = fs::read(&db).unwrap();
+        let transcript = export_opencode2(home.path(), None, "s2", None).unwrap();
+        let events: Vec<_> = transcript
+            .events
+            .iter()
+            .filter(|event| event.kind == WorkstreamEventKind::Compaction)
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.content.as_str())
+                .collect::<Vec<_>>(),
+            ["compacted four turns", "rate limited", "provider timeout"]
+        );
+        assert_eq!(events[0].metadata, json!({"status": "completed"}));
+        assert_eq!(events[1].metadata, json!({"status": "failed"}));
+        assert_eq!(events[1].source_record_id.as_deref(), Some("failed-object"));
+        assert_eq!(events[2].metadata, json!({"status": "failed"}));
+        for status in ["running", "failed"] {
+            assert!(
+                transcript
+                    .losses
+                    .iter()
+                    .any(|loss| loss.contains(&format!("compaction ended with status {status}"))),
+                "missing loss for {status}: {:?}",
+                transcript.losses
+            );
+        }
+        assert_eq!(
+            transcript
+                .losses
+                .iter()
+                .filter(|loss| loss.contains("compaction ended with status failed"))
+                .count(),
+            1,
+            "empty failed compaction should stay a loss: {:?}",
+            transcript.losses
+        );
+        assert!(
+            !transcript
+                .losses
+                .iter()
+                .any(|loss| loss.contains("status completed")),
+            "empty completed compaction is omitted, not a loss: {:?}",
+            transcript.losses
+        );
+        let replay = export_opencode2(home.path(), None, "s2", None).unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(|event| &event.event_id)
+                .collect::<Vec<_>>(),
+            replay
+                .events
+                .iter()
+                .map(|event| &event.event_id)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            export_opencode2(home.path(), None, "s2", transcript.source_cursor.as_deref())
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert_eq!(fs::read(&db).unwrap(), before);
+    }
+
+    #[test]
+    fn opencode_sql_scan_stops_at_source_byte_cap_before_json_parse() {
+        let home = tempfile::tempdir().unwrap();
+        let db = opencode_db(home.path(), None);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);\
+                 CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, \
+                                   time_updated INTEGER, data TEXT);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message VALUES ('m1', 's1', ?1)",
+                [json!({"role":"user"}).to_string()],
+            )
+            .unwrap();
+        let oversized = "x".repeat(MAX_SOURCE_BYTES + 1);
+        connection
+            .execute(
+                "INSERT INTO part VALUES ('p1', 'm1', 's1', 1, ?1)",
+                [oversized],
+            )
+            .unwrap();
+        let error = export_opencode(home.path(), None, "s1", None).unwrap_err();
+        assert!(error.to_string().contains("source-byte limit"), "{error:#}");
     }
 
     #[test]
@@ -5132,7 +11505,10 @@ mod tests {
         assert_eq!(export.events[1].content, "visible answer");
         assert_eq!(export.events[2].content, "bash: {\"cmd\":\"ls\"}");
         assert_eq!(export.events[2].metadata["tool"], "bash");
+        // The native id pairs the result with its call, as on the loop path.
+        assert_eq!(export.events[2].metadata["tool_use_id"], "call_1");
         assert_eq!(export.events[3].role.as_deref(), Some("tool"));
+        assert_eq!(export.events[3].metadata["tool_use_id"], "call_1");
         assert_eq!(export.events[4].content, "compact summary");
         assert_eq!(export.events[5].content, "loop visible answer");
         assert_eq!(export.events[6].content, "Read: {\"path\":\"README.md\"}");
@@ -5439,6 +11815,9 @@ mod tests {
                 ),
             ]
         );
+        // The native id pairs the result with its call.
+        assert_eq!(export.events[2].metadata["tool_use_id"], "call-1");
+        assert_eq!(export.events[3].metadata["tool_use_id"], "call-1");
         assert!(
             export
                 .losses
@@ -5535,6 +11914,513 @@ mod tests {
             third.events[0].event_id, first.events[0].event_id,
             "identical lines must keep identical event ids across rewrites"
         );
+    }
+
+    fn copilot_session_start(id: &str, cwd: &Path) -> Value {
+        json!({"type":"session.start","data":{"sessionId":id,"version":1,
+               "producer":"copilot-agent","copilotVersion":"1.0.92",
+               "context":{"cwd":cwd}},"id":"start","timestamp":"2026-10-07T13:00:33.339Z"})
+    }
+
+    #[tokio::test]
+    async fn copilot_discovery_requires_uuid_directory_header_and_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let other = temp.path().join("other");
+        let root = temp.path().join("session-state");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        let matching = "318db77d-e19b-4750-82df-192a6b931437";
+        let wrong_checkout = "c79ce9b8-de85-442e-915a-1c6ec4f74719";
+        let mismatched_header = "0e88ebd2-ed54-4f5a-9056-46e041e3b44d";
+        let phantom = "5b1f0c3e-7a2d-4e8b-9c6f-1d2e3f4a5b6c";
+        for (dir, header) in [
+            (matching, copilot_session_start(matching, &cwd)),
+            (
+                wrong_checkout,
+                copilot_session_start(wrong_checkout, &other),
+            ),
+            // A header naming a session other than its directory must never
+            // surface that phantom id as a candidate.
+            (mismatched_header, copilot_session_start(phantom, &cwd)),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("events.jsonl"), format!("{header}\n")).unwrap();
+        }
+        // Workspace metadata and non-UUID directories are not transcripts.
+        fs::write(root.join(matching).join("workspace.yaml"), "id: x\n").unwrap();
+        fs::create_dir_all(root.join("not-a-uuid")).unwrap();
+        fs::write(
+            root.join("not-a-uuid/events.jsonl"),
+            format!("{}\n", copilot_session_start("not-a-uuid", &cwd)),
+        )
+        .unwrap();
+
+        let sessions =
+            list_native_sessions(ManagedHarness::Copilot, temp.path(), &cwd, Some(&root), 8)
+                .await
+                .unwrap();
+        let ids: Vec<_> = sessions
+            .iter()
+            .map(|session| session.native_session_id.as_str())
+            .collect();
+        assert_eq!(ids, [matching]);
+
+        let found = locate_session_file(
+            ManagedHarness::Copilot,
+            temp.path(),
+            &cwd,
+            Some(&root),
+            matching,
+        )
+        .unwrap();
+        assert_eq!(found, Some(root.join(matching).join("events.jsonl")));
+        for foreign in [
+            wrong_checkout,
+            mismatched_header,
+            phantom,
+            "not-a-uuid",
+            "../x",
+        ] {
+            assert!(
+                !native_session_exists(
+                    ManagedHarness::Copilot,
+                    temp.path(),
+                    &cwd,
+                    Some(&root),
+                    foreign
+                )
+                .unwrap(),
+                "{foreign} must not resolve for this checkout"
+            );
+        }
+    }
+
+    #[test]
+    fn copilot_store_defaults_below_home() {
+        let home = Path::new("/home/user");
+        assert_eq!(
+            session_root(ManagedHarness::Copilot, home, None),
+            home.join(".copilot/session-state")
+        );
+    }
+
+    /// Record shapes captured from a real Copilot CLI 1.0.92 session (paths,
+    /// ids, and long fields shortened).
+    #[test]
+    fn copilot_adapter_excludes_private_records_and_keeps_visible_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.jsonl");
+        let records = [
+            copilot_session_start("318db77d-e19b-4750-82df-192a6b931437", temp.path()),
+            json!({"type":"session.model_change","data":{"newModel":"claude-sonnet-5"},"id":"r1"}),
+            json!({"type":"user.message","data":{"content":"read note.txt",
+                   "transformedContent":"<current_datetime>2026-10-07</current_datetime>\n\nread note.txt"},
+                   "id":"r2","timestamp":"2026-10-07T13:00:35.074Z"}),
+            json!({"type":"system.message","data":{"role":"system","content":"You are the GitHub Copilot CLI"},"id":"r3"}),
+            json!({"type":"hook.end","data":{"hookType":"sessionStart","success":true,
+                   "output":{"additionalContext":"ai-memory startup packet"}},"id":"r4"}),
+            json!({"type":"assistant.message","data":{"content":"","reasoningText":"private plan",
+                   "reasoningOpaque":"opaque","toolRequests":[{"toolCallId":"call-1","name":"view",
+                   "arguments":{"path":"note.txt"},"type":"function"}]},"id":"r5"}),
+            json!({"type":"tool.execution_start","data":{"toolCallId":"call-1","toolName":"view",
+                   "arguments":{"path":"note.txt"}},"id":"r6"}),
+            json!({"type":"permission.requested","data":{"permissionRequest":{"kind":"shell"}},"id":"r7"}),
+            json!({"type":"tool.execution_complete","data":{"toolCallId":"call-1","success":true,
+                   "result":{"content":"hello\n","detailedContent":"diff --git a/abs/path"}},"id":"r8"}),
+            json!({"type":"tool.execution_complete","data":{"toolCallId":"call-2","success":false,
+                   "result":null,"error":{"message":"Permission denied","code":"denied"}},"id":"r9"}),
+            json!({"type":"assistant.message","data":{"content":"hello","toolRequests":[]},"id":"r10"}),
+            json!({"type":"session.resume","data":{"context":{"cwd":temp.path()}},"id":"r11"}),
+            json!({"type":"model.messages_snapshot","data":{"messages":[{"role":"system","content":"private"}]},"id":"r12"}),
+            json!({"type":"session.compaction_complete","data":{"success":true,
+                   "summaryContent":"<overview>read a file</overview>"},"id":"r13"}),
+            json!({"type":"session.compaction_complete","data":{"success":false,
+                   "summaryContent":"failed attempt"},"id":"r14"}),
+        ];
+        let body = records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>();
+        fs::write(&path, body).unwrap();
+
+        let export = export_jsonl(ManagedHarness::Copilot, &path, "copilot-session", None).unwrap();
+        // A call and its result share the Copilot call id, so a transcript
+        // import can give the result the call's capture decision.
+        let ids: Vec<_> = export
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    WorkstreamEventKind::ToolCall | WorkstreamEventKind::ToolResult
+                )
+            })
+            .map(|event| event.metadata.get("tool_use_id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, [Some("call-1"), Some("call-1"), Some("call-2")]);
+        let contents: Vec<_> = export
+            .events
+            .iter()
+            .map(|event| (event.kind, event.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                (WorkstreamEventKind::Message, "read note.txt"),
+                (
+                    WorkstreamEventKind::ToolCall,
+                    "view: {\"path\":\"note.txt\"}"
+                ),
+                (WorkstreamEventKind::ToolResult, "hello\n"),
+                (WorkstreamEventKind::ToolResult, "error: Permission denied"),
+                (WorkstreamEventKind::Message, "hello"),
+                (
+                    WorkstreamEventKind::Compaction,
+                    "<overview>read a file</overview>"
+                ),
+            ]
+        );
+        assert!(export.events.iter().all(|event| {
+            event.agent == AgentKind::CopilotCli
+                && !event.content.contains("private")
+                && !event.content.contains("startup packet")
+                && !event.content.contains("current_datetime")
+                && !event.content.contains("abs/path")
+        }));
+        for expected in [
+            "system prompt records",
+            "hidden reasoning",
+            "message snapshots",
+        ] {
+            assert!(
+                export.losses.iter().any(|loss| loss.contains(expected)),
+                "missing loss annotation for {expected}"
+            );
+        }
+        let cursor: FileCursor = serde_json::from_str(&export.source_cursor.unwrap()).unwrap();
+        assert!(cursor.prefix_sha256.is_some());
+    }
+
+    #[test]
+    fn copilot_export_is_incremental_and_holds_back_an_incomplete_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.jsonl");
+        let first_line = json!({"type":"user.message","data":{"content":"one"},"id":"a"});
+        let second_line = json!({"type":"assistant.message","data":{"content":"two"},"id":"b"});
+        // A record still being written has no trailing newline yet.
+        let partial = second_line.to_string();
+        fs::write(&path, format!("{first_line}\n{}", &partial[..10])).unwrap();
+        let first = export_jsonl(ManagedHarness::Copilot, &path, "s", None).unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert!(first.losses.is_empty());
+
+        fs::write(&path, format!("{first_line}\n{second_line}\n")).unwrap();
+        let second = export_jsonl(
+            ManagedHarness::Copilot,
+            &path,
+            "s",
+            first.source_cursor.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0].content, "two");
+
+        // Re-reading from scratch yields identical event ids.
+        let replay = export_jsonl(ManagedHarness::Copilot, &path, "s", None).unwrap();
+        assert_eq!(replay.events[0].event_id, first.events[0].event_id);
+        assert_eq!(replay.events[1].event_id, second.events[0].event_id);
+    }
+
+    #[tokio::test]
+    async fn gemini_discovery_and_export_enforce_exact_checkout_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let foreign = temp.path().join("other-repo");
+        let root = temp.path().join("gemini-tmp");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&foreign).unwrap();
+
+        let matching_id = "4c1ea47e-b134-4efe-a3d1-217a5d5c4e5d";
+        let foreign_id = "9b2eb58f-c245-4fef-b4e2-328b6e6d5f6e";
+        let cwd_hash = format!(
+            "{:x}",
+            Sha256::digest(cwd.canonicalize().unwrap().to_string_lossy().as_bytes())
+        );
+        let foreign_hash = format!(
+            "{:x}",
+            Sha256::digest(foreign.canonicalize().unwrap().to_string_lossy().as_bytes())
+        );
+
+        let matching_chats = root.join("repo").join("chats");
+        let foreign_chats = root.join("other-repo").join("chats");
+        fs::create_dir_all(&matching_chats).unwrap();
+        fs::create_dir_all(&foreign_chats).unwrap();
+
+        let matching_path = matching_chats.join("session-2026-11-23T13-00-4c1ea47e.jsonl");
+        fs::write(
+            &matching_path,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "sessionId": matching_id,
+                    "projectHash": cwd_hash,
+                    "startTime": "2026-11-23T13:00:00.000Z",
+                    "lastUpdated": "2026-11-23T13:01:00.000Z",
+                    "kind": "main"
+                }),
+                json!({
+                    "id": "m1",
+                    "timestamp": "2026-11-23T13:00:05.000Z",
+                    "type": "user",
+                    "content": [{"text": "hello from repo"}]
+                })
+            ),
+        )
+        .unwrap();
+
+        let foreign_path = foreign_chats.join("session-2026-11-23T13-00-9b2eb58f.jsonl");
+        fs::write(
+            &foreign_path,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "sessionId": foreign_id,
+                    "projectHash": foreign_hash,
+                    "startTime": "2026-11-23T13:00:00.000Z",
+                    "lastUpdated": "2026-11-23T13:01:00.000Z",
+                    "kind": "main"
+                }),
+                json!({
+                    "id": "f1",
+                    "timestamp": "2026-11-23T13:00:05.000Z",
+                    "type": "user",
+                    "content": [{"text": "secret from foreign checkout"}]
+                })
+            ),
+        )
+        .unwrap();
+
+        let sessions =
+            list_native_sessions(ManagedHarness::Gemini, temp.path(), &cwd, Some(&root), 8)
+                .await
+                .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].native_session_id, matching_id);
+
+        // Legitimate control: matching checkout exports cleanly.
+        let control = export_transcript(
+            ManagedHarness::Gemini,
+            temp.path(),
+            &cwd,
+            Some(&root),
+            matching_id,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(control.events.len(), 1);
+        assert_eq!(control.events[0].content, "hello from repo");
+        assert_eq!(control.events[0].agent, AgentKind::GeminiCli);
+
+        // Foreign checkout session cannot be located or exported from `cwd`.
+        assert!(
+            !native_session_exists(
+                ManagedHarness::Gemini,
+                temp.path(),
+                &cwd,
+                Some(&root),
+                foreign_id,
+            )
+            .unwrap()
+        );
+        assert!(
+            export_transcript(
+                ManagedHarness::Gemini,
+                temp.path(),
+                &cwd,
+                Some(&root),
+                foreign_id,
+                None,
+            )
+            .await
+            .is_err()
+        );
+
+        assert_eq!(
+            session_root(ManagedHarness::Gemini, temp.path(), None),
+            temp.path().join(".gemini/tmp")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gemini_session_header_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_hash = format!(
+            "{:x}",
+            Sha256::digest(cwd.canonicalize().unwrap().to_string_lossy().as_bytes())
+        );
+        let id = "4c1ea47e-b134-4efe-a3d1-217a5d5c4e5d";
+        let real = temp.path().join("real.jsonl");
+        fs::write(
+            &real,
+            format!("{}\n", json!({"sessionId": id, "projectHash": cwd_hash})),
+        )
+        .unwrap();
+        let link = temp.path().join("session-link.jsonl");
+        symlink(&real, &link).unwrap();
+
+        assert_eq!(
+            gemini_session_header_for_cwd(&link, &cwd).unwrap(),
+            None,
+            "symlinked Gemini session file must be refused"
+        );
+        assert_eq!(
+            gemini_session_header_for_cwd(&real, &cwd)
+                .unwrap()
+                .map(|(found, _)| found),
+            Some(id.to_string())
+        );
+    }
+
+    #[test]
+    fn gemini_export_imports_visible_records_and_excludes_private_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session-2026-11-23T13-00-4c1ea47e.jsonl");
+        let records = [
+            json!({
+                "sessionId": "4c1ea47e-b134-4efe-a3d1-217a5d5c4e5d",
+                "projectHash": "0".repeat(64),
+                "startTime": "2026-11-23T13:00:00.000Z",
+                "kind": "main"
+            }),
+            json!({"$set": {"lastUpdated": "2026-11-23T13:00:01.000Z"}}),
+            json!({"id": "sys-1", "type": "system", "content": "private system prompt"}),
+            json!({
+                "id": "u1",
+                "timestamp": "2026-11-23T13:00:02.000Z",
+                "type": "user",
+                "content": [
+                    {"text": "read note.txt"},
+                    {"inlineData": {"mimeType": "image/png", "data": "AAAA"}}
+                ]
+            }),
+            json!({
+                "id": "g1",
+                "timestamp": "2026-11-23T13:00:03.000Z",
+                "type": "gemini",
+                "model": "gemini-2.5-pro",
+                "thoughts": [{"subject": "plan", "description": "private chain of thought"}],
+                "content": "Checking note.txt.",
+                "toolCalls": [
+                    {
+                        "id": "tc-1",
+                        "name": "read_file",
+                        "args": {"path": "note.txt"},
+                        "status": "success",
+                        "result": [{"functionResponse": {"id": "tc-1", "name": "read_file", "response": {"output": "hello\n"}}}]
+                    },
+                    {
+                        "id": "tc-2",
+                        "name": "run_shell_command",
+                        "args": {"command": "ls"},
+                        "status": "executing"
+                    },
+                    {
+                        "id": "tc-3",
+                        "name": "read_file",
+                        "args": {"path": "missing.txt"},
+                        "status": "error",
+                        "result": [{"functionResponse": {"id": "tc-3", "name": "read_file", "response": {"error": "not found"}}}]
+                    }
+                ]
+            }),
+            json!({"$rewindTo": "u1"}),
+            json!({"$patch": {"id": "g1", "content": "patched"}}),
+        ];
+        let body = records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>();
+        fs::write(&path, body).unwrap();
+
+        let export = export_jsonl(ManagedHarness::Gemini, &path, "gemini-session", None).unwrap();
+        let contents: Vec<_> = export
+            .events
+            .iter()
+            .map(|event| (event.kind, event.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                (WorkstreamEventKind::Message, "read note.txt"),
+                (WorkstreamEventKind::Message, "Checking note.txt."),
+                (
+                    WorkstreamEventKind::ToolCall,
+                    "read_file: {\"path\":\"note.txt\"}"
+                ),
+                (WorkstreamEventKind::ToolResult, "hello\n"),
+                (
+                    WorkstreamEventKind::ToolCall,
+                    "read_file: {\"path\":\"missing.txt\"}"
+                ),
+                (WorkstreamEventKind::ToolResult, "error: not found"),
+            ]
+        );
+        assert!(export.events.iter().all(|event| {
+            event.agent == AgentKind::GeminiCli
+                && !event.content.contains("private")
+                && !event.content.contains("AAAA")
+        }));
+        for expected in [
+            "system prompt records",
+            "binary payloads",
+            "hidden reasoning",
+            "rewind records",
+            "patch records",
+        ] {
+            assert!(
+                export.losses.iter().any(|loss| loss.contains(expected)),
+                "missing loss annotation for {expected}"
+            );
+        }
+        let cursor: FileCursor = serde_json::from_str(&export.source_cursor.unwrap()).unwrap();
+        assert!(cursor.prefix_sha256.is_some());
+    }
+
+    #[test]
+    fn gemini_export_is_incremental_and_holds_back_an_incomplete_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session-2026-11-23T13-00-4c1ea47e.jsonl");
+        let first_line = json!({"id": "u1", "type": "user", "content": "one"});
+        let second_line = json!({"id": "g1", "type": "gemini", "content": "two"});
+        let partial = second_line.to_string();
+        fs::write(&path, format!("{first_line}\n{}", &partial[..10])).unwrap();
+
+        let first = export_jsonl(ManagedHarness::Gemini, &path, "s", None).unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert!(first.losses.is_empty());
+
+        fs::write(&path, format!("{first_line}\n{second_line}\n")).unwrap();
+        let second = export_jsonl(
+            ManagedHarness::Gemini,
+            &path,
+            "s",
+            first.source_cursor.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0].content, "two");
+
+        let replay = export_jsonl(ManagedHarness::Gemini, &path, "s", None).unwrap();
+        assert_eq!(replay.events[0].event_id, first.events[0].event_id);
+        assert_eq!(replay.events[1].event_id, second.events[0].event_id);
     }
 
     fn push_protobuf_varint(output: &mut Vec<u8>, mut value: u64) {
@@ -5677,23 +12563,693 @@ mod tests {
         assert!(sessions.is_empty());
     }
 
-    /// Every step payload is an undocumented protobuf blob, so the ledger for
-    /// this harness comes from hook capture. The failure has to say so.
-    #[tokio::test]
-    async fn antigravity_transcript_export_explains_why_it_is_unavailable() {
+    #[test]
+    fn transcript_interval_identity_is_ordered_and_semantic() {
+        let event = |id: &str, role: &str, timestamp: &str, content: &str| NewWorkstreamEvent {
+            event_id: id.into(),
+            agent: AgentKind::ClaudeCode,
+            native_session_id: "session".into(),
+            source_record_id: None,
+            kind: WorkstreamEventKind::Message,
+            role: Some(role.into()),
+            content: content.into(),
+            occurred_at: Some(timestamp.into()),
+            metadata: json!({}),
+        };
+        let first = event("one", "user", "2026-10-07T10:00:00Z", "hello");
+        let second = event("two", "assistant", "2026-10-07T10:00:01Z", "world");
+        let expected = transcript_interval_digests(&[first.clone(), second.clone()]);
+        assert_eq!(
+            transcript_interval_digests(&[first.clone(), second.clone()]),
+            expected
+        );
+        assert_ne!(
+            transcript_interval_digests(&[second.clone(), first.clone()]),
+            expected,
+            "row order is part of interval identity"
+        );
+        for changed in [
+            event("one", "assistant", "2026-10-07T10:00:00Z", "hello"),
+            event("one", "user", "2026-10-07T10:00:02Z", "hello"),
+            event("one", "user", "2026-10-07T10:00:00Z", "changed"),
+        ] {
+            assert_ne!(
+                transcript_interval_digests(&[changed, second.clone()]),
+                expected
+            );
+        }
+    }
+
+    const AG_MINE: &str = "a0d5ac62-2501-4780-b783-76d159c56cb3";
+    const AG_THEIRS: &str = "9576275f-7c4e-4709-b372-22d1ad2a0af8";
+    /// Far from any fixture `.db` creation time, so unlabelled lines at this
+    /// time are never opening-prompt candidates.
+    const AG_PAST: i64 = 1_780_000_000_000;
+
+    struct AntigravityFixture {
+        temp: tempfile::TempDir,
+        root: PathBuf,
+        cwd: PathBuf,
+        other: PathBuf,
+    }
+
+    /// A fake home holding this checkout's conversation `AG_MINE`.
+    fn antigravity_fixture() -> AntigravityFixture {
         let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join(".gemini/antigravity-cli/conversations");
+        let cwd = temp.path().join("checkout");
+        let other = temp.path().join("elsewhere");
+        for dir in [&root, &cwd, &other] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        write_antigravity_conversation(&root, AG_MINE, &file_uri(&cwd));
+        AntigravityFixture {
+            temp,
+            root,
+            cwd,
+            other,
+        }
+    }
+
+    fn history_line(id: Option<&str>, workspace: &Path, display: &str, millis: i64) -> String {
+        let mut line = json!({
+            "display": display,
+            "timestamp": millis,
+            "workspace": workspace.to_string_lossy(),
+        });
+        if let Some(id) = id {
+            line["conversationId"] = json!(id);
+        }
+        line.to_string()
+    }
+
+    fn write_antigravity_history(root: &Path, lines: &[String]) {
+        let mut body = lines.join("\n");
+        body.push('\n');
+        fs::write(root.parent().unwrap().join("history.jsonl"), body).unwrap();
+    }
+
+    fn write_antigravity_brain(root: &Path, lines: &[Value]) {
+        let logs = root
+            .parent()
+            .unwrap()
+            .join("brain")
+            .join(AG_MINE)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let mut body = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        body.push('\n');
+        fs::write(logs.join("transcript.jsonl"), body).unwrap();
+    }
+
+    async fn export_antigravity_fixture(
+        fixture: &AntigravityFixture,
+        cursor: Option<&str>,
+    ) -> ExportedTranscript {
+        export_transcript(
+            ManagedHarness::Antigravity,
+            fixture.temp.path(),
+            &fixture.cwd,
+            None,
+            AG_MINE,
+            cursor,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn prompts(exported: &ExportedTranscript) -> Vec<&str> {
+        exported
+            .events
+            .iter()
+            .map(|event| {
+                assert_eq!(event.role.as_deref(), Some("user"));
+                assert_eq!(event.agent, AgentKind::AntigravityCli);
+                event.content.as_str()
+            })
+            .collect()
+    }
+
+    /// `history.jsonl` holds every conversation of every workspace. Only this
+    /// conversation's prompts typed in this checkout may come out.
+    #[tokio::test]
+    async fn antigravity_history_exports_only_this_conversations_prompts_in_this_workspace() {
+        let fixture = antigravity_fixture();
+        let (cwd, other) = (&fixture.cwd, &fixture.other);
+        write_antigravity_history(
+            &fixture.root,
+            &[
+                history_line(Some(AG_MINE), cwd, "own first", AG_PAST),
+                history_line(Some(AG_THEIRS), cwd, "canary-same-workspace", AG_PAST + 1),
+                history_line(
+                    Some(AG_THEIRS),
+                    other,
+                    "canary-other-workspace",
+                    AG_PAST + 2,
+                ),
+                history_line(None, other, "canary-unlabelled", AG_PAST + 3),
+                history_line(Some(AG_MINE), cwd, "own second", AG_PAST + 4),
+            ],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert_eq!(prompts(&exported), ["own first", "own second"]);
+        assert!(
+            !exported
+                .losses
+                .iter()
+                .any(|loss| loss.contains("another workspace")),
+            "other conversations are not this session's losses: {:?}",
+            exported.losses
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_print_mode_falls_back_to_explicit_brain_prompts() {
+        let fixture = antigravity_fixture();
+        write_antigravity_brain(
+            &fixture.root,
+            &[
+                json!({
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "print-mode prompt",
+                    "created_at": "2026-10-22T12:00:00Z"
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "USER_INPUT",
+                    "source": "HOOK",
+                    "content": "injected canary"
+                }),
+                json!({
+                    "step_index": 3,
+                    "type": "TOOL_OUTPUT",
+                    "content": "USER_INPUT canary in tool output"
+                }),
+            ],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert_eq!(prompts(&exported), ["print-mode prompt"]);
+        assert_eq!(
+            exported.events[0].metadata,
+            json!({"source": "brain-transcript"})
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_brain_fallback_does_not_re_admit_foreign_workspace_prompts() {
+        let fixture = antigravity_fixture();
+        write_antigravity_history(
+            &fixture.root,
+            &[history_line(
+                Some(AG_MINE),
+                &fixture.other,
+                "foreign history prompt",
+                AG_PAST,
+            )],
+        );
+        write_antigravity_brain(
+            &fixture.root,
+            &[json!({
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "foreign brain prompt"
+            })],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert!(exported.events.is_empty(), "{:?}", exported.events);
+        assert!(
+            exported
+                .losses
+                .iter()
+                .any(|loss| loss.contains("another workspace")),
+            "{:?}",
+            exported.losses
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_brain_fallback_refuses_a_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = antigravity_fixture();
+        let outside = fixture.temp.path().join("outside");
+        fs::create_dir_all(outside.join(".system_generated/logs")).unwrap();
+        fs::write(
+            outside.join(".system_generated/logs/transcript.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "escape canary"
+                })
+            ),
+        )
+        .unwrap();
+        let brain = fixture.root.parent().unwrap().join("brain");
+        fs::create_dir_all(&brain).unwrap();
+        symlink(&outside, brain.join(AG_MINE)).unwrap();
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert!(exported.events.is_empty(), "{:?}", exported.events);
+    }
+
+    /// `agy --conversation=<id>` run from another directory keeps the id but
+    /// records that directory, so the id alone must not admit the line.
+    #[tokio::test]
+    async fn antigravity_history_drops_prompts_from_a_resumed_conversation_in_another_workspace() {
+        let fixture = antigravity_fixture();
+        write_antigravity_history(
+            &fixture.root,
+            &[
+                history_line(Some(AG_MINE), &fixture.other, "canary-resumed", AG_PAST),
+                history_line(Some(AG_MINE), &fixture.cwd, "own", AG_PAST + 1),
+            ],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert_eq!(prompts(&exported), ["own"]);
+        assert!(
+            exported
+                .losses
+                .iter()
+                .any(|loss| loss.contains("another workspace")),
+            "{:?}",
+            exported.losses
+        );
+    }
+
+    /// The conversation itself must belong to this checkout before any
+    /// history line is read, even when the history names this checkout.
+    #[tokio::test]
+    async fn antigravity_export_rejects_a_conversation_from_another_workspace() {
+        let fixture = antigravity_fixture();
+        write_antigravity_conversation(&fixture.root, AG_THEIRS, &file_uri(&fixture.other));
+        write_antigravity_history(
+            &fixture.root,
+            &[history_line(
+                Some(AG_THEIRS),
+                &fixture.cwd,
+                "canary",
+                AG_PAST,
+            )],
+        );
+
         let error = export_transcript(
             ManagedHarness::Antigravity,
-            temp.path(),
-            temp.path(),
+            fixture.temp.path(),
+            &fixture.cwd,
             None,
-            "a0d5ac62-2501-4780-b783-76d159c56cb3",
+            AG_THEIRS,
             None,
         )
         .await
         .unwrap_err()
         .to_string();
-        assert!(error.contains("hook capture"), "{error}");
+
+        assert!(error.contains("not found"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn antigravity_export_rejects_unknown_or_traversal_ids() {
+        let fixture = antigravity_fixture();
+        write_antigravity_history(
+            &fixture.root,
+            &[history_line(Some("../x"), &fixture.cwd, "canary", AG_PAST)],
+        );
+        for id in ["11111111-1111-1111-1111-111111111111", "../x", "not-a-uuid"] {
+            let error = export_transcript(
+                ManagedHarness::Antigravity,
+                fixture.temp.path(),
+                &fixture.cwd,
+                None,
+                id,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("not found"), "{id}: {error}");
+        }
+    }
+
+    /// The file has no version field: anything unexpected is skipped with a
+    /// loss, and unknown keys are ignored.
+    #[tokio::test]
+    async fn antigravity_history_skips_malformed_lines_with_losses() {
+        let fixture = antigravity_fixture();
+        let cwd = fixture.cwd.to_string_lossy();
+        let record = |extra: Value| {
+            let mut line = json!({
+                "conversationId": AG_MINE,
+                "workspace": cwd,
+                "display": "canary",
+                "timestamp": AG_PAST,
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                if value.is_null() {
+                    line.as_object_mut().unwrap().remove(key);
+                } else {
+                    line[key] = value.clone();
+                }
+            }
+            line.to_string()
+        };
+        write_antigravity_history(
+            &fixture.root,
+            &[
+                format!(r#"{{"conversationId":"{AG_MINE}","display":"#),
+                record(json!({"timestamp": "1780000000000"})),
+                record(json!({"timestamp": -5})),
+                record(json!({"timestamp": 1.78e12})),
+                record(json!({"display": ""})),
+                record(json!({"display": null})),
+                record(json!({"workspace": null})),
+                record(json!({"type": "weird"})),
+                record(json!({"display": "own", "futureKey": {"nested": true}})),
+            ],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert_eq!(prompts(&exported), ["own"]);
+        for expected in [
+            "malformed Antigravity history records",
+            "without a valid timestamp",
+            "without a prompt",
+            "without a workspace",
+            "of an unknown type",
+        ] {
+            assert!(
+                exported.losses.iter().any(|loss| loss.contains(expected)),
+                "missing {expected:?} in {:?}",
+                exported.losses
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_history_drops_slash_and_shell_entries() {
+        let fixture = antigravity_fixture();
+        let typed = |kind: &str| {
+            let mut line: Value =
+                serde_json::from_str(&history_line(Some(AG_MINE), &fixture.cwd, "/x", AG_PAST))
+                    .unwrap();
+            line["type"] = json!(kind);
+            line.to_string()
+        };
+        write_antigravity_history(&fixture.root, &[typed("slash_command"), typed("shell")]);
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert!(exported.events.is_empty());
+        for expected in ["slash commands", "shell commands"] {
+            assert!(
+                exported.losses.iter().any(|loss| loss.contains(expected)),
+                "missing {expected:?} in {:?}",
+                exported.losses
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_history_skips_an_oversized_line_and_keeps_reading() {
+        let fixture = antigravity_fixture();
+        let huge = "x".repeat(MAX_ANTIGRAVITY_HISTORY_LINE_BYTES + 1);
+        write_antigravity_history(
+            &fixture.root,
+            &[
+                history_line(Some(AG_MINE), &fixture.cwd, &huge, AG_PAST),
+                history_line(Some(AG_MINE), &fixture.cwd, "own", AG_PAST + 1),
+            ],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert_eq!(prompts(&exported), ["own"]);
+        assert!(
+            exported
+                .losses
+                .iter()
+                .any(|loss| loss.contains("oversized")),
+            "{:?}",
+            exported.losses
+        );
+    }
+
+    /// A missing history is a degraded source, not a failed import.
+    #[tokio::test]
+    async fn antigravity_history_missing_file_yields_no_events() {
+        let fixture = antigravity_fixture();
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert!(exported.events.is_empty());
+        assert!(
+            exported
+                .losses
+                .iter()
+                .any(|loss| loss.contains("history.jsonl and brain transcript are missing")),
+            "{:?}",
+            exported.losses
+        );
+    }
+
+    /// `agy` caps a prompt near 8 KiB; such a prompt in multibyte text stays
+    /// under the line limit and comes out whole, stamped from epoch ms.
+    #[tokio::test]
+    async fn antigravity_history_converts_millis_and_keeps_a_long_multibyte_prompt() {
+        let fixture = antigravity_fixture();
+        let long = "é🙂".repeat(4_096);
+        write_antigravity_history(
+            &fixture.root,
+            &[history_line(
+                Some(AG_MINE),
+                &fixture.cwd,
+                &long,
+                1_780_000_000_123,
+            )],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert_eq!(prompts(&exported), [long.as_str()]);
+        assert_eq!(
+            exported.events[0].occurred_at.as_deref(),
+            Some("2026-05-28T20:26:40.123Z")
+        );
+        assert_eq!(exported.events[0].metadata, json!({}));
+    }
+
+    fn opener(millis: i64) -> HistoryPrompt {
+        HistoryPrompt {
+            offset: 0,
+            hash: String::new(),
+            millis,
+            display: "opening".into(),
+            metadata: json!({}),
+        }
+    }
+
+    #[test]
+    fn antigravity_opening_prompt_takes_the_single_candidate() {
+        assert_eq!(
+            antigravity_opening_prompt(Some(AG_PAST), vec![opener(AG_PAST + 400)], |_| false),
+            Ok(Some(opener(AG_PAST + 400)))
+        );
+        assert_eq!(
+            antigravity_opening_prompt(Some(AG_PAST), Vec::new(), |_| true),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn antigravity_opening_prompt_rejects_ambiguous_or_contested_candidates() {
+        assert!(
+            antigravity_opening_prompt(
+                Some(AG_PAST),
+                vec![opener(AG_PAST), opener(AG_PAST + 100)],
+                |_| false
+            )
+            .unwrap_err()
+            .contains("several")
+        );
+        assert!(
+            antigravity_opening_prompt(Some(AG_PAST), vec![opener(AG_PAST)], |millis| {
+                millis == AG_PAST
+            })
+            .unwrap_err()
+            .contains("another conversation")
+        );
+    }
+
+    /// The missing creation time is reported only when a prompt was left
+    /// unattributed because of it.
+    #[test]
+    fn antigravity_opening_prompt_needs_a_creation_time_only_for_a_candidate() {
+        assert!(
+            antigravity_opening_prompt(None, vec![opener(AG_PAST)], |_| false)
+                .unwrap_err()
+                .contains("no creation time")
+        );
+        assert_eq!(
+            antigravity_opening_prompt(None, Vec::new(), |_| false),
+            Ok(None)
+        );
+    }
+
+    /// A conversation of one prompt has no labelled line at all; its prompt is
+    /// found from the `.db` creation time alone. Skipped where the filesystem
+    /// records no birth time.
+    #[tokio::test]
+    async fn antigravity_opening_prompt_covers_a_single_prompt_conversation() {
+        let fixture = antigravity_fixture();
+        let db = fixture.root.join(format!("{AG_MINE}.db"));
+        let Ok(created) = fs::metadata(&db).and_then(|metadata| metadata.created()) else {
+            return;
+        };
+        let created =
+            i64::try_from(created.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap();
+        write_antigravity_history(
+            &fixture.root,
+            &[
+                history_line(None, &fixture.cwd, "canary-before-window", created - 6_000),
+                history_line(None, &fixture.other, "canary-other-workspace", created),
+                history_line(None, &fixture.cwd, "opening", created + 300),
+            ],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert_eq!(prompts(&exported), ["opening"]);
+        assert_eq!(
+            exported.events[0].metadata,
+            json!({"attribution": "inferred"})
+        );
+    }
+
+    /// A conversation opened without a typed prompt (`agy -p`) must not take
+    /// the opening prompt of another conversation of this checkout started at
+    /// the same moment. Skipped where the filesystem records no birth time.
+    #[tokio::test]
+    async fn antigravity_opening_prompt_is_refused_when_another_conversation_started_with_it() {
+        let fixture = antigravity_fixture();
+        write_antigravity_conversation(&fixture.root, AG_THEIRS, &file_uri(&fixture.cwd));
+        let Some(created) = birth_millis(&fixture.root.join(format!("{AG_MINE}.db"))) else {
+            return;
+        };
+        write_antigravity_history(
+            &fixture.root,
+            &[history_line(
+                None,
+                &fixture.cwd,
+                "canary-theirs-opening",
+                created,
+            )],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert!(exported.events.is_empty(), "{:?}", exported.events);
+        assert!(
+            exported
+                .losses
+                .iter()
+                .any(|loss| loss.contains("another conversation")),
+            "{:?}",
+            exported.losses
+        );
+    }
+
+    /// Unusable records of other conversations, or unlabelled ones, are not
+    /// this conversation's losses.
+    #[tokio::test]
+    async fn antigravity_history_reports_no_losses_for_foreign_records() {
+        let fixture = antigravity_fixture();
+        let huge = "x".repeat(MAX_ANTIGRAVITY_HISTORY_LINE_BYTES + 1);
+        write_antigravity_history(
+            &fixture.root,
+            &[
+                format!(r#"{{"conversationId":"{AG_THEIRS}","display":"#),
+                history_line(Some(AG_THEIRS), &fixture.cwd, &huge, AG_PAST),
+                json!({"conversationId": AG_THEIRS, "display": "x", "timestamp": AG_PAST})
+                    .to_string(),
+                json!({"display": "shell", "timestamp": AG_PAST, "type": "shell"}).to_string(),
+                history_line(Some(AG_MINE), &fixture.cwd, "own", AG_PAST + 1),
+            ],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+
+        assert_eq!(prompts(&exported), ["own"]);
+        assert_eq!(
+            exported.losses,
+            [ANTIGRAVITY_PROMPTS_ONLY],
+            "{:?}",
+            exported.losses
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_history_cursor_returns_only_appended_prompts() {
+        let fixture = antigravity_fixture();
+        let first = history_line(Some(AG_MINE), &fixture.cwd, "first", AG_PAST);
+        write_antigravity_history(&fixture.root, std::slice::from_ref(&first));
+        let initial = export_antigravity_fixture(&fixture, None).await;
+        assert_eq!(prompts(&initial), ["first"]);
+
+        write_antigravity_history(
+            &fixture.root,
+            &[
+                first,
+                history_line(Some(AG_MINE), &fixture.cwd, "second", AG_PAST + 1),
+            ],
+        );
+        let next = export_antigravity_fixture(&fixture, initial.source_cursor.as_deref()).await;
+
+        assert_eq!(prompts(&next), ["second"]);
+    }
+
+    /// A trimmed or rewritten history invalidates the byte offset, so the
+    /// read starts over instead of skipping or splitting records.
+    #[tokio::test]
+    async fn antigravity_history_cursor_restarts_after_truncation_or_rewrite() {
+        let fixture = antigravity_fixture();
+        let line =
+            |display: &str, millis: i64| history_line(Some(AG_MINE), &fixture.cwd, display, millis);
+        write_antigravity_history(
+            &fixture.root,
+            &[line("aaaa", AG_PAST), line("bbbb", AG_PAST + 1)],
+        );
+        let cursor = export_antigravity_fixture(&fixture, None)
+            .await
+            .source_cursor;
+
+        write_antigravity_history(&fixture.root, &[line("cccc", AG_PAST + 2)]);
+        let truncated = export_antigravity_fixture(&fixture, cursor.as_deref()).await;
+        assert_eq!(prompts(&truncated), ["cccc"]);
+
+        let cursor = truncated.source_cursor;
+        write_antigravity_history(&fixture.root, &[line("dddd", AG_PAST + 3)]);
+        let rewritten = export_antigravity_fixture(&fixture, cursor.as_deref()).await;
+        assert_eq!(prompts(&rewritten), ["dddd"]);
     }
 
     const KIRO_SESSION_A: &str = "3f6d1c2a-0000-4000-8000-000000000aaa";
@@ -6076,6 +13632,11 @@ mod tests {
             path_from_file_uri("file:///tmp/100%done"),
             Some(PathBuf::from("/tmp/100%done"))
         );
+        // `u8::from_str_radix` accepts a leading `+`, but `%+5` is no escape.
+        assert_eq!(
+            path_from_file_uri("file:///tmp/a%+5b"),
+            Some(PathBuf::from("/tmp/a%+5b"))
+        );
         assert_eq!(path_from_file_uri("https://example.com/x"), None);
         assert_eq!(path_from_file_uri("file://"), None);
     }
@@ -6098,5 +13659,168 @@ mod tests {
         assert_eq!(protobuf_field(&[0x22, 0x10, b'x'], 4), None);
         // A ten-byte varint may carry only one payload bit in its final byte.
         assert_eq!(protobuf_varint(&[0xff; 10]), None);
+    }
+
+    #[test]
+    fn native_memory_dir_finds_the_sibling_memory_directory_for_claude() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        // Claude Code's own project-directory name is irrelevant here -- the
+        // whole point of this function is to find it by content, never by
+        // guessing the encoding (which differs between POSIX and native
+        // Windows).
+        let project_dir = home.join(".claude/projects/some-encoded-name");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join("session-1.jsonl"),
+            format!("{}\n", json!({"sessionId": "abc", "cwd": cwd})),
+        )
+        .unwrap();
+        let memory_dir = project_dir.join("memory");
+        fs::create_dir_all(&memory_dir).unwrap();
+        fs::write(memory_dir.join("fact.md"), "hello").unwrap();
+
+        assert_eq!(
+            native_memory_dir(ManagedHarness::Claude, &home, &cwd, None),
+            Some(memory_dir)
+        );
+    }
+
+    #[test]
+    fn native_memory_dir_is_none_without_a_memory_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let project_dir = home.join(".claude/projects/some-encoded-name");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join("session-1.jsonl"),
+            format!("{}\n", json!({"sessionId": "abc", "cwd": cwd})),
+        )
+        .unwrap();
+
+        // A real session was found, but it never created a memory/ store.
+        assert_eq!(
+            native_memory_dir(ManagedHarness::Claude, &home, &cwd, None),
+            None
+        );
+    }
+
+    #[test]
+    fn native_memory_dir_is_none_when_no_session_matches_this_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cwd = temp.path().join("repo");
+        let other = temp.path().join("other");
+        fs::create_dir_all(&cwd).unwrap();
+        let project_dir = home.join(".claude/projects/some-encoded-name");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join("session-1.jsonl"),
+            format!("{}\n", json!({"sessionId": "abc", "cwd": other})),
+        )
+        .unwrap();
+        fs::create_dir_all(project_dir.join("memory")).unwrap();
+
+        assert_eq!(
+            native_memory_dir(ManagedHarness::Claude, &home, &cwd, None),
+            None
+        );
+    }
+
+    #[test]
+    fn native_memory_dir_is_none_for_harnesses_with_no_known_convention() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+
+        // Codex has no established native-memory convention today, so this
+        // must return None unconditionally rather than guess at a location.
+        assert_eq!(
+            native_memory_dir(ManagedHarness::Codex, &home, &cwd, None),
+            None
+        );
+    }
+
+    #[test]
+    fn native_memory_dir_finds_the_knowledge_directory_for_antigravity() {
+        let fixture = antigravity_fixture();
+        let knowledge = fixture
+            .temp
+            .path()
+            .join(".gemini/antigravity-cli/knowledge");
+        fs::create_dir_all(&knowledge).unwrap();
+        fs::write(knowledge.join("fact.md"), "hello").unwrap();
+
+        assert_eq!(
+            native_memory_dir(
+                ManagedHarness::Antigravity,
+                fixture.temp.path(),
+                &fixture.cwd,
+                None
+            ),
+            Some(knowledge)
+        );
+    }
+
+    #[test]
+    fn native_memory_dir_is_none_without_a_knowledge_directory_for_antigravity() {
+        let fixture = antigravity_fixture();
+        assert_eq!(
+            native_memory_dir(
+                ManagedHarness::Antigravity,
+                fixture.temp.path(),
+                &fixture.cwd,
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn native_memory_dir_is_none_when_no_antigravity_session_matches_this_cwd() {
+        let fixture = antigravity_fixture();
+        let knowledge = fixture
+            .temp
+            .path()
+            .join(".gemini/antigravity-cli/knowledge");
+        fs::create_dir_all(&knowledge).unwrap();
+        let other_cwd = fixture.temp.path().join("unrelated-checkout");
+        fs::create_dir_all(&other_cwd).unwrap();
+
+        assert_eq!(
+            native_memory_dir(
+                ManagedHarness::Antigravity,
+                fixture.temp.path(),
+                &other_cwd,
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn native_identity_adapter_preserves_exact_and_rejects_privacy_changes() {
+        for id in [
+            "sk-abcdefghijklmnopqrstuvwx",
+            "native\u{202e}tail",
+            "native\u{200b}tail",
+            "native\u{feff}tail",
+        ] {
+            assert!(
+                !valid_native_session_id(id),
+                "adapter must reject dirty identity"
+            );
+        }
+        for id in ["session_vendor-01", "native-界-01"] {
+            assert!(valid_native_session_id(id));
+        }
+        for id in ["../session", "-selector", "a/b", "a\\b", ".", ".."] {
+            assert!(!valid_native_session_id(id));
+        }
     }
 }

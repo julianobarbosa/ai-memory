@@ -41,10 +41,14 @@ async fn make_state_with_chain(
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -55,7 +59,7 @@ async fn make_state_with_chain(
         data_dir: tmp.path().to_path_buf(),
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -119,6 +123,7 @@ async fn seed_ended_session_summary(
             agent_kind: AgentKind::Codex,
             cwd: None,
             actor_user: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -138,6 +143,7 @@ async fn seed_ended_session_summary(
             author_id: None,
             actor: ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -185,6 +191,7 @@ async fn seed_two_projects(store: &Store, wiki: &Wiki) -> (WorkspaceId, ProjectI
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await
     .unwrap();
@@ -202,6 +209,7 @@ async fn seed_two_projects(store: &Store, wiki: &Wiki) -> (WorkspaceId, ProjectI
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await
     .unwrap();
@@ -219,6 +227,7 @@ async fn seed_two_projects(store: &Store, wiki: &Wiki) -> (WorkspaceId, ProjectI
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -237,6 +246,8 @@ async fn seed_two_projects(store: &Store, wiki: &Wiki) -> (WorkspaceId, ProjectI
                         title: format!("{label} obs {i}"),
                         body: "body".into(),
                         importance: 5,
+                        file_path: None,
+                        trust_class: None,
                     },
                     &Sanitizer::builtin(),
                 ))
@@ -349,6 +360,7 @@ async fn purge_session_keeps_same_path_in_sibling_project() {
             author_id: None,
             actor: ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -393,6 +405,8 @@ async fn purge_session_reports_file_cleanup_failure_after_db_commit() {
         failure_policy: FailurePolicy::Ignore,
         events: vec![AdmissionOp::PurgeSession],
         blocking: false,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let (state, store) = make_state_with_chain(&tmp, Some(chain)).await;
@@ -465,6 +479,8 @@ async fn purge_session_dry_run_reports_the_same_counts_the_confirmed_purge_will(
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -541,6 +557,8 @@ async fn purge_session_dry_run_does_not_dispatch_admission_webhook() {
         failure_policy: FailurePolicy::Ignore,
         events: vec![AdmissionOp::PurgeSession],
         blocking: false,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let (state, store) = make_state_with_chain(&tmp, Some(chain)).await;
@@ -573,6 +591,49 @@ async fn purge_session_dry_run_does_not_dispatch_admission_webhook() {
     assert!(
         outcome.is_err(),
         "a dry run must not dispatch the purge-session admission webhook"
+    );
+}
+
+/// A confirmed purge of a session that is not in the scope answers 404
+/// without telling the admission webhook and without a pre-purge checkpoint.
+#[tokio::test]
+async fn purge_session_unknown_session_is_404_before_admission_and_checkpoint() {
+    let (url, rx) = spawn_capture_hook().await;
+    let tmp = TempDir::new().unwrap();
+    let chain = AdmissionChain::new(vec![WebhookConfig {
+        name: "async-mirror".into(),
+        url,
+        timeout_ms: 2_000,
+        failure_policy: FailurePolicy::Ignore,
+        events: vec![AdmissionOp::PurgeSession],
+        blocking: false,
+        projects: Vec::new(),
+        headers: Vec::new(),
+    }])
+    .unwrap();
+    let (state, store) = make_state_with_chain(&tmp, Some(chain)).await;
+    seed_ended_session_summary(
+        &store,
+        &state.wiki,
+        "default",
+        "audit",
+        SessionId::new(),
+        "uncommitted summary body",
+    )
+    .await;
+    let commits = state.wiki.git().commit_count();
+
+    let resp = post_purge_session(state.clone(), "default", "audit", SessionId::new()).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        state.wiki.git().commit_count(),
+        commits,
+        "a refused purge must not write its pre-purge checkpoint"
+    );
+    let outcome = tokio::time::timeout(std::time::Duration::from_millis(300), rx).await;
+    assert!(
+        outcome.is_err(),
+        "a purge of an unknown session must not dispatch the admission webhook"
     );
 }
 
@@ -781,6 +842,8 @@ async fn purge_session_confirm_true_and_dry_run_true_still_only_previews() {
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -872,6 +935,7 @@ async fn purge_session_dry_run_and_confirmed_purge_both_report_collateral_damage
             actor_user: None,
 
             occurred_at: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -892,6 +956,8 @@ async fn purge_session_dry_run_and_confirmed_purge_both_report_collateral_damage
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -979,6 +1045,103 @@ async fn purge_project_without_confirm_returns_400() {
             .contains("confirm=true"),
         "error must mention confirm=true: {body}"
     );
+}
+
+/// Omitting `confirm` entirely is the same refusal as `confirm: false`: the
+/// documented 400 that names the flag, not the JSON extractor's bare 422 that
+/// operators read as a malformed request. Every route whose docs promise that
+/// 400 is listed here.
+#[tokio::test]
+async fn omitted_confirm_is_the_documented_400_on_every_guarded_route() {
+    let cases = [
+        (
+            "/admin/handoffs/expire",
+            json!({ "workspace": "default", "project": "any" }),
+        ),
+        (
+            "/admin/purge-session",
+            json!({
+                "workspace": "default",
+                "project": "any",
+                "session_id": "00000000-0000-0000-0000-000000000000",
+            }),
+        ),
+        (
+            "/admin/purge-project",
+            json!({ "workspace": "default", "project": "any" }),
+        ),
+        ("/admin/compact", json!({})),
+        ("/admin/reclaim-ledger-versions", json!({})),
+        (
+            "/admin/move-project",
+            json!({ "from_workspace": "default", "project": "any", "to_workspace": "other" }),
+        ),
+    ];
+    for (uri, body) in cases {
+        let tmp = TempDir::new().unwrap();
+        let (state, _store) = make_state(&tmp).await;
+
+        let resp = post(state, uri, body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+
+        let body = body_json(resp).await;
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("confirm"),
+            "{uri}: the refusal must name the flag: {body}"
+        );
+    }
+}
+
+/// An `older_than_days` too large for a microsecond timestamp means "older
+/// than anything stored", so it expires nothing. The cutoff used to
+/// overflow: a debug build panicked and a release build wrapped it into the
+/// future, which expired every open handoff in the scope.
+#[tokio::test]
+async fn expire_handoffs_with_a_huge_older_than_days_expires_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "baton", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .insert_handoff(NewHandoff {
+            workspace_id: ws,
+            project_id: proj,
+            from_session_id: None,
+            from_agent: AgentKind::ClaudeCode,
+            to_agent: None,
+            cwd: None,
+            summary: "fresh baton".into(),
+            open_questions: vec![],
+            next_steps: vec![],
+            files_touched: vec![],
+            owner_user: None,
+        })
+        .await
+        .unwrap();
+
+    let resp = post(
+        state,
+        "/admin/handoffs/expire",
+        json!({
+            "workspace": "default",
+            "project": "baton",
+            "confirm": true,
+            "older_than_days": 200_000_000_u32,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["expired"], 0, "{body}");
 }
 
 /// Non-existent project must return 404.
@@ -1090,6 +1253,7 @@ async fn purge_project_removes_raw_workstream_segments() {
     let prepared = store
         .writer
         .prepare_workstream_run(PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id,
             project_id,
             repo_fingerprint: "repo".into(),
@@ -1174,6 +1338,8 @@ async fn purge_project_rejecting_admission_leaves_source_intact() {
         failure_policy: FailurePolicy::Reject,
         events: vec![AdmissionOp::PurgeProject],
         blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -1182,10 +1348,14 @@ async fn purge_project_rejecting_admission_leaves_source_intact() {
         .with_store_reader(store.reader.clone());
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -1197,7 +1367,7 @@ async fn purge_project_rejecting_admission_leaves_source_intact() {
         db_path: store.db_path().to_path_buf(),
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -1287,10 +1457,14 @@ async fn purge_project_idempotent_second_call_is_404() {
     let (state_a, store) = make_state(&tmp).await;
     let state_b = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki: state_a.wiki.clone(),
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -1302,7 +1476,7 @@ async fn purge_project_idempotent_second_call_is_404() {
         db_path: store.db_path().to_path_buf(),
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -1439,6 +1613,8 @@ async fn purge_project_dry_run_does_not_dispatch_admission_webhook() {
         failure_policy: FailurePolicy::Ignore,
         events: vec![AdmissionOp::PurgeProject],
         blocking: false,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let (state, store) = make_state_with_chain(&tmp, Some(chain)).await;
@@ -1546,6 +1722,7 @@ async fn purge_project_dry_run_counts_observations_stamped_from_another_projects
             actor_user: None,
 
             occurred_at: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -1565,6 +1742,8 @@ async fn purge_project_dry_run_counts_observations_stamped_from_another_projects
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -1688,6 +1867,7 @@ async fn purge_project_dry_run_and_confirmed_purge_both_report_collateral_damage
             actor_user: None,
 
             occurred_at: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -1708,6 +1888,8 @@ async fn purge_project_dry_run_and_confirmed_purge_both_report_collateral_damage
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -1774,6 +1956,7 @@ async fn purge_project_dry_run_conflicts_on_a_live_managed_run_without_force() {
     store
         .writer
         .prepare_workstream_run(PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id,
             project_id,
             repo_fingerprint: "repo".into(),
@@ -1798,5 +1981,365 @@ async fn purge_project_dry_run_conflicts_on_a_live_managed_run_without_force() {
         resp.status(),
         StatusCode::CONFLICT,
         "a live managed run must still 409 a preview without --force"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1208: `project_id` as an alternative to `project` / `from`
+// ---------------------------------------------------------------------------
+
+/// `purge-project` accepts `project_id` in place of `project`, so an operator
+/// can target a legacy twin row whose NAME collides with another project's
+/// `legacy_name` (the name lookup resolves to the wrong row in that case).
+#[tokio::test]
+async fn purge_project_accepts_project_id_instead_of_name() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    let (ws, _keep, doomed) = seed_two_projects(&store, &state.wiki).await;
+
+    let resp = post(
+        state,
+        "/admin/purge-project",
+        json!({
+            "workspace": "default",
+            "project_id": doomed.to_string(),
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "purge by project_id must resolve the same target as purge by name"
+    );
+
+    assert!(
+        store
+            .reader
+            .find_project(ws, "doomed".to_string())
+            .await
+            .unwrap()
+            .is_none(),
+        "the row named by project_id must be the one purged"
+    );
+}
+
+/// A `project_id` that is not a UUID is a client error (400), not a 404 or a
+/// 500: it can never match a row, so the request itself is malformed.
+#[tokio::test]
+async fn purge_project_rejects_a_malformed_project_id_with_400() {
+    let tmp = TempDir::new().unwrap();
+    let (state, _store) = make_state(&tmp).await;
+
+    let resp = post(
+        state,
+        "/admin/purge-project",
+        json!({
+            "workspace": "default",
+            "project_id": "not-a-uuid",
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A well-formed `project_id` with no matching row in this workspace is a 404.
+/// A foreign-scope id lands here too: the row is not visible from this
+/// workspace, so it must never be purged by a stray id.
+#[tokio::test]
+async fn purge_project_unknown_project_id_is_404() {
+    let tmp = TempDir::new().unwrap();
+    let (state, _store) = make_state(&tmp).await;
+
+    let resp = post(
+        state,
+        "/admin/purge-project",
+        json!({
+            "workspace": "default",
+            "project_id": "00000000-0000-0000-0000-0000000000ff",
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// Sending BOTH `project` and `project_id` is ambiguous, so it is refused
+/// before any lookup runs rather than silently preferring one.
+#[tokio::test]
+async fn purge_project_refuses_both_project_and_project_id() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    let (_ws, _keep, doomed) = seed_two_projects(&store, &state.wiki).await;
+
+    let resp = post(
+        state,
+        "/admin/purge-project",
+        json!({
+            "workspace": "default",
+            "project": "doomed",
+            "project_id": doomed.to_string(),
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "project and project_id are mutually exclusive"
+    );
+
+    assert!(
+        store
+            .reader
+            .find_project(_ws, "doomed".to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "an ambiguous request must not purge anything"
+    );
+}
+
+/// Sending NEITHER `project` nor `project_id` is also a 400: the old CLI
+/// always sent `project`, so a request missing both is a caller bug.
+#[tokio::test]
+async fn purge_project_refuses_neither_project_nor_project_id() {
+    let tmp = TempDir::new().unwrap();
+    let (state, _store) = make_state(&tmp).await;
+
+    let resp = post(
+        state,
+        "/admin/purge-project",
+        json!({ "workspace": "default", "confirm": true }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// The preview path (`dry_run: true`) must resolve `project_id` identically,
+/// so `--project-id` works for the default no-confirm preview too.
+#[tokio::test]
+async fn purge_project_preview_accepts_project_id() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    let (_ws, _keep, doomed) = seed_two_projects(&store, &state.wiki).await;
+
+    let resp = post(
+        state,
+        "/admin/purge-project",
+        json!({
+            "workspace": "default",
+            "project_id": doomed.to_string(),
+            "confirm": false,
+            "dry_run": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the preview branch must resolve project_id too"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1208 security boundary: a `project_id` is scoped to the named workspace
+// ---------------------------------------------------------------------------
+//
+// `docs/security-boundaries.md` row 9 (scope resolution fail-closed): an
+// operator holding an id must not be able to reach a row the workspace
+// coordinate does not name. These are the adversarial cases plus the
+// legitimate control, so a blanket deny cannot pass for a working guard.
+
+/// Seed the ambiguity this feature exists for, at the real store level: a
+/// project named `widget`, plus a second project carrying `widget` as its
+/// legacy (v2 basename) key, so a NAME lookup for `widget` answers with two
+/// holders and is refused. Returns `(the named row, the legacy twin)`.
+async fn seed_legacy_twin(store: &Store) -> (WorkspaceId, ProjectId, ProjectId) {
+    use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
+
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    // The row the NAME resolves to.
+    let named = store
+        .writer
+        .get_or_create_project(ws, "widget", None)
+        .await
+        .unwrap();
+    // A second row whose derived legacy key is also `widget`: captured from a
+    // repository whose path-style name would be `widget`, so the store records
+    // `widget` as its `legacy_name` while its current name differs.
+    let twin = store
+        .writer
+        .resolve_project_by_identity_for_capture(
+            ws,
+            RepositoryIdentity {
+                identity: "github.com/acme/widget".to_owned(),
+                source: IdentitySource::GitRemote,
+            },
+            IdentityStyle::Path,
+            "acme-widget",
+            Some("/work/widget".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .0;
+    assert_ne!(named, twin, "the twin must be a distinct row");
+    (ws, named, twin)
+}
+
+/// The `project` name is not an address once two rows answer to it: the
+/// lookup refuses instead of guessing, which is the pre-existing fail-closed
+/// behaviour this feature makes escapable rather than removes. (#1208)
+#[tokio::test]
+async fn purge_project_still_refuses_an_ambiguous_name_by_default() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    let (ws, named, twin) = seed_legacy_twin(&store).await;
+
+    let resp = post(
+        state,
+        "/admin/purge-project",
+        json!({ "workspace": "default", "project": "widget", "confirm": true }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "an ambiguous name must stay refused, never silently resolved"
+    );
+
+    // Nothing was purged: both holders are still there.
+    assert!(
+        store
+            .reader
+            .find_project(ws, "widget".to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "the named row must survive a refused ambiguous purge"
+    );
+    assert!(
+        store
+            .reader
+            .project_name_by_id(ws, twin)
+            .await
+            .unwrap()
+            .is_some(),
+        "the twin must survive a refused ambiguous purge"
+    );
+    assert!(named != twin);
+}
+
+/// The id reaches the twin the name could not, and it purges THAT row only --
+/// the name-holder is left completely intact. This is the legitimate control
+/// for the boundary: without it, a blanket deny would look like a passing
+/// guard. (#1208)
+#[tokio::test]
+async fn purge_project_by_id_reaches_the_twin_and_leaves_the_name_holder_intact() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    let (ws, named, twin) = seed_legacy_twin(&store).await;
+
+    let resp = post(
+        state,
+        "/admin/purge-project",
+        json!({
+            "workspace": "default",
+            "project_id": twin.to_string(),
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the id must be able to name the row the ambiguous name could not"
+    );
+
+    assert!(
+        store
+            .reader
+            .project_name_by_id(ws, twin)
+            .await
+            .unwrap()
+            .is_none(),
+        "the row named by project_id is the one purged"
+    );
+    assert!(
+        store
+            .reader
+            .project_name_by_id(ws, named)
+            .await
+            .unwrap()
+            .is_some(),
+        "the sibling that owns the NAME must be untouched"
+    );
+    assert_eq!(
+        store
+            .reader
+            .project_name_by_id(ws, named)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("widget"),
+        "and it must still carry its own name"
+    );
+}
+
+/// An id that really exists, but in ANOTHER workspace, is a 404 -- the same
+/// answer as an id that does not exist. It must never resolve across the
+/// workspace the request named. (#1208)
+#[tokio::test]
+async fn purge_project_refuses_a_real_id_from_another_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    let other_ws = store
+        .writer
+        .get_or_create_workspace("elsewhere")
+        .await
+        .unwrap();
+    let foreign = store
+        .writer
+        .get_or_create_project(other_ws, "secret", None)
+        .await
+        .unwrap();
+
+    let resp = post(
+        state,
+        "/admin/purge-project",
+        json!({
+            "workspace": "default",
+            "project_id": foreign.to_string(),
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "a real id from another workspace must not resolve here"
+    );
+
+    assert!(
+        store
+            .reader
+            .project_name_by_id(other_ws, foreign)
+            .await
+            .unwrap()
+            .is_some(),
+        "the foreign row must be untouched"
     );
 }

@@ -1,17 +1,19 @@
-//! `ai-memory user` — manage compatibility tokens and human password login.
+//! `ai-memory user` — manage human users, password login and project grants.
 //!
-//! Thin HTTP client over `/admin/users*`. The caller's bearer token must
-//! authenticate as root. Single-token commands remain deprecated 1.x shims.
+//! Thin HTTP client over `/admin/users*` and `/admin/human-users`. The
+//! caller's bearer token must authenticate as root. API keys, including the
+//! `legacy-user-token` rows left by the removed 1.x token commands, are
+//! managed by `ai-memory api-key`.
 
 use std::io::{self, BufRead, Write};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::show::terminal_text;
 use crate::cli::{
-    UserAddArgs, UserAddHumanArgs, UserArgs, UserCommand, UserDisableArgs, UserEnableArgs,
-    UserExpireArgs, UserListArgs, UserPatchArgs, UserResetPasswordArgs, UserReviveArgs,
-    UserRotateTokenArgs,
+    UserAddHumanArgs, UserArgs, UserCommand, UserDisableArgs, UserEnableArgs, UserListArgs,
+    UserPatchArgs, UserResetPasswordArgs,
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, patch_json, post_json};
@@ -28,8 +30,6 @@ struct UserRow {
     #[serde(default)]
     last_seen_at: Option<i64>,
     #[serde(default)]
-    token_expired_at: Option<i64>,
-    #[serde(default)]
     role: String,
     #[serde(default)]
     must_change_password: bool,
@@ -45,20 +45,10 @@ impl UserRow {
             "disabled"
         } else if self.has_password && self.must_change_password {
             "must-change"
-        } else if self.has_password {
-            "active"
-        } else if self.token_expired_at.is_some() {
-            "expired"
         } else {
             "active"
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct UserWithToken {
-    user: UserRow,
-    token: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,12 +75,8 @@ struct UserList {
 pub async fn run(config: &Config, args: UserArgs) -> Result<()> {
     let ep = ServerEndpoint::from_config_resolving_auth(config).await;
     match args.command {
-        UserCommand::Add(args) => add(&ep, args).await,
         UserCommand::AddHuman(args) => add_human(&ep, args).await,
         UserCommand::List(args) => list(&ep, args).await,
-        UserCommand::Expire(args) => expire(&ep, args).await,
-        UserCommand::Revive(args) => revive(&ep, args).await,
-        UserCommand::RotateToken(args) => rotate_token(&ep, args).await,
         UserCommand::ResetPassword(args) => reset_password(&ep, args).await,
         UserCommand::Disable(args) => disable(&ep, args).await,
         UserCommand::Enable(args) => enable(&ep, args).await,
@@ -112,28 +98,8 @@ struct CreateUserBody<'a> {
     role: Option<&'a str>,
 }
 
-async fn add(ep: &ServerEndpoint, args: UserAddArgs) -> Result<()> {
-    let body = CreateUserBody {
-        username: args.username.trim(),
-        name: args
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        email: args
-            .email
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        role: None,
-    };
-    let resp: UserWithToken = post_json(ep, "/admin/users", &body)
-        .await
-        .context("creating compatibility user")?;
-    print_token(&resp, args.json, "created")
-}
-
 async fn add_human(ep: &ServerEndpoint, args: UserAddHumanArgs) -> Result<()> {
+    let i18n = &ep.i18n;
     let role = args
         .role
         .as_deref()
@@ -155,142 +121,119 @@ async fn add_human(ep: &ServerEndpoint, args: UserAddHumanArgs) -> Result<()> {
     };
     let resp: UserWithPassword = post_json(ep, "/admin/human-users", &body)
         .await
-        .context("creating human user")?;
-    print_temp_password(&resp, args.json, "created")
+        .context(i18n.text("cli-user-creating-human-user"))?;
+    print_temp_password(i18n, &resp, args.json, "created")
 }
 
 async fn list(ep: &ServerEndpoint, args: UserListArgs) -> Result<()> {
+    let i18n = &ep.i18n;
     let resp: UserList = get_json(ep, "/admin/users", &[])
         .await
-        .context("listing users")?;
+        .context(i18n.text("cli-user-listing-users"))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp.users)?);
         return Ok(());
     }
     if resp.users.is_empty() {
-        println!("(no registered users)");
+        println!("{}", i18n.text("cli-user-no-registered-users"));
         return Ok(());
     }
-    let user_w = resp
-        .users
+    write_users(&resp.users, &mut io::stdout().lock())
+}
+
+/// Lay out the users table using terminal display-cell widths. Usernames and
+/// display names are free-form UTF-8, so a byte count over-pads an accented
+/// name and misplaces every cell after a double-width one.
+fn write_users(users: &[UserRow], out: &mut impl Write) -> Result<()> {
+    let user_w = users
         .iter()
-        .map(|u| u.username.len())
+        .map(|u| unicode_width::UnicodeWidthStr::width(terminal_text(&u.username).as_str()))
         .max()
         .unwrap_or(8)
         .max(8);
-    let name_w = resp
-        .users
+    let name_w = users
         .iter()
-        .filter_map(|u| u.name.as_ref().map(String::len))
+        .filter_map(|u| u.name.as_deref())
+        .map(|name| unicode_width::UnicodeWidthStr::width(terminal_text(name).as_str()))
         .max()
         .unwrap_or(4)
         .max(4);
-    let role_w = resp
-        .users
+    let role_w = users
         .iter()
-        .map(|u| u.role.len())
+        .map(|u| unicode_width::UnicodeWidthStr::width(terminal_text(&u.role).as_str()))
         .max()
         .unwrap_or(4)
         .max(4);
-
-    println!(
-        "{:<user_w$}  {:<name_w$}  {:<role_w$}  {:<12}",
-        "USERNAME",
-        "NAME",
-        "ROLE",
-        "STATUS",
-        user_w = user_w,
-        name_w = name_w,
-        role_w = role_w,
-    );
-    for u in &resp.users {
-        println!(
-            "{:<user_w$}  {:<name_w$}  {:<role_w$}  {:<12}",
-            u.username,
-            u.name.as_deref().unwrap_or("-"),
-            u.role,
-            u.status(),
-            user_w = user_w,
-            name_w = name_w,
-            role_w = role_w,
-        );
+    writeln!(
+        out,
+        "{}  {}  {}  {:<12}",
+        pad_cell("USERNAME", user_w),
+        pad_cell("NAME", name_w),
+        pad_cell("ROLE", role_w),
+        "STATUS"
+    )?;
+    for u in users {
+        writeln!(
+            out,
+            "{}  {}  {}  {:<12}",
+            pad_cell(&terminal_text(&u.username), user_w),
+            pad_cell(&terminal_text(u.name.as_deref().unwrap_or("-")), name_w),
+            pad_cell(&terminal_text(&u.role), role_w),
+            u.status()
+        )?;
     }
     Ok(())
 }
 
-async fn expire(ep: &ServerEndpoint, args: UserExpireArgs) -> Result<()> {
-    if !args.yes {
-        confirm(&format!(
-            "Expire token for user '{}'? Their token stops authenticating immediately. (y/N) ",
-            args.username
-        ))?;
-    }
-    let path = format!("/admin/users/{}/expire", url_encode(&args.username));
-    let _: UserResponse = post_json(ep, &path, &serde_json::json!({}))
-        .await
-        .context("expiring user token")?;
-    println!("✓ expired token for user '{}'", args.username);
-    Ok(())
-}
-
-async fn revive(ep: &ServerEndpoint, args: UserReviveArgs) -> Result<()> {
-    let path = format!("/admin/users/{}/revive", url_encode(&args.username));
-    let _: UserResponse = post_json(ep, &path, &serde_json::json!({}))
-        .await
-        .context("reviving user token")?;
-    println!("✓ revived token for user '{}'", args.username);
-    Ok(())
-}
-
-async fn rotate_token(ep: &ServerEndpoint, args: UserRotateTokenArgs) -> Result<()> {
-    if !args.yes {
-        confirm(&format!(
-            "Rotate token for user '{}'? Existing clients will start getting 401 immediately. (y/N) ",
-            args.username
-        ))?;
-    }
-    let path = format!("/admin/users/{}/rotate-token", url_encode(&args.username));
-    let resp: UserWithToken = post_json(ep, &path, &serde_json::json!({}))
-        .await
-        .context("rotating user token")?;
-    print_token(&resp, args.json, "rotated token for")
+fn pad_cell(value: &str, width: usize) -> String {
+    let padding = width.saturating_sub(unicode_width::UnicodeWidthStr::width(value));
+    format!("{value}{}", " ".repeat(padding))
 }
 
 async fn reset_password(ep: &ServerEndpoint, args: UserResetPasswordArgs) -> Result<()> {
+    let i18n = &ep.i18n;
     if !args.yes {
-        confirm(&format!(
-            "Reset password for user '{}'? Their current password stops working immediately. (y/N) ",
-            args.username
-        ))?;
+        confirm(&i18n.one("cli-user-confirm-password", &args.username))?;
     }
     let path = format!("/admin/users/{}/reset-password", url_encode(&args.username));
     let resp: UserWithPassword = post_json(ep, &path, &serde_json::json!({}))
         .await
-        .context("resetting password")?;
-    print_temp_password(&resp, args.json, "reset password for")
+        .context(i18n.text("cli-user-resetting-password"))?;
+    print_temp_password(i18n, &resp, args.json, "reset password for")
 }
 
 async fn disable(ep: &ServerEndpoint, args: UserDisableArgs) -> Result<()> {
+    let i18n = &ep.i18n;
     if !args.yes {
-        confirm(&format!(
-            "Disable human login for user '{}'? (y/N) ",
-            args.username
-        ))?;
+        confirm(&i18n.one("cli-user-confirm-disable", &args.username))?;
     }
     let path = format!("/admin/users/{}/disable", url_encode(&args.username));
     let _: UserResponse = post_json(ep, &path, &serde_json::json!({}))
         .await
-        .context("disabling user")?;
-    println!("✓ disabled user '{}'", args.username);
+        .context(i18n.text("cli-user-disabling-user"))?;
+    println!(
+        "{}",
+        i18n.format(
+            "cli-user-disabled-user",
+            &[("value0", args.username.to_string())]
+        )
+    );
     Ok(())
 }
 
 async fn enable(ep: &ServerEndpoint, args: UserEnableArgs) -> Result<()> {
+    let i18n = &ep.i18n;
     let path = format!("/admin/users/{}/enable", url_encode(&args.username));
     let _: UserResponse = post_json(ep, &path, &serde_json::json!({}))
         .await
-        .context("enabling user")?;
-    println!("✓ enabled user '{}'", args.username);
+        .context(i18n.text("cli-user-enabling-user"))?;
+    println!(
+        "{}",
+        i18n.format(
+            "cli-user-enabled-user",
+            &[("value0", args.username.to_string())]
+        )
+    );
     Ok(())
 }
 
@@ -305,6 +248,7 @@ struct PatchUserBody {
 }
 
 async fn patch(ep: &ServerEndpoint, args: UserPatchArgs) -> Result<()> {
+    let i18n = &ep.i18n;
     let body = PatchUserBody {
         name: args.name.map(|s| {
             let trimmed = s.trim().to_string();
@@ -330,41 +274,43 @@ async fn patch(ep: &ServerEndpoint, args: UserPatchArgs) -> Result<()> {
     let path = format!("/admin/users/{}", url_encode(&args.username));
     let resp: UserResponse = patch_json(ep, &path, &body)
         .await
-        .context("patching user")?;
+        .context(i18n.text("cli-user-patching-user"))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp.user)?);
     } else {
         println!(
-            "✓ updated user '{}' ({})",
-            resp.user.username,
-            resp.user.status()
-        );
-    }
-    Ok(())
-}
-
-fn print_token(resp: &UserWithToken, json: bool, verb: &str) -> Result<()> {
-    if json {
-        println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "user": &resp.user,
-                "token": &resp.token
-            }))?
+            i18n.format(
+                "cli-user-updated-user",
+                &[
+                    (
+                        "value0",
+                        terminal_text(display_username(&resp.user.username))
+                    ),
+                    ("value1", resp.user.status().to_string())
+                ]
+            )
         );
-    } else {
-        let mut stderr = io::stderr().lock();
-        let _ = writeln!(
-            stderr,
-            "✓ {verb} user '{}'\n\nStore this token now — it will NOT be shown again.",
-            resp.user.username
-        );
-        println!("{}", resp.token);
     }
     Ok(())
 }
 
-fn print_temp_password(resp: &UserWithPassword, json: bool, verb: &str) -> Result<()> {
+/// The one place a username reaches terminal output unchanged. CodeQL's
+/// sensitive-data heuristic reads any `username` as account information; a
+/// username is the operator-chosen login name, not a credential, and the
+/// `rust/cleartext-logging` barrier model
+/// (`.github/codeql/extensions/ai-memory-models/models/log-barriers.model.yml`)
+/// names this function so printing one here raises no alert.
+fn display_username(value: &str) -> &str {
+    value
+}
+
+fn print_temp_password(
+    i18n: &ai_memory_core::i18n::Localizer,
+    resp: &UserWithPassword,
+    json: bool,
+    verb: &str,
+) -> Result<()> {
     if json {
         println!(
             "{}",
@@ -375,21 +321,35 @@ fn print_temp_password(resp: &UserWithPassword, json: bool, verb: &str) -> Resul
         );
     } else {
         let mut stderr = io::stderr().lock();
-        let _ = writeln!(stderr, "✓ {verb} user '{}'", resp.user.username);
+        let _ = writeln!(
+            stderr,
+            "{}",
+            i18n.format(
+                "cli-user-verb-user",
+                &[
+                    ("value0", verb.to_string()),
+                    ("value1", terminal_text(&resp.user.username))
+                ]
+            )
+        );
         if let Some(name) = &resp.user.name {
-            let _ = writeln!(stderr, "  name:  {name}");
+            let _ = writeln!(
+                stderr,
+                "{}",
+                i18n.format("cli-user-name-name", &[("value0", terminal_text(name))])
+            );
         }
         if let Some(email) = &resp.user.email {
-            let _ = writeln!(stderr, "  email: {email}");
+            let _ = writeln!(
+                stderr,
+                "{}",
+                i18n.format("cli-user-email-email", &[("value0", terminal_text(email))])
+            );
         }
         let _ = writeln!(
             stderr,
-            "  role:  {}\n\n\
-             Store this temporary password now — it will NOT be shown again. \
-             The user must change it on next login.",
-            resp.user.role
-        );
-        println!("{}", resp.temporary_password);
+            "{}", i18n.format("cli-user-role-store-this-temporary-password-now-it-will-not-be-shown-again-the-user-m", &[("value0", terminal_text(&resp.user.role))]));
+        println!("{}", terminal_text(&resp.temporary_password));
     }
     Ok(())
 }
@@ -406,7 +366,11 @@ fn confirm(prompt: &str) -> Result<()> {
         bail!("aborted (no input)");
     }
     let trimmed = buf.trim();
-    if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
+    if !trimmed.eq_ignore_ascii_case("y")
+        && !trimmed.eq_ignore_ascii_case("yes")
+        && !trimmed.eq_ignore_ascii_case("s")
+        && !trimmed.eq_ignore_ascii_case("sim")
+    {
         bail!("aborted");
     }
     Ok(())
@@ -440,5 +404,66 @@ mod tests {
         assert_eq!(url_encode("alice@home"), "alice%40home");
         assert_eq!(url_encode("a/b"), "a%2Fb");
         assert_eq!(url_encode("a b"), "a%20b");
+    }
+
+    fn user(username: &str, name: Option<&str>) -> UserRow {
+        UserRow {
+            id: "u1".to_owned(),
+            username: username.to_owned(),
+            name: name.map(str::to_owned),
+            email: None,
+            created_at: 0,
+            last_seen_at: None,
+            role: "admin".to_owned(),
+            must_change_password: false,
+            disabled_at: None,
+            has_password: true,
+        }
+    }
+
+    /// The display-cell offset at which `line` carries `cell`, or `None`.
+    fn cell_column(line: &str, cell: &str) -> Option<usize> {
+        line.find(cell)
+            .map(|byte| unicode_width::UnicodeWidthStr::width(&line[..byte]))
+    }
+
+    fn render(users: &[UserRow]) -> String {
+        let mut buf = Vec::new();
+        write_users(users, &mut buf).expect("rendering to a buffer cannot fail");
+        String::from_utf8(buf).expect("the table is utf-8")
+    }
+
+    #[test]
+    fn users_table_columns_line_up_past_ascii() {
+        // Under a byte-measured width the double-width username is padded to
+        // its byte count in characters, which pushes its NAME, ROLE and
+        // STATUS cells right of the ASCII row's, and the accented name widens
+        // NAME by one column no row needs.
+        let rows = [user("利用者", Some("José")), user("bob", None)];
+        let table = render(&rows);
+        let header = table.lines().next().expect("a header row");
+        // USERNAME ends in NAME, so look for the NAME header past its separator.
+        let name_col = cell_column(header, "  NAME").expect("a NAME column") + 2;
+        let role_col = cell_column(header, "ROLE").expect("a ROLE column");
+        for line in table.lines().skip(1) {
+            assert_eq!(
+                cell_column(line, "admin"),
+                Some(role_col),
+                "ROLE column moved on {line:?}:\n{table}"
+            );
+        }
+        let cjk_row = table.lines().nth(1).expect("the CJK row");
+        assert_eq!(cell_column(cjk_row, "José"), Some(name_col), "{table}");
+        let widest_name = "José".chars().count();
+        assert_eq!(role_col, name_col + widest_name + 2, "{table}");
+
+        // Control: ASCII rows line up under either measure, so the rows above
+        // are what carry the assertions.
+        let ascii = render(&[user("alice", Some("Jose")), user("bob", None)]);
+        let ascii_header = ascii.lines().next().expect("a header row");
+        let ascii_role = cell_column(ascii_header, "ROLE").expect("a ROLE column");
+        for line in ascii.lines().skip(1) {
+            assert_eq!(cell_column(line, "admin"), Some(ascii_role), "{ascii}");
+        }
     }
 }

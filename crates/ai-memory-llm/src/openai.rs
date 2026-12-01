@@ -1,6 +1,7 @@
 //! OpenAI Chat Completions client (with `response_format` JSON schema for
 //! structured output).
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,9 +9,10 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+use crate::api_key_file::ApiKeyFile;
 use crate::error::{LlmError, LlmResult};
 use crate::provider::LlmProvider;
-use crate::response::{provider_error_body, response_json_limited};
+use crate::response::{provider_error, response_json_limited};
 use reqwest::header::{HeaderName, HeaderValue};
 
 use crate::types::{
@@ -29,6 +31,33 @@ pub const DEFAULT_BASE_URL: &str = "https://api.openai.com";
 /// engines (vLLM / LM Studio) sometimes echo this name in error
 /// messages and logs — naming it makes those messages discoverable.
 pub(crate) const STRUCTURED_OUTPUT_SCHEMA_NAME: &str = "Result";
+
+/// `X-Request-Id` header the `openai-compat` provider sends on every chat
+/// attempt, carrying the [`LlmOperationId`] all attempts of one operation
+/// share (strict-to-tolerant fallbacks included). A gateway that records it
+/// (for example as `req=<id>`) can correlate every attempt of the same
+/// operation and forward it to the engine. The factory enables it only for
+/// the configured `openai-compat` provider and refuses a static
+/// `AI_MEMORY_LLM_HEADERS` entry for this name there; the official OpenAI
+/// and OpenCode providers keep their own contracts.
+pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Request metadata headers the `openai-compat` provider sends next to
+/// [`REQUEST_ID_HEADER`] when `llm_request_metadata_headers` is on: the
+/// operation's [`crate::LlmWorkload`] label, then the workspace, project and
+/// username of its [`crate::LlmSubject`], each only when the call site named
+/// one. Reserved the same way: the factory refuses a static
+/// `AI_MEMORY_LLM_HEADERS` entry for any of them on that path.
+pub(crate) const WORKLOAD_HEADER: &str = "x-ai-memory-workload";
+pub(crate) const WORKSPACE_HEADER: &str = "x-ai-memory-workspace";
+pub(crate) const PROJECT_HEADER: &str = "x-ai-memory-project";
+pub(crate) const USER_HEADER: &str = "x-ai-memory-user";
+pub(crate) const REQUEST_METADATA_HEADERS: [&str; 4] = [
+    WORKLOAD_HEADER,
+    WORKSPACE_HEADER,
+    PROJECT_HEADER,
+    USER_HEADER,
+];
 
 /// Build the full URL for an OpenAI-style endpoint. Tolerates the
 /// conventions found in the wild:
@@ -90,10 +119,14 @@ pub enum RequestDialect {
 pub struct OpenAiProvider {
     client: reqwest::Client,
     api_key: SecretString,
+    /// When set, the key comes from this file instead of `api_key`: read on
+    /// first use, re-read once after a `401` (see [`Self::post`]).
+    api_key_file: Option<ApiKeyFile>,
     base_url: String,
     model: String,
     dialect: RequestDialect,
     timeout: Duration,
+    stream: Option<bool>,
     reasoning_effort: Option<ReasoningEffort>,
     /// Operator-configured headers from `AI_MEMORY_LLM_HEADERS`. Applied
     /// last, so an explicit entry wins over any default below.
@@ -101,6 +134,19 @@ pub struct OpenAiProvider {
     /// Caller-identifying defaults a provider opts into. Layered *under*
     /// `extra_headers`.
     client_headers: Option<ClientHeaders>,
+    /// OpenAI-compat only: send [`REQUEST_ID_HEADER`] with the logical
+    /// operation id on every chat attempt. Off by default; the factory
+    /// turns it on only for the configured `openai-compat` provider, so
+    /// the official OpenAI and OpenCode providers never gain the header.
+    request_id_header: bool,
+    /// OpenAI-compat only: send [`REQUEST_METADATA_HEADERS`] on every chat
+    /// attempt. Off unless the operator opts in, and, like
+    /// `request_id_header`, only ever turned on for `openai-compat`.
+    request_metadata_headers: bool,
+    /// OpenAI-compat only: send `chat_template_kwargs` with every chat
+    /// request (see [`Self::with_disable_thinking`]). Ignored by the
+    /// `Official` dialect, which would 400 on the unknown parameter.
+    disable_thinking: bool,
 }
 
 /// Defaults for a provider whose gateway wants the caller identified: an
@@ -119,17 +165,24 @@ impl OpenAiProvider {
     /// # Errors
     /// Returns a `reqwest::Error` if the HTTP client cannot be built.
     pub fn new(api_key: SecretString, model: impl Into<String>) -> LlmResult<Self> {
-        let client = reqwest::Client::builder().build()?;
+        let client = reqwest::Client::builder()
+            .redirect(crate::redirect::same_origin_redirects())
+            .build()?;
         Ok(Self {
             client,
             api_key,
+            api_key_file: None,
             base_url: DEFAULT_BASE_URL.to_string(),
             model: model.into(),
             dialect: RequestDialect::Official,
             timeout: Duration::from_secs(crate::DEFAULT_REQUEST_TIMEOUT_SECS),
+            stream: None,
             reasoning_effort: None,
             extra_headers: ExtraHeaders::default(),
             client_headers: None,
+            request_id_header: false,
+            request_metadata_headers: false,
+            disable_thinking: false,
         })
     }
 
@@ -141,12 +194,27 @@ impl OpenAiProvider {
         self
     }
 
+    /// Read the API key from `path` instead of the key given to
+    /// [`Self::new`], so a key rotated in the file reaches a running server.
+    #[must_use]
+    pub(crate) fn with_api_key_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.api_key_file = Some(ApiKeyFile::new(path));
+        self
+    }
+
     /// Override the per-request timeout (default
     /// [`crate::DEFAULT_REQUEST_TIMEOUT_SECS`]). Applied per request,
     /// so the HTTP client itself stays connection-pool friendly.
     #[must_use]
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout = Duration::from_secs(secs);
+        self
+    }
+
+    /// Set the optional Chat Completions `stream` request field.
+    #[must_use]
+    pub(crate) fn with_stream(mut self, stream: Option<bool>) -> Self {
+        self.stream = stream;
         self
     }
 
@@ -198,6 +266,51 @@ impl OpenAiProvider {
         self
     }
 
+    /// Send [`REQUEST_ID_HEADER`] with the logical operation id on every
+    /// chat attempt. The id is created before the first attempt and reused
+    /// by every fallback, so all attempts of one operation carry exactly
+    /// the same value. Enabled by the factory only for the configured
+    /// `openai-compat` provider; a static `AI_MEMORY_LLM_HEADERS` entry
+    /// for this name is refused there at startup, and
+    /// [`ExtraHeaders::apply`] replaces per name either way, so one value
+    /// always reaches the wire.
+    #[must_use]
+    pub(crate) fn with_request_id_header(mut self) -> Self {
+        self.request_id_header = true;
+        self
+    }
+
+    /// Send [`REQUEST_METADATA_HEADERS`] on every chat attempt, carried by
+    /// the operation id the same way [`REQUEST_ID_HEADER`] is, so every
+    /// attempt of one operation sends the same values.
+    #[must_use]
+    pub(crate) fn with_request_metadata_headers(mut self, enabled: bool) -> Self {
+        self.request_metadata_headers = enabled;
+        self
+    }
+
+    /// Send `chat_template_kwargs: {"enable_thinking": false}` with every
+    /// chat request. Thinking-capable local engines (vLLM / SGLang serving
+    /// Qwen3-class models) otherwise spend the output budget on a reasoning
+    /// pass before the structured payload and can truncate it. The
+    /// `Official` dialect never emits the field — api.openai.com rejects
+    /// unknown top-level parameters — so the flag only ever reaches the
+    /// wire through the openai-compat wrapper
+    /// (`AI_MEMORY_LLM_COMPAT_DISABLE_THINKING`).
+    #[must_use]
+    pub(crate) fn with_disable_thinking(mut self, enabled: bool) -> Self {
+        self.disable_thinking = enabled;
+        self
+    }
+
+    /// Test-visible state so wrapper tests (`OpenAiCompatProvider`) can
+    /// assert the thinking switch reached the inner client without
+    /// exposing the field.
+    #[cfg(test)]
+    pub(crate) fn disable_thinking(&self) -> bool {
+        self.disable_thinking
+    }
+
     /// Endpoint the client will call. Test-visible so wrappers that default
     /// the base URL and let it be overridden can assert which one is set.
     #[cfg(test)]
@@ -211,6 +324,8 @@ struct OpenAiRequest<'a> {
     model: &'a str,
     messages: Vec<OpenAiMsg<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
@@ -222,6 +337,23 @@ struct OpenAiRequest<'a> {
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<OpenAiReasoning>,
+    /// vLLM / SGLang / llama.cpp chat-template overrides. Emitted only by
+    /// the `Compat` dialect with the thinking switch on (see
+    /// [`OpenAiProvider::with_disable_thinking`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+}
+
+/// Chat-template override payload for local engines.
+///
+/// Today this carries only the thinking switch: Qwen3-class thinking
+/// models on a local engine otherwise emit `reasoning_content` (or
+/// think blocks inside `content`) that consume the output budget and
+/// truncate the structured payload that follows.
+#[derive(Debug, Serialize)]
+struct ChatTemplateKwargs {
+    /// `false` turns the engine's thinking pass off.
+    enable_thinking: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -263,6 +395,11 @@ struct OpenAiResponse {
 #[derive(Debug, Deserialize)]
 struct OpenAiChoice {
     message: OpenAiMessageResponse,
+    /// Why the engine stopped generating: `stop`, `length`, `tool_calls`,
+    /// `content_filter`, … Engines that predate the field omit it, so the
+    /// value is optional.
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,6 +460,27 @@ impl LlmProvider for OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// Plain chat completion that also reports the engine's
+    /// `finish_reason` for the first choice, so the openai-compat tolerant
+    /// path can classify a `length`-truncated response before trying to
+    /// parse it. The [`LlmProvider`] [`Self::complete_with_operation_id`]
+    /// path deliberately drops the field: prose cut at the token budget is
+    /// a normal outcome there, not an error.
+    pub(crate) async fn complete_with_operation_id_and_finish_reason(
+        &self,
+        request: ChatRequest,
+        operation_id: LlmOperationId,
+    ) -> LlmResult<(ChatResponse, Option<String>)> {
+        let response = self
+            .post(&self.build_request(&request, None), operation_id)
+            .await?;
+        let finish_reason = response
+            .choices
+            .first()
+            .and_then(|c| c.finish_reason.clone());
+        Ok((self.to_chat_response(response), finish_reason))
+    }
+
     async fn complete_structured(
         &self,
         request: ChatRequest,
@@ -348,11 +506,36 @@ impl OpenAiProvider {
                 operation_id,
             )
             .await?;
-        let text = response
+        // A `length` stop on a structured response means the engine hit
+        // its output budget before the JSON could finish (observed on
+        // vLLM-hosted Qwen3 with the thinking pass on). Surface a
+        // terminal, content-free error: a tolerant retry would just
+        // re-truncate and double the token spend, and a parse failure is
+        // the wrong class — nothing is wrong with the JSON, it is cut
+        // short.
+        let finish_reason = response
+            .choices
+            .first()
+            .and_then(|c| c.finish_reason.clone());
+        if is_length_truncated(finish_reason.as_deref()) {
+            return Err(LlmError::TruncatedResponse {
+                model: self.model.clone(),
+                completion_tokens: response.usage.as_ref().map(|u| u.completion_tokens),
+            });
+        }
+        // No content at all (missing, empty, or whitespace-only) is a
+        // distinct terminal failure, not a JSON parse error: there is
+        // nothing to parse and no retry can conjure output.
+        let Some(text) = response
             .choices
             .first()
             .and_then(|c| c.message.content.as_deref())
-            .unwrap_or("");
+            .filter(|t| !t.trim().is_empty())
+        else {
+            return Err(LlmError::EmptyContent {
+                model: self.model.clone(),
+            });
+        };
         serde_json::from_str::<serde_json::Value>(text).map_err(LlmError::from)
     }
 
@@ -403,15 +586,26 @@ impl OpenAiProvider {
             }
         };
         let (reasoning_effort, reasoning) = self.chat_reasoning_fields();
+        // Only the `Compat` dialect may carry chat-template overrides —
+        // api.openai.com rejects unknown top-level parameters, so the
+        // `Official` dialect must never emit this even if the flag was
+        // set on a wrapped client.
+        let chat_template_kwargs = (self.dialect == RequestDialect::Compat
+            && self.disable_thinking)
+            .then_some(ChatTemplateKwargs {
+                enable_thinking: false,
+            });
         OpenAiRequest {
             model: &self.model,
             messages,
+            stream: self.stream,
             max_tokens,
             max_completion_tokens,
             temperature,
             response_format,
             reasoning_effort,
             reasoning,
+            chat_template_kwargs,
         }
     }
 
@@ -449,22 +643,75 @@ impl OpenAiProvider {
         body: &B,
         operation_id: LlmOperationId,
     ) -> LlmResult<OpenAiResponse> {
+        let resp = match &self.api_key_file {
+            None => self.send(body, &operation_id, &self.api_key).await?,
+            Some(file) => {
+                let key = file.current().await?;
+                let resp = self.send(body, &operation_id, &key).await?;
+                // One retry, and only when the file now holds a different
+                // key: a file still holding the rejected key returns the
+                // 401 as is, so a stale token never loops.
+                if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+                    resp
+                } else {
+                    match file.rotated(&key).await {
+                        Ok(Some(rotated)) => self.send(body, &operation_id, &rotated).await?,
+                        Ok(None) => resp,
+                        // The 401 is the failure to report; an unreadable
+                        // file mid-rewrite is only why it was not retried.
+                        Err(error) => {
+                            tracing::warn!(%error, "API key file not re-read after a 401");
+                            resp
+                        }
+                    }
+                }
+            }
+        };
+        if !resp.status().is_success() {
+            return Err(provider_error(resp).await);
+        }
+        response_json_limited::<OpenAiResponse>(resp).await
+    }
+
+    async fn send<B: Serialize>(
+        &self,
+        body: &B,
+        operation_id: &LlmOperationId,
+        api_key: &SecretString,
+    ) -> LlmResult<reqwest::Response> {
         let url = normalize_openai_base(&self.base_url, "chat/completions");
         debug!(url, "POST openai");
         let builder = self
             .client
             .post(&url)
             .timeout(self.timeout)
-            .bearer_auth(self.api_key.expose_secret())
+            .bearer_auth(api_key.expose_secret())
             .header("content-type", "application/json");
         // Both header layers go on in one `apply`, which replaces per name.
         // Adding them separately with `RequestBuilder::header` would *append*
         // — two `user-agent` values whenever the operator configures one, and
         // a duplicate is worse than either value alone. `set_default` leaves
         // an operator entry untouched, so the layering is explicit here
-        // rather than dependent on call order.
+        // rather than dependent on call order. The dynamic `x-request-id`
+        // is the one header ai-memory *owns* on this path: `insert`
+        // (not `set_default`) plus the factory's refuse-up-front keep
+        // exactly one value on the wire, the operation's.
         let request = match self.client_headers {
-            None => self.extra_headers.apply(builder),
+            None => {
+                let mut headers = self.extra_headers.clone();
+                if self.request_id_header {
+                    // A UUID is always a valid header value; on the
+                    // impossible failure, omitting a correlation header
+                    // beats failing the consolidation pass that carries it.
+                    if let Ok(value) = HeaderValue::from_str(&operation_id.to_string()) {
+                        headers.insert(HeaderName::from_static(REQUEST_ID_HEADER), value);
+                    }
+                }
+                if self.request_metadata_headers {
+                    insert_request_metadata(&mut headers, operation_id);
+                }
+                headers.apply(builder)
+            }
             Some(client) => {
                 let mut headers = self.extra_headers.clone();
                 headers.set_default(
@@ -483,17 +730,44 @@ impl OpenAiProvider {
                 headers.apply(builder)
             }
         };
-        let resp = request.json(body).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = provider_error_body(resp).await;
-            return Err(LlmError::Provider {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        response_json_limited::<OpenAiResponse>(resp).await
+        Ok(request.json(body).send().await?)
     }
+}
+
+/// Add the opt-in request metadata for one attempt: the workload label
+/// always, and each subject value only when the call site named one. A value
+/// that is not a valid header value (a non-ASCII project name) is left out
+/// like an unknown one: the operation is worth more than its annotation.
+fn insert_request_metadata(headers: &mut ExtraHeaders, operation_id: &LlmOperationId) {
+    let subject = operation_id.subject();
+    let values = [
+        (WORKLOAD_HEADER, Some(operation_id.workload().as_str())),
+        (
+            WORKSPACE_HEADER,
+            subject.and_then(|s| s.workspace.as_deref()),
+        ),
+        (PROJECT_HEADER, subject.and_then(|s| s.project.as_deref())),
+        (USER_HEADER, subject.and_then(|s| s.user.as_deref())),
+    ];
+    for (name, value) in values {
+        if let Some(Ok(value)) = value.map(HeaderValue::from_str) {
+            headers.insert(HeaderName::from_static(name), value);
+        }
+    }
+}
+
+/// `true` when the engine reports the output stopped at the token budget
+/// rather than at a natural end. OpenAI and the local engines spell it
+/// `length`. Some OpenAI-compatible gateways in front of Claude (seen with
+/// 9router relaying Claude Haiku) pass Anthropic's own `max_tokens` stop
+/// reason through unchanged
+/// (<https://docs.anthropic.com/en/api/handling-stop-reasons>). Engines that
+/// omit the field report `None` and are never truncated by this classifier.
+pub(crate) fn is_length_truncated(finish_reason: Option<&str>) -> bool {
+    finish_reason.is_some_and(|reason| {
+        let reason = reason.trim();
+        reason.eq_ignore_ascii_case("length") || reason.eq_ignore_ascii_case("max_tokens")
+    })
 }
 
 /// Recursively normalise a JSON schema for OpenAI Structured Outputs
@@ -508,9 +782,13 @@ impl OpenAiProvider {
 ///    a complete `required` array: `'required' is required to be supplied
 ///    and to be an array including every key in properties`.
 ///
-/// Both rules are unconditional here: this normalisation only runs on
-/// the `Official` request dialect, which targets `api.openai.com`
-/// where strict mode is mandatory. Any caller-supplied
+/// Numeric `format` annotations are also removed. OpenAI-compatible strict
+/// endpoints commonly reject schemars' `float`, `double`, `int32`, and
+/// `int64` hints even though they accept the underlying `number` or `integer`.
+/// String formats such as `date-time` remain intact.
+///
+/// The object rules are unconditional here: every caller of this helper emits
+/// an OpenAI-shaped strict schema. Any caller-supplied
 /// `additionalProperties: true` or trimmed `required` array is
 /// overwritten — preserving them would let invalid schemas through
 /// and re-introduce the 400 this function exists to prevent. Callers
@@ -539,6 +817,18 @@ pub(crate) fn enforce_strict_object_schemas(value: &mut serde_json::Value) {
             // the rewrite preserves the generated schema's accepted set.
             if let Some(one_of) = map.remove("oneOf") {
                 map.insert("anyOf".to_string(), one_of);
+            }
+            let numeric = map.get("type").is_some_and(|schema_type| {
+                let is_numeric = |value: &serde_json::Value| {
+                    matches!(value.as_str(), Some("number" | "integer"))
+                };
+                is_numeric(schema_type)
+                    || schema_type
+                        .as_array()
+                        .is_some_and(|types| types.iter().any(is_numeric))
+            });
+            if numeric {
+                map.remove("format");
             }
             let is_object = map
                 .get("type")
@@ -675,15 +965,19 @@ fn max_output_tokens_for(model: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        OpenAiProvider, RequestDialect, enforce_strict_object_schemas,
-        model_requires_max_completion_tokens, normalize_openai_base,
+        OpenAiJsonSchema, OpenAiProvider, OpenAiResponse, OpenAiResponseFormat, REQUEST_ID_HEADER,
+        RequestDialect, STRUCTURED_OUTPUT_SCHEMA_NAME, enforce_strict_object_schemas,
+        is_length_truncated, model_requires_max_completion_tokens, normalize_openai_base,
     };
-    use crate::types::{ChatMessage, ChatRequest, ReasoningEffort, Role};
+    use crate::provider::LlmProvider;
+    use crate::types::{ChatMessage, ChatRequest, LlmOperationId, ReasoningEffort, Role};
     use rstest::rstest;
     use schemars::JsonSchema;
     use secrecy::SecretString;
     use serde::{Deserialize, Serialize};
     use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn provider_for(model: &str) -> OpenAiProvider {
         OpenAiProvider::new(SecretString::new("test-key".into()), model).unwrap()
@@ -750,6 +1044,26 @@ mod tests {
         assert_eq!(
             schema["properties"]["tags"]["items"]["additionalProperties"],
             json!(false)
+        );
+    }
+
+    #[test]
+    fn enforce_strict_removes_numeric_formats_but_keeps_string_formats() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "confidence": { "type": "number", "format": "float" },
+                "count": { "type": ["integer", "null"], "format": "int64" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        });
+        enforce_strict_object_schemas(&mut schema);
+
+        assert!(schema["properties"]["confidence"].get("format").is_none());
+        assert!(schema["properties"]["count"].get("format").is_none());
+        assert_eq!(
+            schema["properties"]["created_at"]["format"],
+            json!("date-time")
         );
     }
 
@@ -1201,6 +1515,129 @@ mod tests {
     }
 
     #[test]
+    fn build_request_compat_omits_chat_template_kwargs_by_default() {
+        // The thinking switch is opt-in: an unconfigured vLLM / Ollama /
+        // LM Studio setup must see a byte-identical request shape, so the
+        // key is absent entirely rather than false.
+        let p = OpenAiProvider::new(SecretString::new("dummy".into()), "qwen3.8-27b")
+            .unwrap()
+            .with_dialect(RequestDialect::Compat);
+        let json = serde_json::to_value(p.build_request(&chat_request(), None)).unwrap();
+        assert!(
+            json.get("chat_template_kwargs").is_none(),
+            "no chat_template_kwargs without opt-in, got {json}"
+        );
+    }
+
+    #[test]
+    fn build_request_compat_sends_enable_thinking_false_when_opted_in() {
+        let p = OpenAiProvider::new(SecretString::new("dummy".into()), "qwen3.8-27b")
+            .unwrap()
+            .with_dialect(RequestDialect::Compat)
+            .with_disable_thinking(true);
+        let json = serde_json::to_value(p.build_request(&chat_request(), None)).unwrap();
+        assert_eq!(
+            json["chat_template_kwargs"],
+            json!({ "enable_thinking": false }),
+            "opt-in must send the vLLM/SGLang thinking switch verbatim"
+        );
+    }
+
+    #[test]
+    fn build_request_official_never_emits_chat_template_kwargs() {
+        // api.openai.com rejects unknown top-level parameters; the dialect
+        // gate must hold even if the flag somehow reaches an official
+        // client (only the openai-compat wrapper sets it today).
+        let p = provider_for("gpt-4o-mini").with_disable_thinking(true);
+        let json = serde_json::to_value(p.build_request(&chat_request(), None)).unwrap();
+        assert!(
+            json.get("chat_template_kwargs").is_none(),
+            "the Official dialect must never send chat_template_kwargs, got {json}"
+        );
+    }
+
+    #[test]
+    fn build_request_structured_request_keeps_chat_template_kwargs() {
+        // The thinking switch is per-request-body, not per-endpoint: the
+        // structured path (response_format set) carries it too.
+        let p = OpenAiProvider::new(SecretString::new("dummy".into()), "qwen3.8-27b")
+            .unwrap()
+            .with_dialect(RequestDialect::Compat)
+            .with_disable_thinking(true);
+        let response_format = OpenAiResponseFormat::JsonSchema {
+            json_schema: OpenAiJsonSchema {
+                name: STRUCTURED_OUTPUT_SCHEMA_NAME.into(),
+                schema: json!({
+                    "type": "object",
+                    "properties": { "ok": { "type": "boolean" } },
+                    "required": ["ok"]
+                }),
+                strict: true,
+            },
+        };
+        let json =
+            serde_json::to_value(p.build_request(&chat_request(), Some(response_format))).unwrap();
+        assert_eq!(
+            json["chat_template_kwargs"],
+            json!({ "enable_thinking": false }),
+            "the structured request must carry the thinking switch alongside response_format"
+        );
+        assert_eq!(json["response_format"]["type"], "json_schema");
+    }
+
+    #[test]
+    fn is_length_truncated_classifies_engine_values() {
+        assert!(is_length_truncated(Some("length")));
+        // Defensive: an engine that pads or uppercases the value must
+        // still classify, and every other stop reason must not.
+        assert!(is_length_truncated(Some(" length ")));
+        assert!(is_length_truncated(Some("LENGTH")));
+        // Anthropic's spelling, relayed as-is by some compatible gateways.
+        assert!(is_length_truncated(Some("max_tokens")));
+        assert!(is_length_truncated(Some("MAX_TOKENS")));
+        assert!(!is_length_truncated(None));
+        assert!(!is_length_truncated(Some("stop")));
+        assert!(!is_length_truncated(Some("tool_calls")));
+        assert!(!is_length_truncated(Some("content_filter")));
+        assert!(!is_length_truncated(Some("")));
+    }
+
+    #[test]
+    fn response_without_finish_reason_or_usage_deserializes() {
+        // Engines that predate the field omit it; the shape must stay
+        // backwards compatible and classify as not truncated.
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}],"model":"m"}"#;
+        let resp: OpenAiResponse = serde_json::from_str(body).expect("deserialises");
+        let finish_reason = resp.choices.first().and_then(|c| c.finish_reason.clone());
+        assert_eq!(finish_reason, None);
+        assert!(!is_length_truncated(finish_reason.as_deref()));
+    }
+
+    #[test]
+    fn build_request_omits_stream_by_default() {
+        let request = chat_request();
+        let default_provider = provider_for("gpt-4o-mini");
+        let omitted = default_provider.build_request(&request, None);
+        assert!(
+            serde_json::to_value(omitted)
+                .unwrap()
+                .get("stream")
+                .is_none(),
+            "stream must remain omitted when the operator did not configure it"
+        );
+    }
+
+    #[test]
+    fn build_request_forwards_configured_stream() {
+        for stream in [false, true] {
+            let provider = provider_for("gpt-4o-mini").with_stream(Some(stream));
+            let chat = chat_request();
+            let request = provider.build_request(&chat, None);
+            assert_eq!(serde_json::to_value(request).unwrap()["stream"], stream);
+        }
+    }
+
+    #[test]
     fn build_request_does_not_cap_gpt5() {
         // Reasoning models have a much larger output cap (128K+); leave
         // the caller's value alone.
@@ -1355,6 +1792,68 @@ mod tests {
         assert_eq!(
             normalize_openai_base("https://api.z.ai/api/coding/paas/v4", ep),
             "https://api.z.ai/api/coding/paas/v4/embeddings"
+        );
+    }
+
+    /// Acceptance: the official OpenAI provider keeps its contract —
+    /// without the openai-compat opt-in it never sends `x-request-id`.
+    #[tokio::test]
+    async fn the_official_provider_sends_no_request_id_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "gpt-4o-mini",
+                "choices": [{ "message": { "content": "ok" } }],
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiProvider::new(SecretString::from("sk-test"), "gpt-4o-mini")
+            .unwrap()
+            .with_base_url(server.uri());
+        provider
+            .complete_with_operation_id(ChatRequest::user_prompt("hi"), LlmOperationId::new())
+            .await
+            .expect("completion succeeds");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].headers.get(REQUEST_ID_HEADER).is_none(),
+            "the official provider must not gain the openai-compat header"
+        );
+    }
+
+    #[tokio::test]
+    async fn official_structured_completion_classifies_whitespace_as_empty_content() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "gpt-empty",
+                "choices": [{
+                    "message": { "content": "  \n\t" },
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let provider = OpenAiProvider::new(SecretString::from("sk-test"), "gpt-empty")
+            .unwrap()
+            .with_base_url(server.uri());
+
+        let error = provider
+            .complete_structured_raw(
+                ChatRequest::user_prompt("return JSON"),
+                serde_json::json!({"type": "object", "properties": {}}),
+            )
+            .await
+            .expect_err("whitespace-only output must be empty content");
+
+        assert_eq!(error.class(), "empty-content");
+        assert!(
+            matches!(error, crate::error::LlmError::EmptyContent { model } if model == "gpt-empty")
         );
     }
 }

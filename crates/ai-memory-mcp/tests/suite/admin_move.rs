@@ -14,6 +14,7 @@
 //! (sessions/observations/handoffs) are dropped by the purge.
 
 use super::common::{post, spawn_capture_hook};
+use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
 use ai_memory_core::{
     AgentKind, NewHandoff, NewObservation, NewSession, ObservationKind, PagePath, Sanitized,
     Sanitizer, SessionId, Tier,
@@ -43,10 +44,14 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -58,7 +63,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
         db_path,
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -76,10 +81,14 @@ async fn make_state_with_chain(tmp: &TempDir, chain: AdmissionChain) -> (AdminSt
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -91,7 +100,7 @@ async fn make_state_with_chain(tmp: &TempDir, chain: AdmissionChain) -> (AdminSt
         db_path,
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -161,6 +170,7 @@ async fn seed_page_with_metadata(
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await
     .unwrap();
@@ -214,6 +224,7 @@ async fn move_project_true_move_into_fresh_dest() {
     let managed = store
         .writer
         .prepare_workstream_run(PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id: src_ws,
             project_id: src_proj,
             repo_fingerprint: "repo".into(),
@@ -233,7 +244,7 @@ async fn move_project_true_move_into_fresh_dest() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "move must succeed");
@@ -318,6 +329,63 @@ async fn move_project_true_move_into_fresh_dest() {
     assert!(!src_dir.exists(), "source dir must be removed after move");
 }
 
+#[tokio::test]
+async fn move_project_merge_surfaces_destination_promotion_manifest_warning() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(
+        &store,
+        &state.wiki,
+        "src",
+        "acme-api",
+        "notes/a.md",
+        "body a",
+    )
+    .await;
+    let dst_ws = store.writer.get_or_create_workspace("dst").await.unwrap();
+    let (dst_project, _) = store
+        .writer
+        .resolve_project_by_identity(
+            dst_ws,
+            RepositoryIdentity {
+                identity: "github.com/acme/api".into(),
+                source: IdentitySource::GitRemote,
+            },
+            IdentityStyle::HostPath,
+            "api",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    state.wiki.backfill_scope_manifests().await.unwrap();
+    let manifest = tmp
+        .path()
+        .join("wiki")
+        .join(dst_ws.to_string())
+        .join(dst_project.to_string())
+        .join("_meta.md");
+    std::fs::remove_file(&manifest).unwrap();
+    std::fs::create_dir(&manifest).unwrap();
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({ "from_workspace": "src", "project": "acme-api", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["merged_into_existing"], true, "{body}");
+    assert!(
+        body["manifest_warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("committed")),
+        "{body}"
+    );
+}
+
 /// Without `confirm: true` the server returns 400 and leaves the source intact.
 #[tokio::test]
 async fn move_project_requires_confirm() {
@@ -360,7 +428,7 @@ async fn move_project_404_on_unknown_source() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "nope", "project": "ghost", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "nope", "project": "ghost", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -368,6 +436,142 @@ async fn move_project_404_on_unknown_source() {
 
 /// Moving into a workspace that already has a same-named project MERGES:
 /// the destination ends up with both the pre-existing and the moved pages.
+/// #1713: the copy+purge merge is not a move. A `--confirm` written for "move
+/// this project" must not delete a source's sessions and observations just
+/// because the destination happens to hold a project of the same name. The
+/// refusal names the counts it would discard and leaves the source intact;
+/// the same request with `allow_lossy_merge` proceeds.
+#[tokio::test]
+async fn a_copy_purge_merge_requires_its_own_acknowledgement() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(&store, &state.wiki, "src", "proj", "notes/a.md", "body a").await;
+    seed_page(&store, &state.wiki, "dst", "proj", "notes/b.md", "body b").await;
+    let session = SessionId::new();
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: session,
+            workspace_id: store
+                .reader
+                .find_workspace("src".to_string())
+                .await
+                .unwrap()
+                .unwrap(),
+            project_id: store
+                .reader
+                .find_project(
+                    store
+                        .reader
+                        .find_workspace("src".to_string())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    "proj".to_string(),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            agent_kind: AgentKind::Codex,
+            cwd: Some("/src/proj".into()),
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+
+    let resp = post(
+        state.clone(),
+        "/admin/move-project",
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = body_json(resp).await;
+    assert_eq!(body["strategy"], "copy-purge", "{body}");
+    assert_eq!(body["discarded"]["sessions"], 1, "{body}");
+    assert_eq!(body["discarded"]["pages_copied"], 1, "{body}");
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(error.contains("--allow-lossy-merge"), "{error}");
+    assert!(error.contains("1 session(s)"), "{error}");
+
+    // The source is untouched: its page and its session are both still there.
+    assert_eq!(
+        store.reader.list_pages("src", "proj").await.unwrap().len(),
+        1
+    );
+    let src_ws = store
+        .reader
+        .find_workspace("src".to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    let src_proj = store
+        .reader
+        .find_project(src_ws, "proj".to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .reader
+            .project_record_counts(src_ws, src_proj)
+            .await
+            .unwrap()
+            .sessions,
+        1,
+        "the refusal must not delete the source's history"
+    );
+
+    // The same request with the acknowledgement proceeds; the merge tests
+    // below cover that path end to end.
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "src", "project": "proj", "to_workspace": "dst",
+            "confirm": true, "allow_lossy_merge": true
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// The acknowledgement refusal reports the source rows the merge would lose.
+/// If those counts cannot be read, it must fail closed rather than displaying
+/// zeros that could mislead the operator into approving the destructive path.
+#[tokio::test]
+async fn a_copy_purge_preflight_propagates_count_failures() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(&store, &state.wiki, "src", "proj", "notes/a.md", "body a").await;
+    seed_page(&store, &state.wiki, "dst", "proj", "notes/b.md", "body b").await;
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute_batch("ALTER TABLE handoffs RENAME TO unavailable_handoffs")
+        .unwrap();
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+    )
+    .await;
+
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp).await;
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(error.contains("handoffs"), "{body}");
+    assert!(body.get("discarded").is_none(), "{body}");
+    assert!(body.get("strategy").is_none(), "{body}");
+    assert_eq!(
+        store.reader.list_pages("src", "proj").await.unwrap().len(),
+        1,
+        "a failed preflight must leave the source untouched"
+    );
+}
+
 #[tokio::test]
 async fn move_project_merges_into_existing_dest() {
     let tmp = TempDir::new().unwrap();
@@ -378,7 +582,7 @@ async fn move_project_merges_into_existing_dest() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -429,7 +633,29 @@ async fn move_project_same_workspace_rejected() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "w", "project": "proj", "to_workspace": "w", "confirm": true }),
+        json!({ "from_workspace": "w", "project": "proj", "to_workspace": "w", "confirm": true, "allow_lossy_merge": true }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// A private profile (`default/_profile.<user id>`) cannot be moved out of
+/// the default workspace: its owner finds it there, so a move would orphan it.
+/// The refusal comes before any lookup, so nothing is touched.
+#[tokio::test]
+async fn move_project_refuses_a_private_profile() {
+    let tmp = TempDir::new().unwrap();
+    let (state, _store) = make_state(&tmp).await;
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "default",
+            "project": "_profile.00000000000000000000000000000001",
+            "to_workspace": "elsewhere",
+            "confirm": true, "allow_lossy_merge": true
+        }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -451,10 +677,14 @@ async fn move_project_carries_source_embedding() {
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: Some(embedder),
@@ -466,7 +696,7 @@ async fn move_project_carries_source_embedding() {
         db_path,
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -526,7 +756,7 @@ async fn move_project_carries_source_embedding() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -601,6 +831,7 @@ async fn move_project_true_move_preserves_sessions_and_observations() {
             agent_kind: AgentKind::ClaudeCode,
             cwd: None,
             actor_user: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -618,6 +849,8 @@ async fn move_project_true_move_preserves_sessions_and_observations() {
                 title: "prompt".into(),
                 body: "do the thing".into(),
                 importance: 5,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -627,7 +860,7 @@ async fn move_project_true_move_preserves_sessions_and_observations() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -670,7 +903,7 @@ async fn true_move_stale_source_write_fails_before_creating_file() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -690,6 +923,7 @@ async fn true_move_stale_source_write_fails_before_creating_file() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap_err();
@@ -738,6 +972,8 @@ async fn true_move_notifies_admission_with_destination_names() {
         failure_policy: FailurePolicy::Reject,
         events: vec![AdmissionOp::MoveProject],
         blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -746,10 +982,14 @@ async fn true_move_notifies_admission_with_destination_names() {
         .with_store_reader(store.reader.clone());
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -761,7 +1001,7 @@ async fn true_move_notifies_admission_with_destination_names() {
         db_path: store.db_path().to_path_buf(),
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -772,7 +1012,7 @@ async fn true_move_notifies_admission_with_destination_names() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -804,10 +1044,14 @@ async fn make_state_with_embedder(tmp: &TempDir) -> (AdminState, Store) {
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: Some(embedder),
@@ -819,7 +1063,7 @@ async fn make_state_with_embedder(tmp: &TempDir) -> (AdminState, Store) {
         db_path,
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -848,12 +1092,10 @@ async fn ids(
     (ws_id, proj_id)
 }
 
-/// W1: when the on-disk dir rename fails mid true-move, the SQL re-stamp is
-/// rolled back so NOTHING moves (no DB-ahead-of-disk split-brain). We force the
-/// rename to fail by planting a FILE where the destination workspace dir would
-/// be created.
+/// A non-directory namespace component is refused before the project move, so
+/// neither disk nor SQLite changes.
 #[tokio::test]
-async fn true_move_rolls_back_when_dir_rename_fails() {
+async fn true_move_refuses_an_invalid_destination_namespace_without_db_changes() {
     let tmp = TempDir::new().unwrap();
     let (state, store) = make_state(&tmp).await;
     seed_page(&store, &state.wiki, "src", "proj", "notes/a.md", "body a").await;
@@ -873,7 +1115,7 @@ async fn true_move_rolls_back_when_dir_rename_fails() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -882,7 +1124,7 @@ async fn true_move_rolls_back_when_dir_rename_fails() {
         body["error"]
             .as_str()
             .unwrap_or("")
-            .contains("nothing changed"),
+            .contains("not a directory"),
         "{body}"
     );
 
@@ -921,7 +1163,7 @@ async fn move_refuses_active_project_without_force() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -942,7 +1184,7 @@ async fn move_active_project_with_force_succeeds_and_republishes() {
         state,
         "/admin/move-project",
         json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst",
-                "confirm": true, "force": true }),
+                "confirm": true, "allow_lossy_merge": true, "force": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -975,6 +1217,7 @@ async fn copy_purge_force_never_deletes_a_live_managed_workstream() {
     let prepared = store
         .writer
         .prepare_workstream_run(PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id: src_ws,
             project_id: src_proj,
             repo_fingerprint: "repo".into(),
@@ -996,7 +1239,7 @@ async fn copy_purge_force_never_deletes_a_live_managed_workstream() {
             "from_workspace": "src",
             "project": "proj",
             "to_workspace": "dst",
-            "confirm": true,
+            "confirm": true, "allow_lossy_merge": true,
             "force": true
         }),
     )
@@ -1035,10 +1278,14 @@ async fn copy_purge_force_never_deletes_a_live_managed_workstream() {
 fn build_state(store: &Store, tmp: &TempDir) -> AdminState {
     AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki: Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -1050,7 +1297,7 @@ fn build_state(store: &Store, tmp: &TempDir) -> AdminState {
         db_path: store.db_path().to_path_buf(),
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -1071,7 +1318,7 @@ async fn copy_purge_conflict_duplicates_keeping_both() {
         state,
         "/admin/move-project",
         json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst",
-                "confirm": true, "on_conflict": "duplicate" }),
+                "confirm": true, "allow_lossy_merge": true, "on_conflict": "duplicate" }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1137,7 +1384,7 @@ async fn copy_purge_conflict_blocks_by_default() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -1214,7 +1461,7 @@ async fn copy_purge_conflict_blocks_metadata_difference_by_default() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -1246,7 +1493,7 @@ async fn copy_purge_conflict_overwrites() {
         state,
         "/admin/move-project",
         json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst",
-                "confirm": true, "on_conflict": "overwrite" }),
+                "confirm": true, "allow_lossy_merge": true, "on_conflict": "overwrite" }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1320,7 +1567,7 @@ async fn copy_purge_duplicate_avoids_clobbering_dedup_slot() {
         state,
         "/admin/move-project",
         json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst",
-                "confirm": true, "on_conflict": "duplicate" }),
+                "confirm": true, "allow_lossy_merge": true, "on_conflict": "duplicate" }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1411,7 +1658,7 @@ async fn copy_purge_carries_source_embedding() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1465,7 +1712,7 @@ async fn copy_purge_partial_skips_and_preserves_source() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1527,6 +1774,8 @@ async fn true_move_aborts_when_admission_rejects() {
         failure_policy: FailurePolicy::Reject,
         events: vec![AdmissionOp::MoveProject],
         blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -1535,10 +1784,14 @@ async fn true_move_aborts_when_admission_rejects() {
         .with_store_reader(store.reader.clone());
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -1550,7 +1803,7 @@ async fn true_move_aborts_when_admission_rejects() {
         db_path: store.db_path().to_path_buf(),
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -1561,7 +1814,7 @@ async fn true_move_aborts_when_admission_rejects() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(
@@ -1626,6 +1879,8 @@ async fn copy_purge_purge_admission_runs_before_db_destruction() {
         failure_policy: FailurePolicy::Reject,
         events: vec![AdmissionOp::MoveProject, AdmissionOp::PurgeProject],
         blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -1634,10 +1889,14 @@ async fn copy_purge_purge_admission_runs_before_db_destruction() {
         .with_store_reader(store.reader.clone());
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -1649,7 +1908,7 @@ async fn copy_purge_purge_admission_runs_before_db_destruction() {
         db_path: store.db_path().to_path_buf(),
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -1663,7 +1922,7 @@ async fn copy_purge_purge_admission_runs_before_db_destruction() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(
@@ -1733,6 +1992,8 @@ async fn move_copy_skips_contributors_webhook_but_runs_others() {
             failure_policy: FailurePolicy::Reject,
             events: vec![AdmissionOp::WritePage],
             blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
         },
         WebhookConfig {
             name: "mirror".into(),
@@ -1741,6 +2002,8 @@ async fn move_copy_skips_contributors_webhook_but_runs_others() {
             failure_policy: FailurePolicy::Reject,
             events: vec![AdmissionOp::WritePage],
             blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
         },
     ])
     .unwrap();
@@ -1750,10 +2013,14 @@ async fn move_copy_skips_contributors_webhook_but_runs_others() {
         .with_store_reader(store.reader.clone());
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -1765,7 +2032,7 @@ async fn move_copy_skips_contributors_webhook_but_runs_others() {
         db_path: store.db_path().to_path_buf(),
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -1781,7 +2048,7 @@ async fn move_copy_skips_contributors_webhook_but_runs_others() {
     let resp = post(
         state,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "merge move should succeed");
@@ -1811,7 +2078,7 @@ async fn copy_purge_rerun_is_idempotent() {
     let r1 = post(
         s1,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     assert_eq!(r1.status(), StatusCode::OK);
@@ -1828,7 +2095,7 @@ async fn copy_purge_rerun_is_idempotent() {
     let r2 = post(
         s2,
         "/admin/move-project",
-        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true }),
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
     )
     .await;
     // Flaky under heavy parallel load / on Windows (observed in the 2.0
@@ -1906,6 +2173,7 @@ async fn delete_workspace_force_removes_everything() {
     let prepared = store
         .writer
         .prepare_workstream_run(PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id,
             project_id,
             repo_fingerprint: "repo".into(),
@@ -2029,6 +2297,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -2045,6 +2314,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
             actor_user: None,
 
             occurred_at: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -2063,6 +2333,8 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -2100,6 +2372,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
     let prepared = store
         .writer
         .prepare_workstream_run(PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id: ws,
             project_id: proj,
             repo_fingerprint: "repo".into(),
@@ -2341,6 +2614,8 @@ async fn delete_workspace_dry_run_does_not_dispatch_admission_webhook() {
         failure_policy: FailurePolicy::Ignore,
         events: vec![AdmissionOp::PurgeWorkspace],
         blocking: false,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let (state, store) = make_state_with_chain(&tmp, chain).await;
@@ -2404,6 +2679,7 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
             actor_user: None,
 
             occurred_at: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -2424,6 +2700,8 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -2533,6 +2811,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
             actor_user: None,
 
             occurred_at: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -2551,6 +2830,8 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -2621,6 +2902,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
             actor_user: None,
 
             occurred_at: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -2639,6 +2921,8 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -2679,6 +2963,8 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
                 importance: 5,
 
                 occurred_at: None,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -2910,6 +3196,8 @@ async fn delete_workspace_reject_policy_aborts_before_db_or_disk_destruction() {
         failure_policy: FailurePolicy::Reject,
         events: vec![AdmissionOp::PurgeWorkspace],
         blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let (state, store) = make_state_with_chain(&tmp, chain).await;
@@ -2946,7 +3234,7 @@ async fn delete_workspace_reject_policy_aborts_before_db_or_disk_destruction() {
 }
 
 #[tokio::test]
-async fn delete_workspace_reports_partial_disk_failure_and_dispatches_notification() {
+async fn delete_workspace_refuses_invalid_namespace_before_db_or_notification() {
     let (url, rx) = spawn_capture_hook().await;
 
     let tmp = TempDir::new().unwrap();
@@ -2957,6 +3245,8 @@ async fn delete_workspace_reports_partial_disk_failure_and_dispatches_notificati
         failure_policy: FailurePolicy::Ignore,
         events: vec![AdmissionOp::PurgeWorkspace],
         blocking: false,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap();
     let (state, store) = make_state_with_chain(&tmp, chain).await;
@@ -2978,28 +3268,584 @@ async fn delete_workspace_reports_partial_disk_failure_and_dispatches_notificati
     )
     .await;
 
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let body = body_json(resp).await;
     assert!(
-        body["files_deleted"].as_array().unwrap().is_empty(),
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not a directory"),
         "{body}"
     );
-    assert_eq!(body["files_failed"].as_array().unwrap().len(), 1, "{body}");
     assert!(
         store
             .reader
             .find_workspace("victim".into())
             .await
             .unwrap()
-            .is_none(),
-        "DB delete should still commit and be reported as partial filesystem failure"
+            .is_some(),
+        "namespace refusal must leave DB rows intact"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), rx)
+            .await
+            .is_err(),
+        "a refused operation must not notify observers"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1208: `project_id` as an alternative to `project`
+// ---------------------------------------------------------------------------
+
+/// `move-project` accepts `project_id` in place of `project`, targeting the
+/// exact row rather than whichever row a name lookup happens to resolve to.
+#[tokio::test]
+async fn move_project_accepts_project_id_instead_of_name() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "movable", None)
+        .await
+        .unwrap();
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "default",
+            "project_id": proj.to_string(),
+            "to_workspace": "elsewhere",
+            "confirm": true, "allow_lossy_merge": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "move by project_id must resolve the same target as move by name"
     );
 
-    let payload = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+    let dst_ws = store
+        .writer
+        .get_or_create_workspace("elsewhere")
         .await
-        .expect("async purge_workspace dispatch should fire")
         .unwrap();
-    assert_eq!(payload["ctx"]["op"], "purge_workspace");
-    assert_eq!(payload["ctx"]["workspace"], "victim");
-    assert_eq!(payload["ctx"]["partial_failure"], true);
+    assert!(
+        store
+            .reader
+            .find_project(dst_ws, "movable".to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "the row named by project_id must land in the destination"
+    );
+}
+
+/// A malformed `project_id` is a 400, before any lookup or filesystem work.
+#[tokio::test]
+async fn move_project_rejects_a_malformed_project_id_with_400() {
+    let tmp = TempDir::new().unwrap();
+    let (state, _store) = make_state(&tmp).await;
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "default",
+            "project_id": "not-a-uuid",
+            "to_workspace": "elsewhere",
+            "confirm": true, "allow_lossy_merge": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// An unknown (or foreign-scope) `project_id` is a 404, so a stray id from
+/// another workspace can never drive a destructive move.
+#[tokio::test]
+async fn move_project_unknown_project_id_is_404() {
+    let tmp = TempDir::new().unwrap();
+    let (state, _store) = make_state(&tmp).await;
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "default",
+            "project_id": "00000000-0000-0000-0000-0000000000ff",
+            "to_workspace": "elsewhere",
+            "confirm": true, "allow_lossy_merge": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// An id that really exists, but in ANOTHER workspace, is a 404 and moves
+/// nothing. Control: the same id moves when the request names its own
+/// workspace as the source. (#1208)
+#[tokio::test]
+async fn move_project_refuses_a_real_id_from_another_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let other_ws = store
+        .writer
+        .get_or_create_workspace("elsewhere")
+        .await
+        .unwrap();
+    let foreign = store
+        .writer
+        .get_or_create_project(other_ws, "secret", None)
+        .await
+        .unwrap();
+
+    let resp = post(
+        state.clone(),
+        "/admin/move-project",
+        json!({
+            "from_workspace": "default",
+            "project_id": foreign.to_string(),
+            "to_workspace": "target",
+            "confirm": true, "allow_lossy_merge": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "a real id from another workspace must not resolve here"
+    );
+    assert!(
+        store
+            .reader
+            .project_name_by_id(other_ws, foreign)
+            .await
+            .unwrap()
+            .is_some(),
+        "the foreign project stays where it was"
+    );
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "elsewhere",
+            "project_id": foreign.to_string(),
+            "to_workspace": "target",
+            "confirm": true, "allow_lossy_merge": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "control: its own workspace");
+}
+
+/// `project` and `project_id` together are ambiguous and refused with 400.
+#[tokio::test]
+async fn move_project_refuses_both_project_and_project_id() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "movable", None)
+        .await
+        .unwrap();
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "default",
+            "project": "movable",
+            "project_id": proj.to_string(),
+            "to_workspace": "elsewhere",
+            "confirm": true, "allow_lossy_merge": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    assert!(
+        store
+            .reader
+            .find_project(ws, "movable".to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "an ambiguous request must not move anything"
+    );
+}
+
+/// The existing name path still works when `project_id` is absent, so the
+/// wire format stays backward compatible with older CLI builds.
+#[tokio::test]
+async fn move_project_still_accepts_a_bare_project_name() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    store
+        .writer
+        .get_or_create_project(ws, "movable", None)
+        .await
+        .unwrap();
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "default",
+            "project": "movable",
+            "to_workspace": "elsewhere",
+            "confirm": true, "allow_lossy_merge": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn merge_project_dry_run_then_preserves_history_and_sessions() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(
+        &store,
+        &state.wiki,
+        "default",
+        "source",
+        "notes/shared.md",
+        "source body",
+    )
+    .await;
+    seed_page(
+        &store,
+        &state.wiki,
+        "default",
+        "source",
+        "notes/source-only.md",
+        "source only",
+    )
+    .await;
+    seed_page(
+        &store,
+        &state.wiki,
+        "default",
+        "target",
+        "notes/shared.md",
+        "target body",
+    )
+    .await;
+    let ws = store
+        .reader
+        .find_workspace("default".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let source = store
+        .reader
+        .find_project(ws, "source".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let target = store
+        .reader
+        .find_project(ws, "target".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let source_shared_id = store
+        .reader
+        .latest_page_id_by_ids(ws, source, "notes/shared.md".into())
+        .await
+        .unwrap()
+        .expect("source page exists");
+    let session = SessionId::new();
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: session,
+            workspace_id: ws,
+            project_id: source,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    store.writer.end_session(session, None).await.unwrap();
+
+    let preview = post(
+        state.clone(),
+        "/admin/merge-project",
+        json!({"workspace": "default", "from": "source", "into": "target"}),
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = body_json(preview).await;
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["page_versions"], 2);
+    assert_eq!(preview["sessions"], 1);
+    // Both resolved ids are reported, so a client that named the projects can
+    // re-point a checkout bound to the source.
+    assert_eq!(preview["from_project_id"], source.to_string());
+    assert_eq!(preview["into_project_id"], target.to_string());
+    assert!(
+        store
+            .reader
+            .find_project(ws, "source".into())
+            .await
+            .unwrap()
+            .is_some(),
+        "dry run must preserve the source"
+    );
+
+    let merged = post(
+        state.clone(),
+        "/admin/merge-project",
+        json!({
+            "workspace": "default",
+            "from": "source",
+            "into": "target",
+            "confirm": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        merged.status(),
+        StatusCode::OK,
+        "{}",
+        body_json(merged).await
+    );
+    assert!(
+        store
+            .reader
+            .find_project(ws, "source".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.reader.session_project_ids(session).await.unwrap(),
+        Some((ws, target))
+    );
+    let shared = state
+        .wiki
+        .read_page(ws, target, &PagePath::new("notes/shared.md").unwrap())
+        .unwrap();
+    assert!(shared.body.contains("target body"));
+    assert!(shared.body.contains("source body"));
+    assert!(shared.body.contains("ai-memory:merged-from default/source"));
+    let source_only = state
+        .wiki
+        .read_page(ws, target, &PagePath::new("notes/source-only.md").unwrap())
+        .unwrap();
+    assert_eq!(source_only.body, "source only");
+    assert_eq!(
+        store
+            .reader
+            .page_versions(ws, target, "notes/shared.md".into(), 10, 0)
+            .await
+            .unwrap()
+            .total,
+        3,
+        "both old heads and the merged head remain reachable"
+    );
+
+    let restored = post(
+        state.clone(),
+        "/admin/restore-page",
+        json!({
+            "workspace": "default",
+            "project": "target",
+            "path": "notes/shared.md",
+            "page_id": source_shared_id.to_string()
+        }),
+    )
+    .await;
+    assert_eq!(
+        restored.status(),
+        StatusCode::OK,
+        "{}",
+        body_json(restored).await
+    );
+    let shared = state
+        .wiki
+        .read_page(ws, target, &PagePath::new("notes/shared.md").unwrap())
+        .unwrap();
+    assert_eq!(shared.body, "source body");
+    assert_eq!(
+        store
+            .reader
+            .page_versions(ws, target, "notes/shared.md".into(), 10, 0)
+            .await
+            .unwrap()
+            .total,
+        4,
+        "restoring a retained source version creates a new latest version"
+    );
+}
+
+#[tokio::test]
+async fn merge_project_refuses_open_sessions_and_foreign_ids() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let source = store
+        .writer
+        .get_or_create_project(ws, "source", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .get_or_create_project(ws, "target", None)
+        .await
+        .unwrap();
+    let session = SessionId::new();
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: session,
+            workspace_id: ws,
+            project_id: source,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    let open = post(
+        state.clone(),
+        "/admin/merge-project",
+        json!({
+            "workspace": "default",
+            "from": "source",
+            "into": "target",
+            "confirm": true
+        }),
+    )
+    .await;
+    assert_eq!(open.status(), StatusCode::CONFLICT);
+
+    let foreign_ws = store
+        .writer
+        .get_or_create_workspace("foreign")
+        .await
+        .unwrap();
+    let foreign = store
+        .writer
+        .get_or_create_project(foreign_ws, "other", None)
+        .await
+        .unwrap();
+    let foreign_response = post(
+        state,
+        "/admin/merge-project",
+        json!({
+            "workspace": "default",
+            "from_project_id": source.to_string(),
+            "into_project_id": foreign.to_string(),
+            "confirm": true
+        }),
+    )
+    .await;
+    assert_eq!(foreign_response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn concurrent_project_merges_have_one_winner_without_losing_the_page() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(
+        &store,
+        &state.wiki,
+        "default",
+        "source",
+        "notes/only.md",
+        "keep me",
+    )
+    .await;
+    let ws = store
+        .reader
+        .find_workspace("default".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let target = store
+        .writer
+        .get_or_create_project(ws, "target", None)
+        .await
+        .unwrap();
+    let request = json!({
+        "workspace": "default",
+        "from": "source",
+        "into": "target",
+        "confirm": true
+    });
+    let (first, second) = tokio::join!(
+        post(state.clone(), "/admin/merge-project", request.clone()),
+        post(state.clone(), "/admin/merge-project", request),
+    );
+    let statuses = [first.status(), second.status()];
+    let bodies = [body_json(first).await, body_json(second).await];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one concurrent merge may commit: {statuses:?} {bodies:?}"
+    );
+    assert!(
+        statuses
+            .iter()
+            .any(|status| matches!(*status, StatusCode::NOT_FOUND | StatusCode::CONFLICT)),
+        "the losing merge must fail as missing or stale: {statuses:?} {bodies:?}"
+    );
+    assert_eq!(
+        state
+            .wiki
+            .read_page(ws, target, &PagePath::new("notes/only.md").unwrap())
+            .unwrap()
+            .body,
+        "keep me"
+    );
+    assert_eq!(
+        store
+            .reader
+            .page_versions(ws, target, "notes/only.md".into(), 10, 0)
+            .await
+            .unwrap()
+            .total,
+        1
+    );
 }

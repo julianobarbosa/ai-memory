@@ -16,6 +16,11 @@ pub struct RepositoryIdentity {
     pub repo_fingerprint: String,
     /// Worktree-specific identity hash.
     pub worktree_fingerprint: String,
+    /// Legacy remote-seeded fingerprints (`git-remotes\n{origin}`), present
+    /// when `origin` exists and yields fingerprints different from canonical.
+    /// Callers pass these alongside canonical fingerprints so existing
+    /// workstreams created before remote decoupling migrate transparently.
+    pub legacy_fingerprints: Option<RepositoryFingerprints>,
     /// Current non-mutating Git checkpoint.
     pub checkpoint: WorkstreamCheckpoint,
     /// The URL `git push` to `origin` uses (`pushurl`, or `url` after any
@@ -27,9 +32,60 @@ pub struct RepositoryIdentity {
     pub linked_worktree: bool,
 }
 
+/// Stable checkout keys, without scanning files or collecting a checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryFingerprints {
+    /// Repository identity hash shared by linked worktrees.
+    pub repo_fingerprint: String,
+    /// Worktree-specific identity hash.
+    pub worktree_fingerprint: String,
+}
+
+struct RepositoryMetadata {
+    cwd: PathBuf,
+    fingerprints: RepositoryFingerprints,
+    legacy_fingerprints: Option<RepositoryFingerprints>,
+    linked_worktree: bool,
+}
+
 /// Inspect the current checkout without committing, stashing, resetting, or
 /// otherwise changing it.
 pub fn inspect_repository(cwd: &Path) -> Result<RepositoryIdentity> {
+    let metadata = inspect_metadata(cwd)?;
+    Ok(RepositoryIdentity {
+        checkpoint: checkpoint(&metadata.cwd),
+        origin_push_url: git(&metadata.cwd, &["remote", "get-url", "--push", "origin"])
+            .as_deref()
+            .and_then(|urls| urls.lines().next())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned),
+        cwd: metadata.cwd,
+        repo_fingerprint: metadata.fingerprints.repo_fingerprint,
+        worktree_fingerprint: metadata.fingerprints.worktree_fingerprint,
+        legacy_fingerprints: metadata.legacy_fingerprints,
+        linked_worktree: metadata.linked_worktree,
+    })
+}
+
+/// Inspect only the stable keys needed to list checkout-local workstreams.
+///
+/// Listing must not run `git status`: a large working tree or an unavailable
+/// filesystem-monitor hook can otherwise block the picker before its first frame.
+pub fn inspect_repository_fingerprints(cwd: &Path) -> Result<RepositoryFingerprints> {
+    Ok(inspect_metadata(cwd)?.fingerprints)
+}
+
+/// Inspect canonical and optional legacy (remote-seeded) checkout fingerprints
+/// without running `git status`.
+pub fn inspect_repository_fingerprints_with_legacy(
+    cwd: &Path,
+) -> Result<(RepositoryFingerprints, Option<RepositoryFingerprints>)> {
+    let metadata = inspect_metadata(cwd)?;
+    Ok((metadata.fingerprints, metadata.legacy_fingerprints))
+}
+
+fn inspect_metadata(cwd: &Path) -> Result<RepositoryMetadata> {
     let canonical = cwd
         .canonicalize()
         .with_context(|| format!("canonicalizing managed run cwd {}", cwd.display()))?;
@@ -44,33 +100,61 @@ pub fn inspect_repository(cwd: &Path) -> Result<RepositoryIdentity> {
     );
     let remotes = git(&canonical, &["remote", "get-url", "--all", "origin"]);
 
-    let repo_seed = match (&git_root, &common_dir, &remotes) {
-        (_, _, Some(remotes)) if !remotes.trim().is_empty() => format!("git-remotes\n{remotes}"),
-        (_, Some(common), _) => format!("git-common\n{common}"),
-        (Some(root), _, _) => format!("git-root\n{root}"),
+    // Seed canonical fingerprints from local git metadata only (never `origin`
+    // URLs), so adding, changing, or removing `origin` cannot orphan checkout
+    // workstreams (#2423). `--git-common-dir` is still shared across linked
+    // worktrees while `--git-dir` distinguishes each worktree.
+    let repo_seed = match (&git_root, &common_dir) {
+        (_, Some(common)) => format!("git-common\n{common}"),
+        (Some(root), _) => format!("git-root\n{root}"),
         _ => format!("directory\n{}", canonical.display()),
     };
-    let worktree_seed = match (&git_dir, &git_root) {
-        (Some(git_dir), _) => format!("{}\ngit-dir\n{git_dir}", sha256(&repo_seed)),
-        (_, Some(root)) => format!("{}\nroot\n{root}", sha256(&repo_seed)),
-        _ => format!("{}\ncwd\n{}", sha256(&repo_seed), canonical.display()),
-    };
-    Ok(RepositoryIdentity {
-        cwd: canonical.clone(),
-        repo_fingerprint: sha256(&repo_seed),
-        worktree_fingerprint: sha256(&worktree_seed),
-        checkpoint: checkpoint(&canonical),
-        origin_push_url: git(&canonical, &["remote", "get-url", "--push", "origin"])
-            .as_deref()
-            .and_then(|urls| urls.lines().next())
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned),
+    let fingerprints = fingerprints_for_repo_seed(
+        &repo_seed,
+        git_dir.as_deref(),
+        git_root.as_deref(),
+        &canonical,
+    );
+    let legacy_fingerprints = remotes
+        .as_deref()
+        .filter(|remotes| !remotes.trim().is_empty())
+        .map(|remotes| {
+            let legacy_seed = format!("git-remotes\n{remotes}");
+            fingerprints_for_repo_seed(
+                &legacy_seed,
+                git_dir.as_deref(),
+                git_root.as_deref(),
+                &canonical,
+            )
+        })
+        .filter(|legacy| legacy != &fingerprints);
+    Ok(RepositoryMetadata {
+        cwd: canonical,
+        fingerprints,
+        legacy_fingerprints,
         linked_worktree: matches!(
             (&git_dir, &common_dir),
             (Some(git_dir), Some(common)) if git_dir != common
         ),
     })
+}
+
+fn fingerprints_for_repo_seed(
+    repo_seed: &str,
+    git_dir: Option<&str>,
+    git_root: Option<&str>,
+    canonical: &Path,
+) -> RepositoryFingerprints {
+    let repo_fingerprint = sha256(repo_seed);
+    let worktree_seed = match (git_dir, git_root) {
+        (Some(git_dir), _) => format!("{repo_fingerprint}\ngit-dir\n{git_dir}"),
+        (_, Some(root)) => format!("{repo_fingerprint}\nroot\n{root}"),
+        _ => format!("{repo_fingerprint}\ncwd\n{}", canonical.display()),
+    };
+    RepositoryFingerprints {
+        repo_fingerprint,
+        worktree_fingerprint: sha256(&worktree_seed),
+    }
 }
 
 fn checkpoint(cwd: &Path) -> WorkstreamCheckpoint {
@@ -110,14 +194,22 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn git_bytes(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .output()
-        .ok()?;
+    let mut command = Command::new("git");
+    hide_console(&mut command);
+    let output = command.arg("-C").arg(cwd).args(args).output().ok()?;
     output.status.success().then_some(output.stdout)
 }
+
+#[cfg(windows)]
+fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_command: &mut Command) {}
 
 fn parse_status_paths(status: &[u8]) -> Vec<String> {
     let mut entries = status.split(|byte| *byte == 0).peekable();
@@ -163,6 +255,9 @@ mod tests {
         assert_eq!(first.repo_fingerprint.len(), 64);
         assert_eq!(first.origin_push_url, None);
         assert!(!first.linked_worktree);
+        let lightweight = inspect_repository_fingerprints(temp.path()).unwrap();
+        assert_eq!(lightweight.repo_fingerprint, first.repo_fingerprint);
+        assert_eq!(lightweight.worktree_fingerprint, first.worktree_fingerprint);
     }
 
     fn git_fixture(cwd: &Path, args: &[&str]) {
@@ -226,6 +321,13 @@ mod tests {
         let worktree = inspect_repository(&linked).unwrap();
         assert!(worktree.linked_worktree);
         assert_eq!(worktree.origin_push_url, primary.origin_push_url);
+        for (path, full) in [(&main, &primary), (&linked, &worktree)] {
+            let lightweight = inspect_repository_fingerprints(path).unwrap();
+            assert_eq!(lightweight.repo_fingerprint, full.repo_fingerprint);
+            assert_eq!(lightweight.worktree_fingerprint, full.worktree_fingerprint);
+        }
+        assert_eq!(primary.repo_fingerprint, worktree.repo_fingerprint);
+        assert_ne!(primary.worktree_fingerprint, worktree.worktree_fingerprint);
     }
 
     /// The push URL counts, not the fetch URL. The `.invalid` host keeps a
@@ -286,5 +388,114 @@ mod tests {
     fn status_parser_preserves_both_rename_paths() {
         let paths = parse_status_paths(b"R  new name.rs\0old name.rs\0");
         assert_eq!(paths, ["new name.rs", "old name.rs"]);
+    }
+
+    #[test]
+    fn origin_remote_changes_do_not_change_canonical_fingerprints() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        git_fixture(&main, &["init", "-q"]);
+        git_fixture(
+            &main,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "init",
+            ],
+        );
+
+        let before = inspect_repository(&main).unwrap();
+        assert!(before.legacy_fingerprints.is_none());
+
+        // Adding origin must not change canonical fingerprints, and exposes legacy alias.
+        git_fixture(
+            &main,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://git.example.invalid/example/repo.git",
+            ],
+        );
+        let with_https = inspect_repository(&main).unwrap();
+        assert_eq!(with_https.repo_fingerprint, before.repo_fingerprint);
+        assert_eq!(with_https.worktree_fingerprint, before.worktree_fingerprint);
+        let legacy_https = with_https
+            .legacy_fingerprints
+            .clone()
+            .expect("origin should expose legacy remote-seeded fingerprints");
+        assert_ne!(legacy_https.repo_fingerprint, before.repo_fingerprint);
+        assert_ne!(
+            legacy_https.worktree_fingerprint,
+            before.worktree_fingerprint
+        );
+        let (light_canonical, light_legacy) =
+            inspect_repository_fingerprints_with_legacy(&main).unwrap();
+        assert_eq!(light_canonical.repo_fingerprint, before.repo_fingerprint);
+        assert_eq!(
+            light_canonical.worktree_fingerprint,
+            before.worktree_fingerprint
+        );
+        assert_eq!(light_legacy, Some(legacy_https.clone()));
+
+        // Changing origin https -> ssh must not change canonical fingerprints.
+        git_fixture(
+            &main,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@git.example.invalid:example/repo.git",
+            ],
+        );
+        let with_ssh = inspect_repository(&main).unwrap();
+        assert_eq!(with_ssh.repo_fingerprint, before.repo_fingerprint);
+        assert_eq!(with_ssh.worktree_fingerprint, before.worktree_fingerprint);
+        assert_eq!(
+            with_ssh.origin_push_url.as_deref(),
+            Some("git@git.example.invalid:example/repo.git")
+        );
+        assert_ne!(with_ssh.legacy_fingerprints, Some(legacy_https));
+
+        // Linked worktree still shares canonical repo_fingerprint and differs on worktree_fingerprint.
+        let linked = temp.path().join("linked");
+        git_fixture(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let linked_id = inspect_repository(&linked).unwrap();
+        assert!(linked_id.linked_worktree);
+        assert_eq!(linked_id.repo_fingerprint, before.repo_fingerprint);
+        assert_ne!(linked_id.worktree_fingerprint, before.worktree_fingerprint);
+
+        // Removing origin must not change canonical fingerprints and clears legacy alias.
+        git_fixture(&main, &["remote", "remove", "origin"]);
+        let without_origin = inspect_repository(&main).unwrap();
+        assert_eq!(without_origin.repo_fingerprint, before.repo_fingerprint);
+        assert_eq!(
+            without_origin.worktree_fingerprint,
+            before.worktree_fingerprint
+        );
+        assert!(without_origin.legacy_fingerprints.is_none());
+        let linked_without_origin = inspect_repository(&linked).unwrap();
+        assert_eq!(
+            linked_without_origin.repo_fingerprint,
+            before.repo_fingerprint
+        );
+        assert_eq!(
+            linked_without_origin.worktree_fingerprint,
+            linked_id.worktree_fingerprint
+        );
     }
 }

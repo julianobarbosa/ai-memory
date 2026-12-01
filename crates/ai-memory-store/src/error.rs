@@ -4,6 +4,99 @@ use thiserror::Error;
 
 use ai_memory_core::MemoryError;
 
+/// Which of its keys makes a project answer to an ambiguous name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmbiguousMatch {
+    /// The project's current name.
+    Name,
+    /// The canonical path-style key derived from its repository identity.
+    CanonicalKey,
+    /// The v2 basename key derived from its repository identity.
+    LegacyKey,
+}
+
+/// One project that answers to an ambiguous name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousProjectHolder {
+    /// The project's current name, or `None` for a restricted project: the
+    /// project list hides those names from callers without a grant, and the
+    /// lookup that fails here runs before any caller is authorized.
+    pub name: Option<String>,
+    /// The key that matched.
+    pub matched_by: AmbiguousMatch,
+    /// The project's id, `None` for a restricted project (same reason as
+    /// `name`).
+    pub id: Option<ai_memory_core::ProjectId>,
+    /// The repository identity the project owns, if any (`None` for a
+    /// restricted project).
+    pub repository: Option<String>,
+    /// Whether the project holds nothing: no sessions, observations, pages,
+    /// handoffs or workstreams. Always `false` for a restricted project.
+    pub empty: bool,
+}
+
+/// The projects behind a [`StoreError::ProjectNameAmbiguous`], rendered as
+/// the tail of its message so the operator can see which project to rename,
+/// purge or pin with a marker. Empty when the lookup did not collect them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AmbiguousProjectHolders(pub Vec<AmbiguousProjectHolder>);
+
+impl std::fmt::Display for AmbiguousProjectHolders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let last = self.0.len().saturating_sub(1);
+        for (index, holder) in self.0.iter().enumerate() {
+            f.write_str(match index {
+                0 => ": it is ",
+                _ if index == last => " and ",
+                _ => ", ",
+            })?;
+            f.write_str(match holder.matched_by {
+                AmbiguousMatch::Name => "the name of ",
+                AmbiguousMatch::CanonicalKey => "the canonical key of ",
+                AmbiguousMatch::LegacyKey => "the legacy key of ",
+            })?;
+            match &holder.name {
+                Some(name) => write!(f, "project '{name}'")?,
+                None => f.write_str("a restricted project")?,
+            }
+            if let Some(repository) = &holder.repository {
+                write!(f, " (owns repository {repository})")?;
+            } else if holder.empty {
+                f.write_str(" (empty)")?;
+            }
+        }
+        // Say what to pass instead, so an agent or operator does not have to
+        // guess (#2018).
+        let owners: Vec<&AmbiguousProjectHolder> = self
+            .0
+            .iter()
+            .filter(|holder| holder.repository.is_some() && holder.name.is_some())
+            .collect();
+        if let [owner] = owners.as_slice()
+            && let (Some(name), Some(repository)) = (&owner.name, &owner.repository)
+        {
+            write!(
+                f,
+                "; for the project of repository {repository}, pass project '{name}'"
+            )?;
+        }
+        for holder in self
+            .0
+            .iter()
+            .filter(|holder| holder.empty && holder.repository.is_none())
+        {
+            if let (Some(name), Some(id)) = (&holder.name, holder.id) {
+                write!(
+                    f,
+                    "; the empty project '{name}' can be renamed out of the way with \
+                     `ai-memory rename-project --project-id {id} --to {name}-empty`"
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Result alias used throughout the store crate.
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -19,8 +112,16 @@ pub enum StoreError {
     #[error("migration: {0}")]
     Migration(#[from] refinery::Error),
 
+    /// A restore source would initialize a new store instead of opening a
+    /// database that ai-memory already migrated.
+    #[error(
+        "backup has no initialized ai-memory database snapshot at db/memory.sqlite; \
+         restore requires an existing snapshot with applied migration history"
+    )]
+    UninitializedSnapshot,
+
     /// The store's schema is newer than this binary: an applied migration is
-    /// absent from the compiled-in set (refinery reports this as
+    /// above the highest compiled-in version (refinery reports this as
     /// `MissingVersion`). The data was written by a newer ai-memory build than
     /// the one now running, so the store is left untouched rather than opened
     /// against a schema this binary does not understand. This replaces
@@ -41,6 +142,20 @@ pub enum StoreError {
         supported: u32,
     },
 
+    /// An embedded migration is absent from the store's history even though a
+    /// later version is already applied. Opening remains refused; deciding how
+    /// to repair a divergent history requires inspecting the actual schema.
+    #[error(
+        "memory database migration history has a gap: migration {missing} is \
+         not recorded, but a later migration is already applied. Back up the \
+         data directory and report the migration history for review before \
+         attempting a repair."
+    )]
+    MigrationHistoryGap {
+        /// Missing embedded migration, formatted as `V{version} ({name})`.
+        missing: String,
+    },
+
     /// I/O failed (e.g. opening the DB file).
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -53,10 +168,26 @@ pub enum StoreError {
     #[error("writer actor is no longer running")]
     WriterClosed,
 
+    /// The read connection pool was closed at shutdown; no new read opens a
+    /// connection.
+    #[error("read connection pool is closed")]
+    ReaderClosed,
+
     /// A hook tried to reuse a session id that belongs to another immutable
     /// session tuple or operator. Deliberately carries no row details.
     #[error("session collision")]
     SessionCollision,
+
+    /// A hook event named a session its own operator owns (or a shared one)
+    /// under a different agent than the session was first captured with
+    /// (#2023). Raised only after the owner check admitted the caller, so the
+    /// bound agent names nothing a foreign operator could not already see;
+    /// a foreign owner still gets the opaque [`Self::SessionCollision`].
+    #[error("session is bound to agent {}", bound.as_str())]
+    SessionAgentMismatch {
+        /// The agent the session row was created with.
+        bound: ai_memory_core::AgentKind,
+    },
 
     /// A `spawn_blocking` task panicked or was cancelled.
     #[error("reader pool task did not complete: {0}")]
@@ -71,6 +202,15 @@ pub enum StoreError {
     #[error("project name '{0}' is already taken in this workspace")]
     ProjectNameTaken(String),
 
+    /// More than one project in a workspace matched a compatibility name.
+    #[error("project name '{name}' is ambiguous in this workspace{holders}")]
+    ProjectNameAmbiguous {
+        /// The name the caller asked for.
+        name: String,
+        /// The projects that answer to it, when the lookup knows them.
+        holders: AmbiguousProjectHolders,
+    },
+
     /// The supplied project name failed validation (empty, slash, etc.).
     #[error("invalid project name: {0}")]
     InvalidProjectName(String),
@@ -80,12 +220,27 @@ pub enum StoreError {
     /// caller-invariant violation).
     #[error("not found: {0}")]
     NotFound(String),
-    /// A late-arriving event named a session that `purge_session` removed.
+    /// An event or disk reindex named a session that `purge_session` removed.
     /// Recreating it would silently undo a deletion the operator already
     /// performed and an application may already have reported to a user, so
     /// ingest refuses instead (#387).
     #[error("session {0} was purged and cannot be recreated")]
     SessionPurged(String),
+
+    /// A hook named an ID-selected managed run whose boundary refuses it: the
+    /// run is no longer active, or the hook's agent, owner, native session or
+    /// checkout does not match the run. A lapsed renewable lease has its own
+    /// retryable error below. Typed apart from
+    /// `InvalidState` because the refusal is permanent for that event, so a
+    /// spool drain must drop it rather than stop behind it (#1892).
+    #[error("ID-selected managed run boundary mismatch")]
+    ManagedRunBoundaryRefused,
+
+    /// An otherwise-valid ID-selected run is still active but its renewable
+    /// lease has lapsed. Unlike a terminal boundary refusal, a heartbeat may
+    /// make the same spooled event valid after a server outage.
+    #[error("ID-selected managed run lease lapsed")]
+    ManagedRunLeaseLapsed,
 
     /// A workspace delete was refused because it still holds projects and the
     /// caller did not pass `force`. Carries the project count so the admin
@@ -111,6 +266,14 @@ pub enum StoreError {
         count: u64,
         /// Comma-separated workstream names holding those runs.
         workstreams: String,
+    },
+
+    /// A project merge was refused because sessions can still receive hook
+    /// observations under the source coordinate.
+    #[error("project has {count} open session(s); finish them before merging the project")]
+    ProjectSessionsOpen {
+        /// Number of source sessions whose `ended_at` is still NULL.
+        count: u64,
     },
 
     /// A workspace rename was rejected because the destination name is already
@@ -162,6 +325,10 @@ pub enum StoreError {
     /// description.
     #[error("os error: {0}")]
     Os(String),
+
+    /// An authenticated finish authority failed an owner or project guard.
+    #[error("forbidden: {0}")]
+    Forbidden(&'static str),
 
     /// A persisted row contains malformed data.
     #[error("malformed record: {0}")]

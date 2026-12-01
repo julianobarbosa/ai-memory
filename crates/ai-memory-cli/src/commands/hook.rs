@@ -7,7 +7,8 @@
 //! cleanup pass before fetching handoff context. `session-end` returns quickly:
 //! after enqueue it spawns a detached `hook-drain` process, whose stdout/stderr
 //! are redirected away from the agent, and that process drains under an
-//! exclusive spool lock with a longer bounded budget.
+//! exclusive spool lock with a longer bounded budget. Zero, whose hook sandbox
+//! kills detached children, drains in-process within a short fixed budget.
 //!
 //! See `docs/windows.md#native-hook-command-claude-code-on-windows`.
 
@@ -19,19 +20,25 @@ use std::time::Duration;
 use ai_memory_core::{AgentKind, ManagedRunId, SessionId};
 use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::{
-    CaptureDisposition, CaptureMode, HookEvent, PolicyState, repository_admits_capture,
+    CaptureDecision, CaptureDisposition, CaptureMode, CapturePolicy, CaptureSource, FILE_FIELD_KEY,
+    FileSkip, FileTarget, GlobStep, GlobWalk, HookEvent, LookupLocation, PolicyState,
+    absolute_tool_location_paths, capture_lookup_locations, file_field, file_target,
+    glob_segment_matches, repository_admits_capture,
 };
 use ai_memory_llm::OidcToken;
 
 use crate::cli::HookArgs;
-use crate::server_profiles::{self, ProfileName, Rejection, ResolvedServer};
+use crate::config::{Config, RuntimeEnv};
+use crate::server_profiles::{self, ProfileName, Route as HookRoute};
 
 use sha2::{Digest as _, Sha256};
 
 use super::hook_capture::{
-    build_client, canonical_context, capture_policy, extract_cwd, get_handoff, marker_query_suffix,
-    marker_query_suffix_without_briefing, marker_requests_briefing, resolve_cwd_with_fallbacks,
-    url_encode,
+    HookScope, build_client, canonical_context, canonical_context_for_agent, capture_policy,
+    extract_cwd, get_handoff, hook_scope, inbox_notice_query_suffix, marker_capture_policy,
+    marker_query_suffix, marker_query_suffix_for_subagent_brief,
+    marker_query_suffix_without_briefing, marker_requests_briefing, marker_requests_inbox_notice,
+    marker_requests_subagent_briefing, resolve_cwd_with_fallbacks, url_encode,
 };
 use super::hook_drain_process;
 use super::hook_spool;
@@ -55,15 +62,30 @@ const BACKGROUND_DRAIN_BUDGET_ENV: &str = "AI_MEMORY_HOOK_BACKGROUND_DRAIN_BUDGE
 
 const INCREMENTAL_THRESHOLD_ENV: &str = "AI_MEMORY_HOOK_INCREMENTAL_THRESHOLD";
 const MANAGED_RUN_ENV: &str = "AI_MEMORY_RUN_ID";
-const CAPTURE_OWNER_ENV: &str = "AI_MEMORY_CAPTURE_OWNER";
+/// How a launcher started this session (#2180). An orchestrator sets
+/// `AI_MEMORY_SESSION_ORIGIN=automation` so the server can stamp the session
+/// and the profile harvester can skip its prompts. Inherited execution
+/// context, like `AI_MEMORY_RUN_ID`; only a recognised token is forwarded.
+const SESSION_ORIGIN_ENV: &str = "AI_MEMORY_SESSION_ORIGIN";
+/// Per-execution opt-out of the automatic handoff (#1951): a falsy value
+/// (`off`, `0`, `false`, `no`) keeps this session from leaving a baton.
+const AUTO_HANDOFF_ENV: &str = "AI_MEMORY_AUTO_HANDOFF";
 /// Backlog size at which `post-tool-use` does a mid-session catch-up drain, so a
 /// light session pays only a `read_dir`. Override via the env var above.
 const DEFAULT_INCREMENTAL_THRESHOLD: usize = 32;
 const MAX_BRIEFED_MARKERS: usize = 512;
-/// Total budget AND per-event timeout for the mid-session catch-up drain — kept
-/// well under a second so a `post-tool-use` hook never stalls a tool call (one
-/// in-flight POST against a slow server is bounded by this too).
-const INCREMENTAL_DRAIN_BUDGET: Duration = Duration::from_millis(250);
+/// Total budget, lock wait included, for a `session-end` drained in-process
+/// ([`session_end_drains_in_process`]). Fixed rather than env-overridable:
+/// together with [`IN_PROCESS_SESSION_END_DEADLINE`] it has to stay inside
+/// Zero's 30-second hook timeout.
+const IN_PROCESS_SESSION_END_DRAIN_BUDGET: Duration = Duration::from_secs(10);
+/// Hard stop for that drain, the request in flight at the budget included.
+const IN_PROCESS_SESSION_END_DEADLINE: Duration = Duration::from_secs(20);
+// Zero kills a hook after 30 seconds; the hard stop must land first.
+const _: () = assert!(
+    IN_PROCESS_SESSION_END_DRAIN_BUDGET.as_secs() < IN_PROCESS_SESSION_END_DEADLINE.as_secs()
+        && IN_PROCESS_SESSION_END_DEADLINE.as_secs() < 30
+);
 
 /// Per-event POST timeout during a drain. Env: `AI_MEMORY_HOOK_DRAIN_TIMEOUT_MINUTES`.
 fn drain_event_timeout() -> Duration {
@@ -107,8 +129,12 @@ fn background_drain_budget_from(lookup: impl FnMut(&str) -> Option<String>) -> D
 
 /// Backlog size at which `post-tool-use` triggers a mid-session catch-up drain.
 /// Env: `AI_MEMORY_HOOK_INCREMENTAL_THRESHOLD` (positive integer).
-fn incremental_drain_threshold() -> usize {
-    incremental_drain_threshold_from(env_lookup)
+fn incremental_drain_threshold(runtime_env: &RuntimeEnv) -> usize {
+    incremental_drain_threshold_from(|name| {
+        runtime_env
+            .var_os(name)
+            .map(|value| value.to_string_lossy().into_owned())
+    })
 }
 
 fn incremental_drain_threshold_from(mut lookup: impl FnMut(&str) -> Option<String>) -> usize {
@@ -134,29 +160,326 @@ fn should_spawn_background_drainer(event: &str) -> bool {
     matches!(event, "session-end" | "stop" | "pre-compact")
 }
 
+/// Best-effort: compute this session's cumulative token usage from the
+/// harness's own transcript, for the agents that have a known transcript
+/// format (see `session_usage`). Every failure path — an unsupported agent,
+/// a payload missing the field this agent needs, an unreadable or
+/// unparseable transcript — returns `None` rather than a zeroed report;
+/// callers must never treat `None` as "zero usage".
+fn compute_session_usage(
+    agent_kind: AgentKind,
+    json: &serde_json::Value,
+    session_id: Option<&str>,
+) -> Option<super::session_usage::SessionUsage> {
+    match agent_kind {
+        AgentKind::ClaudeCode => {
+            let path = json
+                .get("transcript_path")
+                .and_then(serde_json::Value::as_str)?;
+            super::session_usage::extract_claude_code_usage(Path::new(path))
+        }
+        AgentKind::Codex => {
+            let session_id = session_id?;
+            let codex_home = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
+            let rollout = super::session_usage::locate_codex_rollout(&codex_home, session_id)?;
+            super::session_usage::extract_codex_usage(&rollout)
+        }
+        _ => None,
+    }
+}
+
+fn compute_live_calls(
+    agent: AgentKind,
+    json: &serde_json::Value,
+    session_id: Option<&str>,
+    runtime_env: &RuntimeEnv,
+    home: Option<&Path>,
+    data_dir: &Path,
+    routing_key: &str,
+) -> Option<super::session_usage::LiveCallBatch> {
+    let path = match agent {
+        AgentKind::ClaudeCode => json
+            .get("transcript_path")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+        AgentKind::Codex => json
+            .get("transcript_path")
+            .or_else(|| json.get("rollout_path"))
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .or_else(|| {
+                session_id.and_then(|id| {
+                    let home = runtime_env
+                        .var_os("CODEX_HOME")
+                        .map(PathBuf::from)
+                        .or_else(|| home.map(|p| p.join(".codex")))?;
+                    super::session_usage::locate_codex_rollout(&home, id)
+                })
+            }),
+        _ => None,
+    }?;
+    let batch = super::session_usage::extract_live_calls(&path, agent, data_dir, routing_key)?;
+    // Claude Code subagents write their own transcripts. Their responses ride
+    // only on the main conversation's events: `drop_subagent_captures` drops
+    // an event that carries `agent_id` (the router's `body_is_subagent`),
+    // usage included, after its cursor has moved. `agent_type` alone is a
+    // `claude --agent` main session, whose events keep them.
+    let subagent_event = json
+        .get("agent_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
+    if agent == AgentKind::ClaudeCode && !subagent_event {
+        return Some(batch.with_claude_subagents(&path, data_dir, routing_key));
+    }
+    Some(batch)
+}
+
+/// A stale interrupted-session candidate found in the session-start handoff
+/// text, eligible for a best-effort backfill-close.
+struct BackfillCandidate {
+    session_id: String,
+    agent_kind: AgentKind,
+    cwd: Option<String>,
+}
+
+/// Parse and strip the backfill marker embedded by the server (see
+/// `ai_memory_hooks::BACKFILL_MARKER_PREFIX` / `render_backfill_marker`)
+/// from fetched handoff text. Returns the candidate (if any) plus the text
+/// with the marker line removed — the receiving agent must never see raw
+/// protocol metadata in its injected context. The server already escapes
+/// any occurrence of the marker prefix inside untrusted observation
+/// content, so the first matching line is always the trusted one.
+fn extract_backfill_marker(handoff: &str) -> (Option<BackfillCandidate>, String) {
+    let Some(marker_line) = handoff
+        .lines()
+        .find(|line| line.starts_with(ai_memory_hooks::BACKFILL_MARKER_PREFIX))
+    else {
+        return (None, handoff.to_owned());
+    };
+    let stripped = handoff
+        .lines()
+        .filter(|line| *line != marker_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (parse_backfill_marker(marker_line), stripped)
+}
+
+fn parse_backfill_marker(line: &str) -> Option<BackfillCandidate> {
+    use base64::Engine as _;
+    let inner = line
+        .trim()
+        .strip_prefix(ai_memory_hooks::BACKFILL_MARKER_PREFIX)?
+        .trim_end()
+        .strip_suffix("-->")?
+        .trim();
+    let mut session_id = None;
+    let mut agent_kind = None;
+    let mut cwd = None;
+    for field in inner.split_whitespace() {
+        let Some((key, value)) = field.split_once('=') else {
+            continue;
+        };
+        match key {
+            "session_id" if !value.is_empty() => session_id = Some(value.to_owned()),
+            "agent_kind" if !value.is_empty() => agent_kind = Some(AgentKind::from_wire(value)),
+            "cwd" if !value.is_empty() => {
+                cwd = base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+            }
+            _ => {}
+        }
+    }
+    Some(BackfillCandidate {
+        session_id: session_id?,
+        agent_kind: agent_kind?,
+        cwd,
+    })
+}
+
+/// Best-effort: locate and extract token usage for a session other than the
+/// current one (the old, abandoned session named by a backfill marker).
+/// Mirrors [`compute_session_usage`], but locates the transcript file
+/// independently instead of reading a `transcript_path` the current
+/// event's own payload provided — that field only ever describes the
+/// current session.
+fn compute_backfill_usage(
+    agent_kind: AgentKind,
+    old_session_id: &str,
+    old_cwd: Option<&str>,
+) -> Option<super::session_usage::SessionUsage> {
+    match agent_kind {
+        AgentKind::ClaudeCode => {
+            let cwd = old_cwd?;
+            let claude_config_dir =
+                super::path_util::claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"))
+                    .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
+            let path = super::session_usage::locate_claude_code_transcript(
+                &claude_config_dir,
+                cwd,
+                old_session_id,
+            )?;
+            super::session_usage::extract_claude_code_usage(&path)
+        }
+        AgentKind::Codex => {
+            let codex_home = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
+            let rollout = super::session_usage::locate_codex_rollout(&codex_home, old_session_id)?;
+            super::session_usage::extract_codex_usage(&rollout)
+        }
+        _ => None,
+    }
+}
+
+/// Best-effort client-side half of close-on-continuation:
+/// given a backfill candidate named by the server, try to compute the old
+/// session's usage locally, then enqueue a normal synthetic `session-end`
+/// for it through the existing spool — reusing the server's ordinary
+/// session-end admission and consolidation path (safe even if the old
+/// session turns out to still be live: `SessionEndDisposition::
+/// ReEndWithNewWork` already re-runs the full end path when more
+/// observations arrive after an early close). Every failure is logged and
+/// swallowed; this must never delay or fail the real session-start hook.
+fn dispatch_backfill_close(
+    candidate: &BackfillCandidate,
+    dd: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    oidc_present: bool,
+) {
+    let usage = compute_backfill_usage(
+        candidate.agent_kind,
+        &candidate.session_id,
+        candidate.cwd.as_deref(),
+    );
+    let mut body = serde_json::json!({});
+    if let Some(usage) = &usage {
+        body["_ai_memory_usage"] = serde_json::json!({
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cache_write_tokens": usage.cache_write_tokens,
+            "cache_read_tokens": usage.cache_read_tokens,
+            "model": usage.model,
+        });
+    }
+    let Ok(payload) = serde_json::to_string(&body) else {
+        eprintln!(
+            "{}",
+            crate::localization::process_diagnostic(
+                "ai-memory hook warning: could not serialize backfill-close body; skipped"
+            )
+        );
+        return;
+    };
+    let cwd_qs = candidate
+        .cwd
+        .as_deref()
+        .filter(|cwd| !cwd.is_empty())
+        .map_or_else(String::new, |cwd| format!("&cwd={}", url_encode(cwd)));
+    let base = server_url.trim_end_matches('/');
+    let event_url = format!(
+        "{base}/hook?event=session-end&agent={agent}&session_id={session_id}{cwd_qs}",
+        agent = candidate.agent_kind.as_str(),
+        session_id = url_encode(&candidate.session_id),
+    );
+    let spool = hook_spool::spool_dir(dd);
+    let entry = hook_spool::entry_for(event_url, payload, auth_token, oidc_present);
+    if let Err(e) = hook_spool::enqueue_with_config(&spool, &entry, None) {
+        eprintln!(
+            "{}",
+            crate::localization::process_diagnostic(&format!(
+                "ai-memory hook warning: failed to spool backfill-close event: {e}"
+            ))
+        );
+    }
+}
+
+/// Zero runs hooks in a sandbox started with `--die-with-parent`, which kills
+/// a detached drainer the moment the hook exits, so its `session-end` drains
+/// in-process within [`IN_PROCESS_SESSION_END_DRAIN_BUDGET`] instead (#1172).
+fn session_end_drains_in_process(agent: AgentKind, event: &str) -> bool {
+    agent == AgentKind::Zero && event == "session-end"
+}
+
+/// Drain the spool from the hook process itself, for a harness that kills the
+/// detached drainer. Undelivered events stay spooled for the next boundary.
+async fn drain_session_end_in_process(
+    spool: &Path,
+    data_dir: &Path,
+    max_attempts: hook_spool::MaxAttempts,
+) {
+    let drain = hook_spool::drain_exclusive_within_budget(
+        spool,
+        data_dir,
+        IN_PROCESS_SESSION_END_DRAIN_BUDGET,
+        drain_event_timeout().min(IN_PROCESS_SESSION_END_DRAIN_BUDGET),
+        max_attempts,
+    );
+    // The budget stops new requests; this also stops one already in flight
+    // (an old server's per-event fallback, a token refresh). Cancelling only
+    // at an await point leaves every spool file whole: at worst an accepted
+    // event is re-sent and the server's ingest key skips it.
+    let _ = tokio::time::timeout(IN_PROCESS_SESSION_END_DEADLINE, drain).await;
+}
+
 fn session_id_state_path(data_dir: &Path, agent: AgentKind) -> PathBuf {
     data_dir
         .join("hook-state")
         .join(format!("{}-session-id", agent.as_str()))
 }
 
-fn stored_session_id(data_dir: &Path, agent: AgentKind) -> Option<String> {
-    let path = session_id_state_path(data_dir, agent);
+fn read_session_id(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn stored_session_id(data_dir: &Path, agent: AgentKind) -> Option<String> {
+    let path = session_id_state_path(data_dir, agent);
+    let id = read_session_id(&path)?;
+    let retired = read_session_id(&path.with_extension("retired"));
+    (retired.as_deref() != Some(id.as_str())).then_some(id)
+}
+
 fn store_session_id(data_dir: &Path, agent: AgentKind, session_id: &str) {
     let path = session_id_state_path(data_dir, agent);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, session_id);
+    let _ = ai_memory_wiki::write_atomic(&path, format!("{session_id}\n").as_bytes());
 }
 
 pub(crate) fn clear_session_id(data_dir: &Path, agent: AgentKind) {
     let _ = fs::remove_file(session_id_state_path(data_dir, agent));
+}
+
+pub(crate) fn clear_matching_session_id(data_dir: &Path, agent: AgentKind, session_id: &str) {
+    if !agent_needs_session_id_state(agent) {
+        return;
+    }
+    let path = session_id_state_path(data_dir, agent);
+    // Only finalizers take this lock. A hook can publish a new ID while a
+    // finalizer is recording an acknowledged end for the previous one.
+    // Ordering finalizers prevents an older end from replacing a newer
+    // retirement record.
+    let Ok(lock) = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("retire.lock"))
+    else {
+        return;
+    };
+    if fs2::FileExt::lock_exclusive(&lock).is_ok()
+        && stored_session_id(data_dir, agent).as_deref() == Some(session_id)
+    {
+        // Record the ID instead of unlinking the slot, which may now hold a
+        // different session. Keeping one retired ID bounds the on-disk state.
+        let _ =
+            ai_memory_wiki::write_atomic(&path.with_extension("retired"), session_id.as_bytes());
+    }
 }
 
 /// `<data_dir>/briefed/<key>` — records that the compiled project brief
@@ -174,7 +497,17 @@ fn briefed_marker_path(
     session_id: Option<&str>,
     cwd: Option<&str>,
 ) -> PathBuf {
-    let key = session_id.map_or_else(
+    data_dir
+        .join("briefed")
+        .join(briefed_session_key(agent, session_id, cwd))
+}
+
+/// The per-session key the `briefed`, `inbox-notice` and sibling state files
+/// share: the payload's canonical session id when the harness supplies one,
+/// else a stable hash of agent+cwd so a session-less agent still gets
+/// once-per-checkout behavior. Sanitized to a safe file name.
+fn briefed_session_key(agent: &str, session_id: Option<&str>, cwd: Option<&str>) -> String {
+    session_id.map_or_else(
         || {
             format!(
                 "{:x}",
@@ -182,8 +515,18 @@ fn briefed_marker_path(
             )
         },
         sanitize_briefed_key,
-    );
-    data_dir.join("briefed").join(key)
+    )
+}
+
+/// The once-per-session profile-digest marker beside a brief marker: same
+/// key, `profile-` prefix, so the two gates never share a file. The shell and
+/// PowerShell hooks name it the same way.
+fn profile_digest_marker_path(brief_marker: PathBuf) -> PathBuf {
+    let name = brief_marker
+        .file_name()
+        .map(|name| format!("profile-{}", name.to_string_lossy()))
+        .unwrap_or_else(|| "profile-".to_owned());
+    brief_marker.with_file_name(name)
 }
 
 fn sanitize_briefed_key(raw: &str) -> String {
@@ -198,17 +541,86 @@ fn sanitize_briefed_key(raw: &str) -> String {
         .collect()
 }
 
-/// Best-effort marker write with bounded retention: on failure the worst case
-/// is a re-brief on the next prompt, which is acceptable.
-fn mark_briefed(path: &Path) {
+/// `<data_dir>/project-brief/<key>` — the routing query of the last cwd this
+/// session sent for its mid-session project brief (#2103), keyed like the
+/// briefed markers. Session start records the starting query, so a prompt that
+/// stays in the starting project asks nothing, and a later prompt asks only
+/// when the marker routing changed. Bounded; losing it costs one extra
+/// request, which the server answers once per project per session anyway.
+fn project_brief_state_path(
+    data_dir: &Path,
+    agent: &str,
+    session_id: Option<&str>,
+    cwd: Option<&str>,
+) -> PathBuf {
+    data_dir
+        .join("project-brief")
+        .join(briefed_session_key(agent, session_id, cwd))
+}
+
+const PROJECT_BRIEF_STATE_MAX_BYTES: usize = 2048;
+
+fn project_brief_state_matches(path: &Path, routing_qs: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|seen| seen == routing_qs)
+}
+
+fn record_project_brief_state(path: &Path, routing_qs: &str) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() || fs::write(path, b"").is_err() {
+    if routing_qs.len() > PROJECT_BRIEF_STATE_MAX_BYTES || fs::create_dir_all(parent).is_err() {
         return;
     }
+    let _ = fs::write(path, routing_qs);
+}
 
-    let Ok(entries) = fs::read_dir(parent) else {
+/// `<data_dir>/inbox-notice/<key>` — the last mid-session inbox notice this
+/// session was shown (#1942), keyed like the briefed markers (native session
+/// id when the payload carries one, else a stable hash of agent+cwd, so a
+/// session-less checkout still deduplicates per checkout). Holds the notice
+/// text itself, bounded by [`INBOX_NOTICE_STATE_MAX_BYTES`]: text equality is
+/// count equality plus the inbox's own names, so a change in either re-notifies.
+fn inbox_notice_state_path(
+    data_dir: &Path,
+    agent: &str,
+    session_id: Option<&str>,
+    cwd: Option<&str>,
+) -> PathBuf {
+    data_dir
+        .join("inbox-notice")
+        .join(briefed_session_key(agent, session_id, cwd))
+}
+
+/// The storage bound for a dedup state file. The notice is a fixed scaffold
+/// around a count and two names, always far below this; the cap only stops a
+/// hostile server from parking unbounded text on disk through this path.
+const INBOX_NOTICE_STATE_MAX_BYTES: usize = 1024;
+
+fn inbox_notice_already_shown(path: &Path, notice: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|shown| shown == notice)
+}
+
+/// Best-effort dedup write with bounded retention: on failure the worst case
+/// is the same notice re-delivered on the next prompt, which is acceptable.
+fn mark_inbox_notice_shown(path: &Path, notice: &str) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let bounded = &notice.as_bytes()[..notice.len().min(INBOX_NOTICE_STATE_MAX_BYTES)];
+    if fs::write(path, bounded).is_err() {
+        return;
+    }
+    prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
+}
+
+/// Keep only the `keep` newest files in `dir` (plus `except`, always kept):
+/// per-session state directories are bounded so a long-lived install does
+/// not accumulate one small file per session it has ever run.
+fn prune_to_newest_files(dir: &Path, except: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let mut stale_candidates = entries
@@ -221,13 +633,25 @@ fn mark_briefed(path: &Path) {
                 entry.path(),
             ))
         })
-        .filter(|(_, _, candidate)| candidate != path)
+        .filter(|(_, _, candidate)| candidate != except)
         .collect::<Vec<_>>();
     stale_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let keep_others = MAX_BRIEFED_MARKERS.saturating_sub(1);
+    let keep_others = keep.saturating_sub(1);
     for (_, _, stale) in stale_candidates.into_iter().skip(keep_others) {
         let _ = fs::remove_file(stale);
     }
+}
+
+/// Best-effort marker write with bounded retention: on failure the worst case
+/// is a re-brief on the next prompt, which is acceptable.
+fn mark_briefed(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() || fs::write(path, b"").is_err() {
+        return;
+    }
+    prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
 }
 
 fn fresh_session_id(data_dir: &Path, agent: AgentKind) -> String {
@@ -243,6 +667,7 @@ fn payload_has_session_id(raw: &serde_json::Value) -> bool {
         "sessionID",
         "session",
         "conversationId",
+        "taskId",
     ]
     .iter()
     .any(|key| {
@@ -268,10 +693,14 @@ fn session_id_query_suffix(
     agent: &str,
     event: &str,
     raw: &serde_json::Value,
+    session_id_pin: Option<&str>,
 ) -> String {
     let agent_kind = AgentKind::from_wire(agent);
     if !agent_needs_session_id_state(agent_kind) || payload_has_session_id(raw) {
         return String::new();
+    }
+    if let Some(session_id) = session_id_pin {
+        return format!("&session_id={}", url_encode(session_id));
     }
 
     let session_id = if event == "session-start" {
@@ -290,15 +719,45 @@ fn resolve_hook_cwd_with(
     current_dir: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<String> {
     let agent_kind = AgentKind::from_wire(agent);
-    let (canonical_cwd, _) = canonical_context(raw);
+    let (canonical_cwd, _) = canonical_context_for_agent(agent_kind, raw);
     if canonical_cwd.is_some() {
         canonical_cwd
     } else if agent_kind == AgentKind::Devin {
         resolve_cwd_with_fallbacks(raw, env_lookup, current_dir)
+    } else if agent_kind == AgentKind::CodeBuddy {
+        // CodeBuddy's interactive SessionStart can arrive without `cwd`; the
+        // hook process then carries the documented `CODEBUDDY_PROJECT_DIR`.
+        // Its process cwd is not documented, so it is never a fallback.
+        let mut env_lookup = env_lookup;
+        extract_cwd(raw)
+            .or_else(|| env_lookup(CODEBUDDY_PROJECT_DIR_ENV))
+            .filter(|s| !s.trim().is_empty())
+    } else if agent_kind == AgentKind::QwenCode {
+        // Qwen Code sets `QWEN_PROJECT_DIR` (and Claude/Gemini aliases) on
+        // every command hook
+        // (<https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/>).
+        let mut env_lookup = env_lookup;
+        extract_cwd(raw)
+            .or_else(|| env_lookup(QWEN_PROJECT_DIR_ENV))
+            .filter(|s| !s.trim().is_empty())
+    } else if agent_kind == AgentKind::Qoder {
+        let mut env_lookup = env_lookup;
+        extract_cwd(raw)
+            .or_else(|| env_lookup(QODER_PROJECT_DIR_ENV))
+            .filter(|s| !s.trim().is_empty())
     } else {
         extract_cwd(raw).filter(|s| !s.trim().is_empty())
     }
 }
+
+/// The project directory CodeBuddy Code exports to every hook process.
+const CODEBUDDY_PROJECT_DIR_ENV: &str = "CODEBUDDY_PROJECT_DIR";
+
+/// The project directory Qwen Code exports to every command hook process.
+const QWEN_PROJECT_DIR_ENV: &str = "QWEN_PROJECT_DIR";
+
+/// The project directory Qoder exports to hook subprocesses.
+const QODER_PROJECT_DIR_ENV: &str = "QODER_PROJECT_DIR";
 
 fn cwd_query_suffix(
     agent: &str,
@@ -320,7 +779,21 @@ fn after_background_drain_event_enqueue(
 
 /// Hidden drain-only fast path. Reads no stdin and writes no stdout.
 pub async fn run_drain(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
-    let dd = resolve_data_dir(data_dir.as_deref());
+    let runtime_env = RuntimeEnv::from_process();
+    let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
+    if !dd.is_dir() {
+        // Purged (or never created): nothing was queued, and a warning has
+        // nowhere useful to go since `hook-drain.log` lived in that dir.
+        return Ok(());
+    }
+    // The hook path never runs a full `Config::load` (see the fast-path
+    // contract in `lib.rs`): an invalid config section elsewhere must not
+    // fail the drainer. Only the spool retry policy is needed, loaded
+    // tolerantly — any load error falls back to defaults.
+    let config =
+        Config::load_with_runtime_env(Some(&dd.join("config.toml")), Some(dd.clone()), runtime_env)
+            .unwrap_or_default();
+    let max_attempts = hook_spool::MaxAttempts::new(config.hook_spool.max_attempts);
     let spool = hook_spool::spool_dir(&dd);
     match hook_spool::drain_until_quiescent(
         &spool,
@@ -328,13 +801,19 @@ pub async fn run_drain(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
         background_drain_budget(),
         drain_event_timeout(),
         hook_spool::DrainLockWait::Bounded(Duration::from_secs(30)),
+        max_attempts,
     )
     .await
     {
         Ok(outcome) => {
             let _ = write_drain_report(&mut std::io::stderr(), &outcome);
         }
-        Err(err) => eprintln!("ai-memory hook-drain warning: failed to acquire drain lock: {err}"),
+        Err(err) => eprintln!(
+            "{}",
+            crate::localization::process_diagnostic(&format!(
+                "ai-memory hook-drain warning: failed to acquire drain lock: {err}"
+            ))
+        ),
     }
     Ok(())
 }
@@ -361,8 +840,11 @@ fn write_drain_report<W: std::io::Write>(
         // the fix, the confusion the fix is for.
         hook_spool::LockedDrainResult::LockBusy => writeln!(
             w,
-            "ai-memory hook-drain warning: another drainer holds the spool lock; \
+            "{}",
+            crate::localization::process_diagnostic(
+                "ai-memory hook-drain warning: another drainer holds the spool lock; \
              this pass attempted no delivery and left the spool untouched"
+            )
         ),
         hook_spool::LockedDrainResult::Drained(result) => {
             if result.remaining == 0 && result.dropped == 0 {
@@ -375,10 +857,13 @@ fn write_drain_report<W: std::io::Write>(
             // drain cannot observe — the precise confusion #493 was written in.
             writeln!(
                 w,
-                "ai-memory hook-drain warning: {} event(s) acknowledged by the server, \
+                "{}",
+                crate::localization::process_diagnostic(&format!(
+                    "ai-memory hook-drain warning: {} event(s) acknowledged by the server, \
                  {} still queued, {} DROPPED undelivered (past the retry cap or \
                  older than the spool TTL)",
-                result.sent, result.remaining, result.dropped
+                    result.sent, result.remaining, result.dropped
+                ))
             )
         }
     }
@@ -398,6 +883,34 @@ fn managed_run_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<Stri
 
 fn managed_run_query_suffix() -> String {
     managed_run_query_suffix_with(env_lookup)
+}
+
+/// `&session_origin=<token>` when the launcher declared a recognised origin via
+/// `AI_MEMORY_SESSION_ORIGIN` (#2180). Validated against the closed set here so
+/// an unknown value never reaches the wire; absent sends nothing, matching an
+/// ordinary interactive session.
+fn session_origin_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<String>) -> String {
+    env_lookup(SESSION_ORIGIN_ENV)
+        .and_then(|value| ai_memory_core::SessionOrigin::parse_wire(&value))
+        .map_or_else(String::new, |origin| {
+            format!("&session_origin={}", url_encode(origin.as_str()))
+        })
+}
+
+fn session_origin_query_suffix() -> String {
+    session_origin_query_suffix_with(env_lookup)
+}
+
+/// `&auto_handoff=0` when `AI_MEMORY_AUTO_HANDOFF` turns the automatic
+/// handoff off for this execution. Inherited execution context, like
+/// `AI_MEMORY_RUN_ID`; anything but an explicit falsy value sends nothing, so
+/// the server's `[handoff] create_on_session_end` decides.
+fn auto_handoff_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<String>) -> String {
+    if env_lookup(AUTO_HANDOFF_ENV).is_some_and(|value| crate::marker::is_falsy(&value)) {
+        "&auto_handoff=0".to_owned()
+    } else {
+        String::new()
+    }
 }
 
 /// Read a positive-integer minute override from `name`, falling back to the
@@ -422,11 +935,325 @@ fn parse_minutes(raw: Option<String>, default: Duration) -> Duration {
     }
 }
 
-fn should_process_hook_event(agent: AgentKind, event: HookEvent, raw: &serde_json::Value) -> bool {
-    if agent == AgentKind::AntigravityCli && event == HookEvent::SessionStart {
-        return raw.get("invocationNum").and_then(serde_json::Value::as_u64) == Some(0);
+/// The event token the Antigravity `PreInvocation` hook is rendered with.
+/// Earlier installs render it as `session-start`; both are read the same way.
+pub(crate) const ANTIGRAVITY_PRE_INVOCATION_EVENT: &str = "pre-invocation";
+
+/// What an Antigravity `session-start` or `pre-invocation` event marks
+/// (<https://antigravity.google/docs/hooks/>).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AntigravityBoundary {
+    /// Any other agent or event.
+    None,
+    /// A later model call inside a turn, or a malformed counter: nothing to do.
+    LaterInvocation,
+    /// The native `SessionStart`, the only start event without `invocationNum`.
+    ConversationStart,
+    /// `PreInvocation` with `invocationNum` 0. The counter restarts on every
+    /// user turn, so this marks a turn; it doubles as the conversation start
+    /// on builds that fire no `SessionStart`.
+    TurnStart,
+}
+
+fn antigravity_boundary(
+    agent: AgentKind,
+    event: &str,
+    raw: &serde_json::Value,
+) -> AntigravityBoundary {
+    if agent != AgentKind::AntigravityCli {
+        return AntigravityBoundary::None;
     }
-    true
+    let pre_invocation = event == ANTIGRAVITY_PRE_INVOCATION_EVENT;
+    if !pre_invocation && HookEvent::parse(event) != HookEvent::SessionStart {
+        return AntigravityBoundary::None;
+    }
+    match raw.get("invocationNum") {
+        None if !pre_invocation => AntigravityBoundary::ConversationStart,
+        Some(counter) if counter.as_u64() == Some(0) => AntigravityBoundary::TurnStart,
+        // A PreInvocation without its documented counter fails closed so a
+        // later invocation can never consume a handoff.
+        _ => AntigravityBoundary::LaterInvocation,
+    }
+}
+
+fn should_process_hook_event(agent: AgentKind, event: &str, raw: &serde_json::Value) -> bool {
+    antigravity_boundary(agent, event, raw) != AntigravityBoundary::LaterInvocation
+}
+
+/// `<data_dir>/briefed/agy-start-<conversationId>`, which records that an
+/// Antigravity conversation already started; `None` without a conversation id.
+fn antigravity_conversation_start_marker(
+    data_dir: &Path,
+    raw: &serde_json::Value,
+) -> Option<PathBuf> {
+    let conversation = raw
+        .get("conversationId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    Some(
+        data_dir
+            .join("briefed")
+            .join(format!("agy-start-{}", sanitize_briefed_key(conversation))),
+    )
+}
+
+/// Claims an Antigravity conversation's start atomically. `create_new` lets
+/// exactly one of a concurrent native SessionStart and first-turn
+/// PreInvocation win, so only one of them posts session-start and claims a
+/// handoff. `false` means the conversation already started; any other
+/// failure counts as a win, as the best-effort marker always has (the worst
+/// case is a repeated start, never a lost one).
+fn claim_conversation_start(marker: &Path) -> bool {
+    if let Some(parent) = marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+    {
+        Ok(_) => {
+            // Rewrites the empty marker and applies the bounded retention.
+            mark_briefed(marker);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(_) => true,
+    }
+}
+
+/// Transcript read cursors kept at once. A cursor that falls out only makes
+/// the next read of its conversation start over, and the server's ingest
+/// keys drop the prompts it already has.
+const MAX_ANTIGRAVITY_TRANSCRIPT_CURSORS: usize = 256;
+/// Cursor files are tiny JSON objects. Refuse a corrupted or replaced file
+/// before it can make a lifecycle hook allocate without a useful bound.
+const MAX_ANTIGRAVITY_TRANSCRIPT_CURSOR_BYTES: u64 = 16 * 1024;
+/// Filesystem work for transcript recovery must not hold up the harness. A
+/// timeout leaves the cursor untouched, so the next hook retries the read.
+const ANTIGRAVITY_TRANSCRIPT_READ_BUDGET: Duration = Duration::from_millis(100);
+
+/// `<data_dir>/hook-state/antigravity-transcripts/<conversationId>.json`.
+fn antigravity_transcript_cursor_path(data_dir: &Path, conversation: &str) -> PathBuf {
+    data_dir
+        .join("hook-state")
+        .join("antigravity-transcripts")
+        .join(format!("{}.json", sanitize_briefed_key(conversation)))
+}
+
+fn load_antigravity_transcript_cursor(path: &Path) -> ai_memory_hooks::TranscriptCursor {
+    let Some(bytes) = fs::File::open(path).ok().and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(MAX_ANTIGRAVITY_TRANSCRIPT_CURSOR_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= MAX_ANTIGRAVITY_TRANSCRIPT_CURSOR_BYTES).then_some(bytes)
+    }) else {
+        return ai_memory_hooks::TranscriptCursor::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Atomic (private random temp + fsync + rename + parent fsync) and best
+/// effort, with bounded retention: a lost write only makes the next read
+/// repeat prompts the server drops by key.
+fn store_antigravity_transcript_cursor(path: &Path, cursor: &ai_memory_hooks::TranscriptCursor) {
+    let (Some(dir), Ok(bytes)) = (path.parent(), serde_json::to_vec(cursor)) else {
+        return;
+    };
+    if ai_memory_wiki::write_atomic(path, &bytes).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut others = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.path() != path
+                && entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect::<Vec<_>>();
+    others.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (_, stale) in others
+        .into_iter()
+        .skip(MAX_ANTIGRAVITY_TRANSCRIPT_CURSORS.saturating_sub(1))
+    {
+        let _ = fs::remove_file(stale);
+    }
+}
+
+/// Whether the live hooks already captured prompts of this conversation
+/// from its transcript, so `finalize-session` must not replay them again
+/// from `history.jsonl`.
+pub(crate) fn antigravity_transcript_prompts_captured(data_dir: &Path, conversation: &str) -> bool {
+    load_antigravity_transcript_cursor(&antigravity_transcript_cursor_path(data_dir, conversation))
+        .prompts
+        > 0
+}
+
+/// Ingest key of a recovered prompt: stable per conversation, step, time and
+/// text, so a repeated read (a lost cursor, a crash before it was stored, a
+/// rewind that re-reads the file) is dropped by the server instead of stored
+/// twice, while a new prompt that reuses a rewound step number is not.
+fn antigravity_prompt_ingest_key(
+    conversation: &str,
+    prompt: &ai_memory_hooks::TranscriptPrompt,
+) -> String {
+    let step = prompt.step_index.map_or_else(
+        || format!("offset:{}", prompt.line_offset),
+        |step| format!("step:{step}"),
+    );
+    let text = format!("{:x}", Sha256::digest(prompt.text.as_bytes()));
+    let created_at = prompt.created_at.as_deref().unwrap_or("");
+    let mut hasher = Sha256::new();
+    for part in [
+        "antigravity-transcript-prompt",
+        conversation,
+        step.as_str(),
+        created_at,
+        text.as_str(),
+    ] {
+        hasher.update(part.len().to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    format!("agy_{}", &digest[..60])
+}
+
+/// Stable identity for a native tool callback, before capture policy can
+/// replace its envelope. The receiver scopes the key by project and checks
+/// the canonical session's owner and agent before applying deduplication.
+fn native_tool_ingest_key(
+    agent: AgentKind,
+    event: HookEvent,
+    raw: &serde_json::Value,
+) -> Option<String> {
+    let source_event = raw.get("hook_event_name")?.as_str()?;
+    match (agent, event, source_event) {
+        (AgentKind::Codex | AgentKind::ClaudeCode, HookEvent::PreToolUse, "PreToolUse")
+        | (AgentKind::Codex | AgentKind::ClaudeCode, HookEvent::PostToolUse, "PostToolUse")
+        | (AgentKind::ClaudeCode, HookEvent::PostToolUse, "PostToolUseFailure") => {}
+        _ => return None,
+    }
+    let identity = |key| {
+        raw.get(key)?
+            .as_str()
+            .filter(|id| ai_memory_hooks::capture_policy::valid_call_id(id))
+    };
+    let call_id = identity("tool_use_id")?;
+    let session = raw.get("session_id")?.as_str()?;
+    if session.trim().is_empty() {
+        return None;
+    }
+    let session = SessionId::from_native(session);
+    let turn_id = if agent == AgentKind::Codex {
+        identity("turn_id")?
+    } else {
+        ""
+    };
+    let agent_id = match raw.get("agent_id") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(_) => identity("agent_id")?,
+    };
+
+    let mut hasher = Sha256::new();
+    for part in [
+        b"native-tool-callback-v1".as_slice(),
+        agent.as_str().as_bytes(),
+        session.as_bytes(),
+        source_event.as_bytes(),
+        turn_id.as_bytes(),
+        agent_id.as_bytes(),
+        call_id.as_bytes(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Recovered Antigravity prompts ready to spool, and the cursor to store
+/// once they are.
+struct AntigravityPromptEvents {
+    /// `(ingest key, body)` of each `user-prompt` event, in transcript order.
+    events: Vec<(String, String)>,
+    cursor_path: PathBuf,
+    cursor: ai_memory_hooks::TranscriptCursor,
+}
+
+fn run_before_deadline<T: Send + 'static>(
+    budget: Duration,
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("ai-memory-antigravity-transcript".into())
+        .spawn(move || {
+            let _ = sender.send(task());
+        })
+        .ok()?;
+    receiver.recv_timeout(budget).ok()
+}
+
+/// The `user-prompt` events for the prompts Antigravity wrote to this
+/// conversation's transcript since the last read. Even when newer Antigravity
+/// hook payloads include `lastUserInput`, live capture deliberately reads
+/// prompts exclusively from `transcriptPath` (`USER_INPUT` steps keyed by
+/// `step_index`, preserving `operator_authored` `[profile]` provenance and
+/// per-step deduplication; #2164, #2523), validated inside the conversation's
+/// own `brain/<conversationId>/` directory under `home`
+/// ([`ai_memory_hooks::antigravity_transcript_path`]).
+/// Each body keeps the event's conversation and workspace fields so the
+/// server scopes it like the event itself, and is capped and scrubbed like
+/// any client-side prompt; the server sanitizes it again on ingest.
+fn antigravity_transcript_prompt_events(
+    data_dir: &Path,
+    home: Option<&Path>,
+    raw: &serde_json::Value,
+) -> Option<AntigravityPromptEvents> {
+    let conversation = ai_memory_hooks::antigravity_conversation_id(raw)?.to_owned();
+    let declared = raw.get("transcriptPath")?.as_str()?.to_owned();
+    let request = serde_json::json!({
+        "conversationId": conversation.clone(),
+        "transcriptPath": declared,
+    });
+    let home = home?.to_owned();
+    let cursor_path = antigravity_transcript_cursor_path(data_dir, &conversation);
+    let (cursor_path, read) =
+        run_before_deadline(ANTIGRAVITY_TRANSCRIPT_READ_BUDGET, move || {
+            let transcript = ai_memory_hooks::antigravity_transcript_path(&request, &home)?;
+            let cursor = load_antigravity_transcript_cursor(&cursor_path);
+            let read = ai_memory_hooks::read_transcript_prompts(&transcript, &cursor)?;
+            Some((cursor_path, read))
+        })??;
+    let mut events = Vec::with_capacity(read.prompts.len());
+    for prompt in &read.prompts {
+        let mut body = serde_json::Map::new();
+        for key in ["conversationId", "workspacePaths", "cwd", "modelName"] {
+            if let Some(value) = raw.get(key) {
+                body.insert(key.into(), value.clone());
+            }
+        }
+        body.insert("prompt".into(), prompt.text.clone().into());
+        if let Some(at) = &prompt.created_at {
+            body.insert("occurred_at".into(), at.clone().into());
+        }
+        let mut body = serde_json::Value::Object(body);
+        ai_memory_hooks::cap_lifecycle_body_for_client(&mut body, HookEvent::UserPrompt);
+        events.push((
+            antigravity_prompt_ingest_key(&conversation, prompt),
+            serde_json::to_string(&body).ok()?,
+        ));
+    }
+    Some(AntigravityPromptEvents {
+        events,
+        cursor_path,
+        cursor: read.cursor,
+    })
 }
 
 /// A `--agent claude-code` hook invoked by Cursor (it runs Claude Code's
@@ -444,6 +1271,32 @@ fn is_redundant_cursor_copy(
         && cursor_hooks_installed()
 }
 
+/// A plugin-launched event that a settings-file hook already delivers, or
+/// that belongs to a session with no project folder (#1166). Ordinary
+/// settings-file hooks carry no origin and never take this path.
+fn is_dropped_plugin_copy(
+    args: &HookArgs,
+    raw: &serde_json::Value,
+    mut lookup: impl FnMut(&str) -> Option<String>,
+) -> bool {
+    use super::plugin_origin::{PluginOrigin, drops_plugin_event, settings_files_for};
+    let Some(origin) = PluginOrigin::from_env(&mut lookup) else {
+        return false;
+    };
+    let (cwd, _) = hook_context(&args.agent, raw);
+    let settings = settings_files_for(origin, cwd.as_deref(), &mut lookup);
+    let harness_event = raw
+        .get("hook_event_name")
+        .and_then(serde_json::Value::as_str);
+    drops_plugin_event(
+        origin,
+        &args.event,
+        harness_event,
+        cwd.as_deref(),
+        &settings,
+    )
+}
+
 fn write_success_response<W: std::io::Write>(
     stdout: &mut W,
     agent: AgentKind,
@@ -454,6 +1307,22 @@ fn write_success_response<W: std::io::Write>(
         // context, and v2/v3 Stop parse stdout for a block decision. Capture-only
         // hooks therefore stay silent unless SessionStart has real context.
         Ok(())
+    } else if matches!(
+        agent,
+        AgentKind::Muse
+            | AgentKind::CodeBuddy
+            | AgentKind::WorkBuddy
+            | AgentKind::IbmBob
+            | AgentKind::QwenCode
+            | AgentKind::Qoder
+    ) && matches!(event, HookEvent::SessionStart | HookEvent::UserPrompt)
+    {
+        // Muse and IBM Bob add SessionStart and UserPromptSubmit stdout to the
+        // turn as context, CodeBuddy and WorkBuddy append exit-0 stdout of both
+        // to the session, and Qwen Code injects both as tagged model context, so a
+        // capture-only reply stays empty rather than put `{}` in front of the
+        // model on every prompt.
+        Ok(())
     } else if event == HookEvent::UserPrompt && agent.user_prompt_injects_handoff() {
         // Kimi Code injects any non-empty UserPromptSubmit stdout into the turn
         // verbatim, so a `{}` here would become user-visible text on every
@@ -461,12 +1330,26 @@ fn write_success_response<W: std::io::Write>(
         Ok(())
     } else if agent == AgentKind::AntigravityCli && event == HookEvent::PreToolUse {
         writeln!(stdout, r#"{{"decision": "allow"}}"#)
+    } else if agent == AgentKind::AntigravityCli && event == HookEvent::Stop {
+        writeln!(stdout, r#"{{"decision":""}}"#)
     } else {
         writeln!(stdout, "{{}}")
     }
 }
 
 const GROK_ADDITIONAL_CONTEXT_CHARS: usize = 10_000;
+
+/// Grok carries the handoff and the recap in one `additionalContext`, clipped
+/// at [`GROK_ADDITIONAL_CONTEXT_CHARS`]. The recap is asked to fit the room
+/// the handoff leaves, so the clip never cuts its closing fence. `None` when
+/// that room is under the smallest recap the server renders: the recap then
+/// waits for the next tool result, which has the whole field to itself.
+fn grok_recap_room(handoff_chars: usize) -> Option<usize> {
+    const JOIN: usize = "\n\n".len();
+    GROK_ADDITIONAL_CONTEXT_CHARS
+        .checked_sub(handoff_chars + JOIN)
+        .filter(|room| *room >= ai_memory_hooks::RECAP_BUDGET_MIN)
+}
 
 fn grok_post_tool_handoff_envelope(handoff: &str) -> serde_json::Value {
     serde_json::json!({
@@ -515,12 +1398,160 @@ fn handoff_shown_path(
         .join(key.file_name().unwrap_or_default())
 }
 
+/// A Grok "reload context" request waits for the session's next tool result.
+/// Grok reuses a session id after `SessionEnd`, so an unanswered request
+/// must not outlive the moment it was made.
+const RECAP_MARKER_TTL: Duration = Duration::from_secs(30 * 60);
+/// Codex previews model-visible hook output past about 2,500 tokens, so it
+/// asks for a recap that stays under that even at three chars per token.
+const CODEX_RECAP_BUDGET: usize = 6_000;
+
+fn recap_pending_path(
+    data_dir: &Path,
+    agent: &str,
+    session_id: Option<&str>,
+    cwd: Option<&str>,
+) -> PathBuf {
+    let key = briefed_marker_path(data_dir, agent, session_id, cwd);
+    data_dir
+        .join("recap-pending")
+        .join(key.file_name().unwrap_or_default())
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Record a reload request for delivery on a later event. Best effort: a
+/// failed write only means the request is not delivered.
+fn mark_recap_pending(path: &Path) {
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+    {
+        let _ = fs::write(path, unix_now_secs().to_string());
+    }
+}
+
+/// Whether a recorded reload request is still due. A stale or unreadable
+/// marker is removed.
+fn recap_pending_is_fresh(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let fresh = text
+        .trim()
+        .parse::<u64>()
+        .is_ok_and(|at| unix_now_secs().saturating_sub(at) <= RECAP_MARKER_TTL.as_secs());
+    if !fresh {
+        let _ = fs::remove_file(path);
+    }
+    fresh
+}
+
+fn recap_url(base: &str, agent: &str, session_id: &str, budget: Option<usize>) -> String {
+    let budget_qs = budget.map_or_else(String::new, |n| format!("&budget={n}"));
+    format!(
+        "{base}/recap?agent={agent}&session_id={}{budget_qs}",
+        url_encode(session_id)
+    )
+}
+
+/// The post-compaction anchor's size. A compaction already left the context
+/// tight, so it asks for the server's default rather than a recap's room. One
+/// budget serves every agent because it already fits Codex's limit.
+const ANCHOR_BUDGET: usize = 2_000;
+const _: () = assert!(ANCHOR_BUDGET <= CODEX_RECAP_BUDGET);
+/// The first line of a real anchor. A server that predates `mode=anchor`
+/// ignores it and answers with the full recap (up to 8,000 chars), and an
+/// unknown or refused session gets a "no session is recorded" notice; neither
+/// starts with this, so neither is injected automatically. A session with no
+/// prompts yet still gets its short anchor, which names where the record is.
+pub(crate) const ANCHOR_HEADER: &str = ai_memory_core::compaction_recap::ANCHOR_HEADER_PREFIX;
+
+/// Whether a `SessionStart` is the one an agent fires right after a context
+/// compaction (`source: "compact"`). Any agent that says so is mid-session,
+/// so none of them claims the startup packet; only
+/// [`injects_compaction_anchor`] agents get the anchor in its place.
+fn is_compaction_session_start(raw: &serde_json::Value) -> bool {
+    raw.get("source").and_then(serde_json::Value::as_str) == Some("compact")
+}
+
+/// Whether a compaction `SessionStart` should carry the session anchor: the
+/// agents documented to add its `additionalContext` to the compacted context:
+/// - Claude Code: <https://code.claude.com/docs/en/hooks> ("Re-inject
+///   context after compaction", `source: "compact"`);
+/// - Codex: <https://learn.chatgpt.com/docs/hooks> (`source: "compact"`,
+///   queued after a compaction and run before the next model request);
+/// - Factory Droid: <https://docs.factory.com/reference/hooks-reference>
+///   (`source: "compact"`, appended to the new session context).
+///
+/// Muse reports a `compact` source but publishes no output contract for it,
+/// and Cursor runs Claude Code's settings with unverified handling of the
+/// envelope, so neither gets an anchor.
+///
+/// A subagent's compaction gets none either: the anchor quotes the session's
+/// own prompts as the source of truth for the task, and in a subagent that is
+/// the parent's task, not the one it was given.
+fn injects_compaction_anchor(agent: AgentKind, raw: &serde_json::Value) -> bool {
+    matches!(
+        agent,
+        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Droid
+    ) && is_compaction_session_start(raw)
+        && ai_memory_hooks::agent_from_payload(raw) != Some(AgentKind::Cursor)
+        && !fired_in_a_subagent(raw)
+}
+
+/// Whether a hook fired inside a subagent (or an in-process teammate) rather
+/// than in the session's own agent, which share one `session_id`. Claude Code
+/// names it with `agent_id` (<https://code.claude.com/docs/en/hooks>, common
+/// input fields) and sends it on a subagent's `PreCompact` and post-compaction
+/// `SessionStart` since v2.1.323 (changelog: "Fixed `PreCompact`, `PostCompact`
+/// and post-compaction `SessionStart` hooks not receiving `agent_id` and
+/// `agent_type` when a subagent compacts"). `agent_type` alone marks nothing:
+/// it is also set on a main session started with `--agent`.
+fn fired_in_a_subagent(raw: &serde_json::Value) -> bool {
+    raw.get("agent_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+/// `GET /recap?mode=anchor`: the session's first and latest operator prompts,
+/// re-grounding the agent after the summary dropped them.
+fn anchor_url(base: &str, agent: &str, session_id: &str) -> String {
+    format!(
+        "{}&mode=anchor",
+        recap_url(base, agent, session_id, Some(ANCHOR_BUDGET))
+    )
+}
+
+/// A `UserPromptSubmit` hook's `hookSpecificOutput.additionalContext`:
+/// Claude Code places it alongside the submitted prompt (used for both the
+/// compaction recap and the mid-session inbox notice, #1942).
+fn user_prompt_context_envelope(context: &str) -> serde_json::Value {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": context,
+        }
+    })
+}
+
 fn session_start_handoff_envelope(agent: AgentKind, handoff: String) -> serde_json::Value {
     if agent == AgentKind::AntigravityCli {
+        // A system message stays in the conversation for later turns; an
+        // `ephemeralMessage` would be dropped after the first one.
         serde_json::json!({
             "injectSteps": [{
-                "ephemeralMessage": handoff,
+                "systemMessage": { "systemMessage": handoff },
             }]
+        })
+    } else if agent == AgentKind::CopilotCli {
+        // Copilot CLI requires the SessionStart output envelope itself, rather
+        // than Claude Code's nested hookSpecificOutput shape.
+        serde_json::json!({
+            "additionalContext": handoff,
         })
     } else {
         serde_json::json!({
@@ -530,6 +1561,105 @@ fn session_start_handoff_envelope(agent: AgentKind, handoff: String) -> serde_js
             }
         })
     }
+}
+
+/// The `claude-code` agent adds a `SubagentStart` hook's `additionalContext`
+/// to the subagent's context before its first prompt.
+fn subagent_start_brief_envelope(brief: &str) -> serde_json::Value {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "SubagentStart",
+            "additionalContext": brief,
+        }
+    })
+}
+
+/// Hermes adds a hook's stdout to the turn only as a JSON object whose
+/// `context` is a non-blank string (`_parse_context` in
+/// `agent/shell_hooks.py`); plain text and every other key are dropped.
+fn hermes_prompt_context_envelope(handoff: String) -> serde_json::Value {
+    serde_json::json!({ "context": handoff })
+}
+
+/// The variable Hermes exports `terminal.cwd` through, to its tools and to
+/// every hook process (`hermes_cli/cli_config_load.py`, `gateway/run.py`).
+const HERMES_TERMINAL_CWD_ENV: &str = "TERMINAL_CWD";
+
+/// Set to "1" in a Hermes gateway process (`gateway/run.py`); hooks inherit it.
+const HERMES_GATEWAY_ENV: &str = "_HERMES_GATEWAY";
+
+/// The profile a multiplexing Hermes gateway runs as (`profiles_to_serve`).
+const HERMES_GATEWAY_HOST_PROFILE: &str = "default";
+
+/// The Hermes session's working directory, when the hook process carries one
+/// that exists here. A container backend can export a path that exists only
+/// inside the sandbox, and a relative value names nothing, so either falls
+/// back to the payload cwd.
+///
+/// A multiplexing gateway serves every profile from the default profile's
+/// process. Its environment holds the default profile's `terminal.cwd`, while
+/// each other profile's lives in a per-turn scope its hooks never see, so in
+/// a gateway the variable is trusted only for an event the default profile
+/// fired. A standalone gateway of another profile loses it too: nothing in
+/// the hook's environment tells it apart from a multiplexed one.
+fn hermes_terminal_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) -> Option<String> {
+    if hermes_in_gateway(runtime_env) && profile != Some(HERMES_GATEWAY_HOST_PROFILE) {
+        return None;
+    }
+    let path = PathBuf::from(runtime_env.var_os(HERMES_TERMINAL_CWD_ENV)?);
+    if !path.is_absolute() || !path.is_dir() {
+        return None;
+    }
+    path.to_str().map(str::to_owned)
+}
+
+fn hermes_in_gateway(runtime_env: &RuntimeEnv) -> bool {
+    runtime_env
+        .var_os(HERMES_GATEWAY_ENV)
+        .is_some_and(|value| value == "1")
+}
+
+/// A gateway event of a profile other than the host's, routed by an
+/// `.ai-memory.toml` the operator placed in that profile's own Hermes home.
+/// Its `terminal.cwd` never reaches the hook (see `hermes_terminal_cwd`), so
+/// without this every bot profile of a gateway lands in the gateway's own
+/// cwd. The profile directory is used only when it holds its own marker: an
+/// unmarked profile keeps the process cwd it always had, rather than turning
+/// into a project named after the profile.
+///
+/// The name comes from the payload, so it must be a Hermes profile id
+/// (`PROFILE_ID_RE` in `hermes_constants.py`) before it becomes a path
+/// component. Profiles live in `<root>/profiles/<name>` (`get_profile_dir` in
+/// `hermes_cli/profiles.py`), where the root is the gateway's `HERMES_HOME`,
+/// else the platform default (`%LOCALAPPDATA%\hermes` on Windows, `~/.hermes`
+/// elsewhere); a standalone gateway of a named profile runs with that
+/// profile's directory as its `HERMES_HOME`.
+fn hermes_profile_marker_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) -> Option<String> {
+    if !hermes_in_gateway(runtime_env) || runtime_env.ignore_marker() {
+        return None;
+    }
+    let profile = profile.filter(|name| {
+        *name != HERMES_GATEWAY_HOST_PROFILE
+            && crate::commands::path_util::is_hermes_profile_id(name)
+    })?;
+    let hermes_home = crate::commands::path_util::hermes_home(
+        runtime_env,
+        runtime_env.home_dir().map(Path::new),
+    )?;
+    let standalone = hermes_home.file_name() == Some(std::ffi::OsStr::new(profile))
+        && hermes_home
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|parent| parent == "profiles");
+    let dir = if standalone {
+        hermes_home
+    } else {
+        hermes_home.join("profiles").join(profile)
+    };
+    if !dir.is_absolute() || !dir.join(".ai-memory.toml").is_file() {
+        return None;
+    }
+    dir.to_str().map(str::to_owned)
 }
 
 /// Run a single hook end-to-end. Always returns Ok and always writes a JSON
@@ -551,6 +1681,15 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
     .await
 }
 
+/// [`run`] with the payload and output sink injected, so tests drive the hook
+/// implementation directly without stdin/stdout.
+///
+/// Hooks deliberately bypass the full `Config::load` (the fast-path contract
+/// in `lib.rs`): an unrelated invalid config section must never fail the hook
+/// or add stdout noise. The spool retry policy is the only config needed, and
+/// it is loaded tolerantly — a malformed config falls back to defaults rather
+/// than erroring. The process environment is captured once, here, and
+/// threaded down as data.
 async fn run_with_payload<W, S>(
     data_dir: Option<PathBuf>,
     args: HookArgs,
@@ -562,23 +1701,100 @@ where
     W: std::io::Write,
     S: FnOnce(&Path, Option<&str>) -> std::io::Result<()>,
 {
+    run_with_payload_in_home(
+        data_dir,
+        args,
+        payload,
+        stdout,
+        spawn_background_drainer,
+        home_dir(),
+        RuntimeEnv::from_process(),
+    )
+    .await
+}
+
+/// [`run_with_payload`] with the home directory given, the root that the
+/// Antigravity step output and transcript reads are confined to, and the
+/// process environment captured by the caller.
+async fn run_with_payload_in_home<W, S>(
+    data_dir: Option<PathBuf>,
+    args: HookArgs,
+    payload: String,
+    stdout: &mut W,
+    spawn_background_drainer: S,
+    home: Option<PathBuf>,
+    runtime_env: RuntimeEnv,
+) -> anyhow::Result<()>
+where
+    W: std::io::Write,
+    S: FnOnce(&Path, Option<&str>) -> std::io::Result<()>,
+{
+    let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
+    let spool_policy =
+        Config::load_with_runtime_env(Some(&dd.join("config.toml")), Some(dd), runtime_env.clone())
+            .unwrap_or_default();
+    let max_attempts = hook_spool::MaxAttempts::new(spool_policy.hook_spool.max_attempts);
+    // An empty `--server-url` means "not given": the plugin passes its unset
+    // option through as "", and the install's configured server applies.
+    let mut args = args;
+    if args.server_url.trim().is_empty() {
+        args.server_url.clone_from(&spool_policy.server_url);
+    }
     let agent_kind = AgentKind::from_wire(&args.agent);
-    let hook_event = HookEvent::parse(&args.event);
+    let mut hook_event = HookEvent::parse(&args.event);
+    // As in the script hooks, an execution's explicit id bypasses the shared
+    // fallback slot; a native payload id remains authoritative.
+    let session_id_pin = runtime_env
+        .var_os("AI_MEMORY_SESSION_ID")
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.trim().is_empty());
     // This is inherited execution context, like AI_MEMORY_RUN_ID, rather
-    // than server configuration. Hooks deliberately bypass Config::load.
-    let external_capture = env_lookup(CAPTURE_OWNER_ENV).is_some_and(|v| !v.trim().is_empty());
+    // than server configuration. Hooks deliberately bypass Config::load, and
+    // the captured runtime env (not a fresh global read) makes it injectable
+    // for tests, matching invariant #1.
+    let external_capture = runtime_env.capture_owner_active();
+    // An external-capture run shares its project with the owner's own
+    // interactive sessions, so no handoff-delivery front door may consume the
+    // baton: every `/handoff` fetch that would otherwise claim (SessionStart,
+    // Kimi's UserPromptSubmit, Hermes' pre_llm_call, Grok's PostToolUse) sends
+    // `claim=0`, and the server announces the baton as an offer instead,
+    // leaving it for an explicit `memory_handoff_accept` (#2148).
+    let claim_qs = if external_capture { "&claim=0" } else { "" };
     let delivers_context = (hook_event == HookEvent::SessionStart
         && agent_kind.session_start_injects_handoff())
         || (hook_event == HookEvent::UserPrompt && agent_kind.user_prompt_injects_handoff())
+        // Hermes adds a JSON `context` response from every primary-session
+        // pre_llm_call to the upcoming turn.
+        || (hook_event == HookEvent::UserPrompt
+            && agent_kind.json_context_user_prompt_injects_handoff())
+        // Claude Code, Codex and Qwen Code answer a "reload context" prompt
+        // with the compaction recap in a `UserPromptSubmit` context envelope;
+        // that path is context delivery too.
+        || (hook_event == HookEvent::UserPrompt && agent_kind.user_prompt_injects_context())
         // Grok delivers the handoff on the first PostToolUse (its SessionStart /
         // UserPromptSubmit stdout is discarded); that path is context delivery
         // too, so external capture must not suppress it.
-        || (hook_event == HookEvent::PostToolUse && agent_kind.post_tool_injects_handoff());
+        || (hook_event == HookEvent::PostToolUse && agent_kind.post_tool_injects_handoff())
+        // A subagent start delivers the `[briefing] inject_on_subagent_start`
+        // brief.
+        || (hook_event == HookEvent::SubagentStart && agent_kind.subagent_start_injects_context())
+        // On an Antigravity build without SessionStart, the first turn's
+        // PreInvocation delivers the handoff in its place.
+        || (agent_kind == AgentKind::AntigravityCli
+            && args.event == ANTIGRAVITY_PRE_INVOCATION_EVENT);
     if external_capture && !args.check_capture && !delivers_context {
         // Retiring the fallback session ID is lifecycle housekeeping, not
         // capture. Preserve it even when no event is enqueued.
         if agent_kind == AgentKind::Devin && hook_event == HookEvent::SessionEnd {
-            clear_session_id(&resolve_data_dir(data_dir.as_deref()), agent_kind);
+            let pinned = session_id_pin.is_some()
+                && parse_hook_payload(payload)
+                    .is_ok_and(|(_, json)| !payload_has_session_id(&json));
+            if !pinned {
+                clear_session_id(
+                    &resolve_data_dir_with(data_dir.as_deref(), &runtime_env),
+                    agent_kind,
+                );
+            }
         }
         write_success_response(stdout, agent_kind, hook_event)?;
         return Ok(());
@@ -587,25 +1803,96 @@ where
         Ok(parsed) => parsed,
         Err(_) => {
             eprintln!(
-                "ai-memory hook warning: could not parse event payload as JSON; nothing was captured"
+                "{}",
+                crate::localization::process_diagnostic(
+                    "ai-memory hook warning: could not parse event payload as JSON; nothing was captured"
+                )
             );
             write_success_response(stdout, agent_kind, hook_event)?;
             return Ok(());
         }
     };
-    // Antigravity exposes PreInvocation rather than a true SessionStart. It
-    // fires before every model call; invocation zero is the only startup
-    // boundary. Fail closed when the documented counter is absent so a later
-    // invocation can never consume a handoff intended for the next session.
-    if !should_process_hook_event(agent_kind, hook_event, &json)
-        || is_redundant_cursor_copy(
+    let session_id_pin = session_id_pin
+        .as_deref()
+        .filter(|_| !payload_has_session_id(&json));
+    // Read before the Hermes shaping below drops `extra` and `profile`.
+    // A delegated child's lifecycle belongs to the parent's session: storing
+    // it would open a session nothing ever finalizes, and its first turn
+    // would claim a handoff meant for the user's next session.
+    let hermes_delegated_child = agent_kind == AgentKind::Hermes
+        && matches!(
+            hook_event,
+            HookEvent::SessionStart
+                | HookEvent::UserPrompt
+                | HookEvent::Stop
+                | HookEvent::SessionEnd
+        )
+        && ai_memory_hooks::hermes_is_delegated_child(&json);
+    let hermes_profile = (agent_kind == AgentKind::Hermes)
+        .then(|| json.get("profile").and_then(serde_json::Value::as_str))
+        .flatten()
+        .map(str::to_owned);
+    let hermes_user_prompt = hook_event == HookEvent::UserPrompt
+        && agent_kind.json_context_user_prompt_injects_handoff()
+        && !hermes_delegated_child;
+    let hermes_first_prompt = hermes_user_prompt && ai_memory_hooks::hermes_is_first_turn(&json);
+    if agent_kind == AgentKind::Hermes
+        && ai_memory_hooks::shape_hermes_lifecycle_body(&mut json, hook_event)
+    {
+        payload = serde_json::to_string(&json)?;
+    }
+    // Read before any capture rewrite can drop the prompt text.
+    let reload_requested = hook_event == HookEvent::UserPrompt
+        && ai_memory_hooks::user_prompt_text_for_agent(agent_kind, &json)
+            .is_some_and(|prompt| ai_memory_core::compaction_recap::is_reload_request(&prompt));
+    // Antigravity's PreInvocation fires before every model call; only
+    // invocation zero, the start of a user turn, is a boundary.
+    let antigravity = antigravity_boundary(agent_kind, &args.event, &json);
+    let event_admits_capture = should_process_hook_event(agent_kind, &args.event, &json)
+        && !is_redundant_cursor_copy(
             agent_kind,
             &json,
             super::install_hooks::cursor_native_hooks_installed,
         )
-    {
+        && !is_dropped_plugin_copy(&args, &json, env_lookup)
+        && !hermes_delegated_child;
+    if !event_admits_capture && !args.check_capture {
         write_success_response(stdout, agent_kind, hook_event)?;
         return Ok(());
+    }
+    // Only a conversation's first start boundary posts session-start and
+    // claims a handoff: the native SessionStart, or on builds without it the
+    // first turn's PreInvocation. Every later turn start only recovers the
+    // turn's prompts from the transcript (below) and posts no event of its
+    // own. A turn start without a conversation id cannot be told from a new
+    // conversation, so it does nothing.
+    let mut antigravity_turn_only = false;
+    if !args.check_capture
+        && matches!(
+            antigravity,
+            AntigravityBoundary::ConversationStart | AntigravityBoundary::TurnStart
+        )
+    {
+        let marker = antigravity_conversation_start_marker(
+            &resolve_data_dir_with(data_dir.as_deref(), &runtime_env),
+            &json,
+        );
+        let started = match &marker {
+            Some(marker) => !claim_conversation_start(marker),
+            None => antigravity == AntigravityBoundary::TurnStart,
+        };
+        if started && antigravity == AntigravityBoundary::ConversationStart {
+            write_success_response(stdout, agent_kind, hook_event)?;
+            return Ok(());
+        }
+        antigravity_turn_only = started;
+        args.event = if started {
+            ANTIGRAVITY_PRE_INVOCATION_EVENT
+        } else {
+            "session-start"
+        }
+        .into();
+        hook_event = HookEvent::parse(&args.event);
     }
     // Assistant/Stop capture (#196). On an opted-in install
     // (`install-hooks --capture-assistant`), extract the assistant message,
@@ -626,30 +1913,94 @@ where
         }
         false
     };
+    // Gemini CLI appends the contents of every `@`-referenced file to the
+    // prompt it hands BeforeAgent and AfterAgent. Cut them here, so they never
+    // reach the spool, the wire or a log, whatever `ignore_paths` says about
+    // those files.
+    if ai_memory_hooks::strip_gemini_prompt_expansion(agent_kind, &mut json) {
+        payload = serde_json::to_string(&json)?;
+    }
     if ai_memory_hooks::cap_lifecycle_body_for_client(&mut json, hook_event) {
         payload = serde_json::to_string(&json)?;
     }
     if agent_kind == AgentKind::AntigravityCli
-        && ai_memory_hooks::enrich_antigravity_step_output(
-            &mut json,
-            hook_event,
-            home_dir().as_deref(),
-        )
+        && ai_memory_hooks::enrich_antigravity_step_output(&mut json, hook_event, home.as_deref())
     {
         payload = serde_json::to_string(&json)?;
     }
-    let (policy_cwd, canonical_session_id) = hook_context(&args.agent, &json);
+    // The Codex hook supplies the label from the local index, never from stdin.
+    if agent_kind == AgentKind::Codex
+        && json
+            .as_object_mut()
+            .and_then(|body| body.remove(ai_memory_hooks::session_name::MARKER))
+            .is_some()
+    {
+        payload = serde_json::to_string(&json)?;
+    }
+    let (payload_cwd, canonical_session_id) = hook_context(&args.agent, &json);
+    // Hermes reports its own process cwd on every event, which for a gateway
+    // is wherever the gateway started. The session's working directory is
+    // `terminal.cwd`, which Hermes exports to hooks as `TERMINAL_CWD`, so that
+    // replaces the reported cwd; a gateway's other profiles route by a marker
+    // in their own Hermes home instead. A tool event can still move to
+    // another checkout its own absolute locations prove (below).
+    let payload_cwd = match (agent_kind == AgentKind::Hermes)
+        .then(|| {
+            hermes_terminal_cwd(&runtime_env, hermes_profile.as_deref())
+                .or_else(|| hermes_profile_marker_cwd(&runtime_env, hermes_profile.as_deref()))
+        })
+        .flatten()
+    {
+        Some(cwd) => {
+            if let Some(object) = json.as_object_mut() {
+                object.insert("cwd".into(), cwd.clone().into());
+                payload = serde_json::to_string(&json)?;
+            }
+            Some(cwd)
+        }
+        None => payload_cwd,
+    };
+    let tool_event = is_tool_event(&args.event);
+    // Some harnesses report a cwd other than where the tool ran: a subagent's
+    // parent session (#932), or Hermes' own process cwd while its tools take
+    // a per-call `workdir`/`path` (#1199). A recognized absolute location may
+    // select that checkout, but only when every path proves the same
+    // repository/marker boundary. This must precede capture policy and
+    // server-profile resolution so the destination's privacy and credentials
+    // remain authoritative.
+    let tool_routing_cwd = payload_cwd.as_deref().and_then(|cwd| {
+        tool_event
+            .then(|| tool_location_routing_cwd(agent_kind, &json, cwd))
+            .flatten()
+    });
+    if let Some(cwd) = tool_routing_cwd.as_deref()
+        && let Some(object) = json.as_object_mut()
+    {
+        // `HookEnvelope` deliberately gives the native body cwd precedence
+        // over the query fallback. Stamp the proven destination into that
+        // canonical field too, or a URL-only reroute would be cosmetic.
+        object.insert("cwd".into(), cwd.into());
+        payload = serde_json::to_string(&json)?;
+    }
+    let policy_cwd = tool_routing_cwd.or(payload_cwd);
     let inspection_cwd = policy_cwd.as_deref().map(lexical_capture_cwd);
     let policy = policy_cwd.as_deref().map(capture_policy);
-    let tool_event = is_tool_event(&args.event);
     let decision = policy.as_ref().filter(|_| tool_event).map(|policy| {
-        policy.inspect(
-            AgentKind::from_wire(&args.agent),
-            &json,
-            inspection_cwd.as_deref().unwrap_or(""),
-        )
+        let agent = AgentKind::from_wire(&args.agent);
+        let inspection_cwd = inspection_cwd.as_deref().unwrap_or("");
+        let decision = policy.inspect(agent, &json, inspection_cwd);
+        // Another checkout's `ignore_paths` protect its files from a call
+        // made here too (`cat ../other/secret.env`).
+        if decision.protocol().disposition() == CaptureDisposition::Drop {
+            return decision;
+        }
+        let own_marker = policy_cwd.as_deref().and_then(crate::marker::find_marker);
+        match foreign_capture_decision(agent, &json, inspection_cwd, own_marker.as_deref()) {
+            Some(foreign) => decision.stricter(foreign),
+            None => decision,
+        }
     });
-    let dd = resolve_data_dir(data_dir.as_deref());
+    let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
     // Precedence: an explicit flag (tests, one-off runs) wins; otherwise the
     // persisted per-install mode; otherwise the historical default.
     let capture_mode = args.capture_mode.map_or_else(
@@ -657,18 +2008,40 @@ where
         crate::cli::CaptureModeArg::mode,
     );
     let route = resolve_hook_route(&dd, policy_cwd.as_deref(), || std::env::current_dir().ok());
-    // Marker presence is the opt-in signal under allowlist mode. Resolved from
-    // the same upward walk the policy uses, so opting in needs no new file.
-    let marker_present = policy_cwd
-        .as_deref()
-        .is_some_and(|cwd| crate::marker::find_marker(cwd).is_some());
+    let marker_present = marker_present(policy_cwd.as_deref());
+    let routing_valid = routing_valid(policy_cwd.as_deref());
     let admits_capture = repository_admits_capture(capture_mode, marker_present);
     if args.check_capture {
         let protocol = decision.as_ref().map(|decision| decision.protocol());
+        let scope = policy_cwd.as_deref().map(|cwd| {
+            hook_scope(
+                cwd,
+                args.project_strategy
+                    .and_then(crate::cli::ProjectStrategyArg::baked),
+            )
+        });
+        let scope_resolution = match scope.as_ref() {
+            None => "unavailable",
+            Some(scope) if !scope.is_inspectable() => "unavailable",
+            Some(scope) if scope.is_partial() => "partial",
+            Some(scope) if scope.is_explicit() => "explicit",
+            Some(_) => "server-derived",
+        };
+        let policy_admits_capture = admits_capture
+            && routing_valid
+            && event_admits_capture
+            && !matches!(route, HookRoute::Rejected { .. })
+            && scope_resolution != "partial"
+            && scope_resolution != "unavailable"
+            && protocol.is_none_or(|p| p.disposition() != CaptureDisposition::Drop);
         let mut output = serde_json::json!({
             "capture_mode": capture_mode,
             "marker_present": marker_present,
             "admits_capture": admits_capture && !external_capture,
+            "policy_admits_capture": policy_admits_capture,
+            "event_admits_capture": event_admits_capture,
+            "scope": scope,
+            "scope_resolution": scope_resolution,
             "version": protocol.map_or(1, |protocol| protocol.version()),
             "policy_state": protocol.map_or(PolicyState::Inactive, |protocol| protocol.policy_state()),
             "tool_family": protocol.map_or(ai_memory_hooks::ToolFamily::Unknown, |protocol| protocol.tool_family()),
@@ -684,6 +2057,35 @@ where
         writeln!(stdout, "{output}")?;
         return Ok(());
     }
+    // #2122: a generated plugin that forwards a `server = "<profile>"`
+    // repository to the native hook (instead of dropping it) passes the profile
+    // name it read from the marker as `--expected-profile`. Our own route
+    // resolution must land on exactly that profile; anything else — the install
+    // default, a refusal, or a different profile — means the two marker walks
+    // diverged, so fail closed and emit nothing rather than deliver a routed
+    // repository to the wrong server (the same emit-nothing posture a refused
+    // profile below takes).
+    if let Some(expected_raw) = args.expected_profile.as_deref() {
+        let resolved_as_expected = matches!(
+            &route,
+            HookRoute::Profile(resolved)
+                if crate::server_profiles::ProfileName::parse(expected_raw)
+                    .is_some_and(|expected| expected == resolved.name)
+        );
+        if !resolved_as_expected {
+            eprintln!(
+                "{}",
+                crate::localization::process_diagnostic(&format!(
+                    "ai-memory hook: this repository did not resolve to the expected \
+                     server profile `{expected_raw}`; nothing was captured or injected"
+                ))
+            );
+            // The agent's empty success envelope — never a handoff, never a
+            // capture — exactly as the refused-profile branch below emits.
+            write_success_response(stdout, agent_kind, hook_event)?;
+            return Ok(());
+        }
+    }
     // #992: a marker that selects a server profile which does not resolve
     // emits nothing — not the event, not a handoff fetch, not a backfill.
     // Delivering to the install default instead would hand one team's
@@ -693,11 +2095,14 @@ where
         HookRoute::Profile(resolved) => Some(resolved),
         HookRoute::Rejected { name, reason } => {
             eprintln!(
-                "ai-memory hook warning: this repository's marker selects server profile {}, \
+                "{}",
+                crate::localization::process_diagnostic(&format!(
+                    "ai-memory hook warning: this repository's marker selects server profile {}, \
                  which was refused ({}); the event was dropped",
-                name.as_ref()
-                    .map_or_else(|| "<invalid>".to_owned(), |n| format!("`{n}`")),
-                reason.as_str()
+                    name.as_ref()
+                        .map_or_else(|| "<invalid>".to_owned(), |n| format!("`{n}`")),
+                    reason.as_str()
+                ))
             );
             write_success_response(stdout, agent_kind, hook_event)?;
             return Ok(());
@@ -708,10 +2113,13 @@ where
     // is `None` for UserPromptSubmit, SessionStart/End and Stop, so gating via
     // `CaptureDisposition` alone would still spool prompt text from an
     // opted-out repository while reporting it as excluded.
-    if !admits_capture {
+    if !admits_capture || !routing_valid {
         write_success_response(stdout, agent_kind, hook_event)?;
         return Ok(());
     }
+    // Read before a metadata-only rewrite drops the payload's own fields.
+    let subagent_payload = payload_is_subagent(&json);
+    let native_tool_key = native_tool_ingest_key(agent_kind, hook_event, &json);
     if let Some(decision) = decision {
         match decision.protocol().disposition() {
             CaptureDisposition::Drop => {
@@ -726,30 +2134,141 @@ where
                 );
                 payload = serde_json::to_string(&json)?;
             }
-            CaptureDisposition::Keep
-                if decision.protocol().policy_state() != PolicyState::Inactive =>
-            {
-                if let Some(object) = json.as_object_mut() {
-                    object.insert(
-                        "_ai_memory_capture".into(),
-                        serde_json::to_value(decision.protocol())?,
-                    );
+            CaptureDisposition::Keep => {
+                let claim = decision.protocol().policy_state() != PolicyState::Inactive;
+                let file = (hook_event == HookEvent::PostToolUse)
+                    .then(|| {
+                        inspection_cwd
+                            .as_deref()
+                            .and_then(|cwd| file_path_field(agent_kind, &json, cwd))
+                    })
+                    .flatten();
+                if (claim || file.is_some())
+                    && let Some(object) = json.as_object_mut()
+                {
+                    if claim {
+                        object.insert(
+                            "_ai_memory_capture".into(),
+                            serde_json::to_value(decision.protocol())?,
+                        );
+                    }
+                    if let Some(file) = file {
+                        object.insert(FILE_FIELD_KEY.into(), file);
+                    }
                     payload = serde_json::to_string(&json)?;
                 }
             }
-            CaptureDisposition::Keep => {}
         }
     }
 
-    let qs = cwd_query_suffix(
-        &args.agent,
-        &json,
-        args.project_strategy.and_then(|s| s.baked()),
+    let qs = policy_cwd.as_deref().map_or_else(
+        || {
+            cwd_query_suffix(
+                &args.agent,
+                &json,
+                args.project_strategy.and_then(|s| s.baked()),
+            )
+        },
+        |cwd| marker_query_suffix(cwd, args.project_strategy.and_then(|s| s.baked())),
     );
+    if !external_capture
+        && agent_kind == AgentKind::Codex
+        && hook_event == HookEvent::Stop
+        && json.get("_ai_memory_capture").is_none()
+        && let Some(home) = home.as_deref()
+        && let Some(session_id) = json.get("session_id").and_then(serde_json::Value::as_str)
+        && Some(session_id) == canonical_session_id.as_deref()
+        && let Some(name) = ai_memory_hooks::session_name::codex_marker(
+            &super::agent_plugins::codex_home(home, &|key| runtime_env.var_os(key)),
+            session_id,
+            &spool_policy.sanitize,
+        )
+    {
+        json[ai_memory_hooks::session_name::MARKER] = name;
+        payload = serde_json::to_string(&json)?;
+    }
+    let mut live_batch = None;
+    // Claude Code runs hooks inside subagents too, tagging their events with
+    // `agent_id` while `transcript_path` still names the main session's
+    // transcript (<https://code.claude.com/docs/en/hooks>, "Hooks in
+    // subagents"). The router may drop such an event, so it must not move the
+    // main transcript's cursor: the main conversation's next event reads the
+    // same lines (#2034).
+    let claude_subagent_event = agent_kind == AgentKind::ClaudeCode
+        && json
+            .get("agent_id")
+            .and_then(|value| value.as_str())
+            .is_some_and(|id| !id.trim().is_empty());
+    if matches!(
+        args.event.as_str(),
+        "post-tool-use" | "stop" | "pre-compact" | "session-end"
+    ) && !claude_subagent_event
+    {
+        live_batch = compute_live_calls(
+            agent_kind,
+            &json,
+            canonical_session_id.as_deref(),
+            &runtime_env,
+            home.as_deref(),
+            &dd,
+            &format!(
+                "{}\n{qs}\n{}",
+                profile
+                    .as_ref()
+                    .map_or(args.server_url.as_str(), |p| p.url.as_str()),
+                canonical_session_id.as_deref().unwrap_or_default()
+            ),
+        );
+        if let Some(batch) = &live_batch
+            && !batch.calls.is_empty()
+            && let Some(object) = json.as_object_mut()
+        {
+            object.insert(
+                "_ai_memory_usage_calls".into(),
+                serde_json::to_value(&batch.calls)?,
+            );
+            payload = serde_json::to_string(&json)?;
+        }
+    }
+
+    // Token-usage visibility (docs: token-cost tracking): only at
+    // session-end, which fires once per session — never on the frequent
+    // `stop`/`post-tool-use` path — so the bounded transcript read this
+    // performs (a full linear scan for Claude Code, a bounded tail read for
+    // Codex) never touches the hot path. Spliced the same way
+    // `_ai_memory_capture` is above, so it rides the existing session-end
+    // POST/spool/retry path with no new wire format.
+    if args.event == "session-end"
+        && let Some(usage) =
+            compute_session_usage(agent_kind, &json, canonical_session_id.as_deref())
+        && let Some(object) = json.as_object_mut()
+    {
+        object.insert(
+            "_ai_memory_usage".into(),
+            serde_json::json!({
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "cache_write_tokens": usage.cache_write_tokens,
+                "cache_read_tokens": usage.cache_read_tokens,
+                "model": usage.model,
+            }),
+        );
+        payload = serde_json::to_string(&json)?;
+    }
+
+    // `GET /handoff` claims the newest open baton in whatever project the
+    // server resolves. With no cwd the request names none, and the server
+    // falls back to its default or the caller's last active project, so an
+    // unscoped claim could consume another repository's handoff. Without a
+    // resolved directory the handoff stays open for `memory_handoff_accept`.
+    let handoff_scoped = policy_cwd.is_some();
     let spool = hook_spool::spool_dir(&dd);
-    let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json);
+    let mut incremental_background_drain = false;
+    let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
     let managed_qs = managed_run_query_suffix();
-    let hook_qs = format!("{qs}{session_qs}{managed_qs}");
+    let session_origin_qs = session_origin_query_suffix();
+    let auto_handoff_qs = auto_handoff_query_suffix_with(env_lookup);
+    let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
 
     // Spool THIS event — an instant local write, never the network. The auth
     // mode is decided without a round-trip: an explicit `--auth-token` is
@@ -793,44 +2312,104 @@ where
     // delivery succeeded but whose response was lost — closing the
     // conservative-retry duplication vector. Older servers ignore the param.
     if !external_capture {
-        let ingest_key = uuid::Uuid::new_v4().simple().to_string();
-        let event_url = format!(
-            "{base}/hook?event={}&agent={}{}{}&ingest_key={ingest_key}",
-            args.event, args.agent, hook_qs, capture_qs
-        );
-        let entry =
-            hook_spool::entry_for(event_url, payload.clone(), effective_token, oidc_present)
-                .routed_to(profile_name);
-        if hook_spool::enqueue(&spool, &entry).is_err() {
-            eprintln!(
-                "ai-memory hook warning: failed to spool lifecycle event; capture for this event was skipped"
+        // Antigravity's prompts exist only in its transcript. A Stop's go
+        // ahead of it, so the turn checkpoint it publishes includes them; a
+        // start's follow it. A later turn start spools only its prompts.
+        let mut antigravity_prompts = (agent_kind == AgentKind::AntigravityCli
+            && (antigravity_turn_only
+                || matches!(hook_event, HookEvent::SessionStart | HookEvent::Stop)))
+        .then(|| antigravity_transcript_prompt_events(&dd, home.as_deref(), &json))
+        .flatten();
+        let spool_prompts = |prompts: AntigravityPromptEvents| {
+            let mut spooled = true;
+            for (ingest_key, body) in prompts.events {
+                let url = format!(
+                    "{base}/hook?event=user-prompt&agent={}{hook_qs}&ingest_key={ingest_key}",
+                    args.agent
+                );
+                let entry = hook_spool::entry_for(url, body, effective_token, oidc_present)
+                    .routed_to(profile_name);
+                spooled &=
+                    hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_ok();
+            }
+            // Advance only past prompts that were all spooled; a re-read
+            // repeats the spooled ones under the same ingest keys.
+            if spooled {
+                store_antigravity_transcript_cursor(&prompts.cursor_path, &prompts.cursor);
+            } else {
+                eprintln!(
+                    "{}",
+                    crate::localization::process_diagnostic(
+                        "ai-memory hook warning: failed to spool an Antigravity prompt; it is retried on the next turn"
+                    )
+                );
+            }
+        };
+        if hook_event == HookEvent::Stop
+            && let Some(prompts) = antigravity_prompts.take()
+        {
+            spool_prompts(prompts);
+        }
+        if !antigravity_turn_only {
+            let ingest_key =
+                native_tool_key.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+            let event_url = format!(
+                "{base}/hook?event={}&agent={}{}{}&ingest_key={ingest_key}",
+                args.event, args.agent, hook_qs, capture_qs
             );
+            let entry =
+                hook_spool::entry_for(event_url, payload.clone(), effective_token, oidc_present)
+                    .routed_to(profile_name);
+            if hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_err() {
+                eprintln!(
+                    "{}",
+                    crate::localization::process_diagnostic(
+                        "ai-memory hook warning: failed to spool lifecycle event; capture for this event was skipped"
+                    )
+                );
+            } else if let Some(batch) = live_batch.take() {
+                batch.commit();
+            }
+        }
+        if let Some(prompts) = antigravity_prompts {
+            spool_prompts(prompts);
         }
         // ZCode is intentionally absent here: it has no SessionEnd and fires Stop
         // per turn, so its stored id is cleared by `finalize-session` (or
         // overwritten by the next session-start), never by a hook event.
-        if AgentKind::from_wire(&args.agent) == AgentKind::Devin && args.event == "session-end" {
+        if AgentKind::from_wire(&args.agent) == AgentKind::Devin
+            && args.event == "session-end"
+            && session_id_pin.is_none()
+        {
             clear_session_id(&dd, AgentKind::Devin);
         }
 
         // Mid-session catch-up: per-event hooks only enqueue, so a heavy session
-        // outpaces the boundary-only drain and the spool grows until the next
-        // boundary. On `post-tool-use`, once the backlog crosses the threshold, do a
-        // tightly time-boxed drain (budget == per-event timeout, sub-second) so the
-        // spool stays flat without ever stalling a tool call.
+        // can outpace the boundary-only drain. Once a `post-tool-use` backlog
+        // crosses the threshold, hand it to the same long-budget detached
+        // drainer used at boundaries. A 250 ms inline attempt proved too short
+        // on loaded macOS hosts and could leave every later threshold attempt
+        // timing out too (#1744). Zero kills detached children, so it retains a
+        // tightly bounded in-process pass.
         if should_incremental_drain(
             &args.event,
             hook_spool::spool_len(&spool),
-            incremental_drain_threshold(),
+            incremental_drain_threshold(&runtime_env),
         ) {
-            let _ = hook_spool::drain_exclusive(
-                &spool,
-                &dd,
-                INCREMENTAL_DRAIN_BUDGET,
-                INCREMENTAL_DRAIN_BUDGET,
-                hook_spool::DrainLockWait::NoWait,
-            )
-            .await;
+            if agent_kind == AgentKind::Zero {
+                let budget = Duration::from_millis(250);
+                let _ = hook_spool::drain_exclusive(
+                    &spool,
+                    &dd,
+                    budget,
+                    budget,
+                    hook_spool::DrainLockWait::NoWait,
+                    max_attempts,
+                )
+                .await;
+            } else {
+                incremental_background_drain = true;
+            }
         }
 
         // session-start: if this checkout has never had the one-time boot backfill
@@ -842,12 +2421,15 @@ where
         if args.event == "session-start"
             && let Ok(trigger_cwd) = std::env::current_dir()
             && !super::backfill::sentinel_path(&dd, &trigger_cwd).exists()
+            && let Some(backfill_claim) = super::backfill::claim_inflight(&dd, &trigger_cwd)
         {
             let target = match profile_name {
                 Some(name) => hook_drain_process::BackfillTarget::Profile(name),
                 None => hook_drain_process::BackfillTarget::ServerUrl(base),
             };
-            let _ = hook_drain_process::spawn_backfill(&dd, target);
+            if hook_drain_process::spawn_backfill(&dd, target, backfill_claim.as_str()).is_err() {
+                super::backfill::release_inflight(&dd, &trigger_cwd, &backfill_claim);
+            }
         }
     }
 
@@ -860,6 +2442,7 @@ where
                 &dd,
                 start_drain_budget(),
                 drain_event_timeout(),
+                max_attempts,
             )
             .await;
         }
@@ -868,7 +2451,54 @@ where
         // consume the handoff server-side (the GET is destructive) and then
         // discard the result — silently losing it. Those agents recover the
         // handoff on demand via the MCP `memory_handoff_accept` tool.
-        if agent_kind.session_start_injects_handoff() {
+        // A compaction's SessionStart is not a new session: claiming a
+        // handoff, a recovery snapshot or the brief again would spend the
+        // tight room the compaction left on the startup packet, and would
+        // consume a baton mid-session. A verified agent gets the session
+        // anchor instead; every other one, and an unavailable anchor, gets
+        // the normal empty reply.
+        if is_compaction_session_start(&json) {
+            if injects_compaction_anchor(agent_kind, &json)
+                && let Some(session_id) = canonical_session_id.as_deref()
+            {
+                let client = build_client();
+                let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
+                let url = anchor_url(base, &args.agent, session_id);
+                if let Some(anchor) =
+                    get_handoff(&client, &url, bearer.as_deref(), handoff_timeout())
+                        .await
+                        .filter(|body| body.starts_with(ANCHOR_HEADER))
+                {
+                    let envelope = session_start_handoff_envelope(agent_kind, anchor);
+                    writeln!(stdout, "{envelope}")?;
+                    return Ok(());
+                }
+            }
+        } else if agent_kind.session_start_injects_handoff() && !handoff_scoped {
+            eprintln!(
+                "{}",
+                crate::localization::process_diagnostic(
+                    "ai-memory hook warning: the event named no project directory, so no handoff \
+                 was fetched; recover a pending one with memory_handoff_accept"
+                )
+            );
+        } else if agent_kind.session_start_injects_handoff() && handoff_scoped {
+            if agent_kind == AgentKind::ClaudeCode
+                && let Some(cwd) = policy_cwd.as_deref()
+            {
+                record_project_brief_state(
+                    &project_brief_state_path(
+                        &dd,
+                        &args.agent,
+                        canonical_session_id.as_deref(),
+                        policy_cwd.as_deref(),
+                    ),
+                    &marker_query_suffix_without_briefing(
+                        cwd,
+                        args.project_strategy.and_then(|s| s.baked()),
+                    ),
+                );
+            }
             let client = build_client();
             let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
             let native_session_qs = canonical_session_id.as_deref().map_or_else(
@@ -876,15 +2506,25 @@ where
                 |session_id| format!("&session_id={}", url_encode(session_id)),
             );
             let handoff_url = format!(
-                "{base}/handoff?agent={}{qs}{managed_qs}{native_session_qs}",
+                "{base}/handoff?agent={}{qs}{managed_qs}{native_session_qs}{claim_qs}",
                 args.agent
             );
             if let Some(handoff) =
                 get_handoff(&client, &handoff_url, bearer.as_deref(), handoff_timeout()).await
             {
-                if agent_kind == AgentKind::KiroCli {
-                    // Kiro v2/v3 consume SessionStart stdout verbatim and define
-                    // no wrapper envelope.
+                let (backfill_candidate, handoff) = extract_backfill_marker(&handoff);
+                if let Some(candidate) = &backfill_candidate {
+                    dispatch_backfill_close(
+                        candidate,
+                        &dd,
+                        &args.server_url,
+                        effective_token,
+                        oidc_present,
+                    );
+                }
+                if matches!(agent_kind, AgentKind::KiroCli | AgentKind::IbmBob) {
+                    // Kiro v2/v3 and IBM Bob consume SessionStart stdout
+                    // verbatim and define no wrapper envelope.
                     writeln!(stdout, "{handoff}")?;
                 } else {
                     let envelope = session_start_handoff_envelope(agent_kind, handoff);
@@ -893,6 +2533,88 @@ where
                 return Ok(());
             }
         }
+    }
+
+    // subagent-start: a repository that opted into `[briefing]
+    // inject_on_subagent_start` gives each subagent its project brief, for
+    // agents whose `SubagentStart` hook injects context. A subagent runs
+    // inside its parent's session, so the brief comes from the read-only
+    // `/brief`, never from `/handoff`, whose fetch would claim the parent's
+    // baton; a server that predates `/brief` answers 404 and the subagent
+    // gets the `{}` it always got. Cursor also runs these hook settings, and
+    // its handling of this envelope is unverified, so a Cursor payload gets
+    // nothing.
+    if hook_event == HookEvent::SubagentStart
+        && agent_kind.subagent_start_injects_context()
+        && ai_memory_hooks::agent_from_payload(&json) != Some(AgentKind::Cursor)
+        && let Some(cwd) = policy_cwd.as_deref()
+        && marker_requests_subagent_briefing(cwd)
+    {
+        let client = build_client();
+        let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
+        let brief_url = format!(
+            "{base}/brief?agent={}{}",
+            args.agent,
+            marker_query_suffix_for_subagent_brief(
+                cwd,
+                args.project_strategy.and_then(|s| s.baked())
+            )
+        );
+        if let Some(brief) =
+            get_handoff(&client, &brief_url, bearer.as_deref(), handoff_timeout()).await
+        {
+            writeln!(stdout, "{}", subagent_start_brief_envelope(&brief))?;
+            return Ok(());
+        }
+    }
+
+    // "reload context": a recap of the window the last compaction dropped.
+    // Claude Code and Codex add the UserPromptSubmit envelope to this turn.
+    // Cursor runs Claude Code's settings too; its handling of this envelope
+    // is unverified, so a Cursor payload gets nothing. Drain first so the
+    // latest pre-compact boundary is stored before the recap reads it.
+    if reload_requested
+        && agent_kind.user_prompt_injects_context()
+        && ai_memory_hooks::agent_from_payload(&json) != Some(AgentKind::Cursor)
+        && let Some(session_id) = canonical_session_id.as_deref()
+    {
+        if !external_capture {
+            let _ = hook_spool::drain_exclusive_within_budget(
+                &spool,
+                &dd,
+                start_drain_budget(),
+                drain_event_timeout(),
+                max_attempts,
+            )
+            .await;
+        }
+        let client = build_client();
+        let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
+        let budget = (agent_kind == AgentKind::Codex).then_some(CODEX_RECAP_BUDGET);
+        let url = recap_url(base, &args.agent, session_id, budget);
+        if let Some(recap) = get_handoff(&client, &url, bearer.as_deref(), handoff_timeout()).await
+        {
+            writeln!(stdout, "{}", user_prompt_context_envelope(&recap))?;
+            return Ok(());
+        }
+    }
+    // Grok discards an allowing UserPromptSubmit's output, so the request
+    // waits for the session's next tool result (below).
+    if reload_requested && agent_kind.post_tool_injects_handoff() && !subagent_payload {
+        mark_recap_pending(&recap_pending_path(
+            &dd,
+            &args.agent,
+            canonical_session_id.as_deref(),
+            policy_cwd.as_deref(),
+        ));
+    }
+    if hook_event == HookEvent::SessionEnd && agent_kind.post_tool_injects_handoff() {
+        let _ = fs::remove_file(recap_pending_path(
+            &dd,
+            &args.agent,
+            canonical_session_id.as_deref(),
+            policy_cwd.as_deref(),
+        ));
     }
 
     // user-prompt: agents whose SessionStart stdout is discarded AND whose
@@ -906,6 +2628,7 @@ where
     // canonicalizes both (and the snake/native spellings) to UserPrompt.
     if HookEvent::parse(&args.event) == HookEvent::UserPrompt
         && AgentKind::from_wire(&args.agent).user_prompt_injects_handoff()
+        && handoff_scoped
     {
         let client = build_client();
         let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
@@ -933,6 +2656,19 @@ where
                     policy_cwd.as_deref(),
                 )
             });
+        // The profile digest rides the first prompt the same way, gated on its
+        // own marker because it is on by default rather than an opt-in.
+        let profile_path = profile_digest_marker_path(briefed_marker_path(
+            &dd,
+            &args.agent,
+            canonical_session_id.as_deref(),
+            policy_cwd.as_deref(),
+        ));
+        let profile_qs = if profile_path.is_file() {
+            "&profile_digest=0"
+        } else {
+            ""
+        };
         let handoff_qs = if briefed_path.as_ref().is_some_and(|path| path.is_file()) {
             policy_cwd
                 .as_deref()
@@ -947,7 +2683,7 @@ where
             qs.clone()
         };
         let handoff_url = format!(
-            "{base}/handoff?agent={}{handoff_qs}{managed_qs}{native_session_qs}",
+            "{base}/handoff?agent={}{handoff_qs}{managed_qs}{native_session_qs}{profile_qs}{claim_qs}",
             args.agent
         );
         let handoff =
@@ -960,6 +2696,7 @@ where
         if let Some(path) = briefed_path.as_deref() {
             mark_briefed(path);
         }
+        mark_briefed(&profile_path);
         if let Some(handoff) = handoff {
             writeln!(stdout, "{handoff}")?;
         }
@@ -970,13 +2707,157 @@ where
         return Ok(());
     }
 
+    // user-prompt, Claude Code only: `[routing] brief_on_project_change`
+    // (#2103). A prompt whose marker routes somewhere the session has not
+    // asked about asks `GET /brief` for that project's core brief. The server
+    // owns the opt-in, the "differs from the session's project" test and the
+    // once-per-project record; this side only avoids a request per prompt by
+    // asking when the marker routing changed since the last ask, and only for
+    // a marker-declared project (`project_src=marker`). The envelope is the one
+    // the inbox notice below uses. Cursor runs these hook settings too, so a
+    // Cursor payload gets nothing.
+    if hook_event == HookEvent::UserPrompt
+        && agent_kind == AgentKind::ClaudeCode
+        && ai_memory_hooks::agent_from_payload(&json) != Some(AgentKind::Cursor)
+        && let Some(cwd) = policy_cwd.as_deref()
+        && let Some(session_id) = canonical_session_id.as_deref()
+    {
+        let routing_qs = marker_query_suffix_without_briefing(
+            cwd,
+            args.project_strategy.and_then(|s| s.baked()),
+        );
+        let asked = project_brief_state_path(&dd, &args.agent, Some(session_id), Some(cwd));
+        if routing_qs.contains("&project_src=marker")
+            && !project_brief_state_matches(&asked, &routing_qs)
+        {
+            let client = build_client();
+            let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
+            let brief_url = format!(
+                "{base}/brief?agent={}{routing_qs}&session_id={}&project_change=1",
+                args.agent,
+                url_encode(session_id),
+            );
+            let brief =
+                get_handoff(&client, &brief_url, bearer.as_deref(), handoff_timeout()).await;
+            record_project_brief_state(&asked, &routing_qs);
+            if let Some(brief) = brief {
+                writeln!(stdout, "{}", user_prompt_context_envelope(&brief))?;
+                return Ok(());
+            }
+        }
+    }
+
+    // user-prompt, Claude Code only: a repository that opted into
+    // `[messaging] inbox_notice_on_prompt` (#1942) gets the same count-only
+    // inbox notice a session start appends, on every prompt, deduplicated on
+    // count change. `inbox_only=1` makes the server return only that notice
+    // and skip every claim, write and active-project publish; `handoff=0`,
+    // `recovery=0`, `profile_digest=0` (each sent once: a repeated key is a
+    // 400, see `inbox_notice_query_suffix`) and no `briefing` keep an older server
+    // that ignores the flag to the same body (the baton stays unclaimed,
+    // unlike the kimi path above, which is Claude's baton-delivery
+    // substitute). The response is a count and the inbox's own names, never
+    // message text. Cursor runs these hook settings too; its handling of the
+    // envelope is unverified, so a Cursor payload gets nothing (same guard
+    // as the recap above).
+    if hook_event == HookEvent::UserPrompt
+        && agent_kind == AgentKind::ClaudeCode
+        && ai_memory_hooks::agent_from_payload(&json) != Some(AgentKind::Cursor)
+        && let Some(cwd) = policy_cwd.as_deref()
+        && marker_requests_inbox_notice(cwd)
+    {
+        let client = build_client();
+        let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
+        let native_session_qs = canonical_session_id
+            .as_deref()
+            .map_or_else(String::new, |session_id| {
+                format!("&session_id={}", url_encode(session_id))
+            });
+        let notice_url = format!(
+            "{base}/handoff?agent={}{qs}{native_session_qs}",
+            args.agent,
+            qs = inbox_notice_query_suffix(cwd, args.project_strategy.and_then(|s| s.baked())),
+        );
+        let notice = get_handoff(&client, &notice_url, bearer.as_deref(), handoff_timeout()).await;
+        let shown = inbox_notice_state_path(
+            &dd,
+            &args.agent,
+            canonical_session_id.as_deref(),
+            policy_cwd.as_deref(),
+        );
+        match notice.as_deref() {
+            // Zero agent-visible mail (or a failed fetch — indistinguishable
+            // here, which only ever costs one re-notice after an outage):
+            // clear the dedup state so the next rise notifies again, and say
+            // nothing.
+            None => {
+                let _ = fs::remove_file(&shown);
+            }
+            // Same notice as last time: the count (and the inbox's own
+            // names) have not changed, so the prompt stays quiet.
+            Some(notice) if inbox_notice_already_shown(&shown, notice) => {}
+            Some(notice) => {
+                mark_inbox_notice_shown(&shown, notice);
+                writeln!(stdout, "{}", user_prompt_context_envelope(notice))?;
+                return Ok(());
+            }
+        }
+    }
+
+    // user-prompt: Hermes ignores `on_session_start` stdout, but adds a
+    // `pre_llm_call` JSON `context` to the upcoming turn. Check every primary
+    // prompt so a resumed native session can receive a handoff produced while
+    // another harness was active. Only a genuinely new session asks for the
+    // startup briefing/profile digest; later or resumed prompts request an
+    // already-open handoff only.
+    if hermes_user_prompt && handoff_scoped {
+        let client = build_client();
+        let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
+        let native_session_qs = canonical_session_id
+            .as_deref()
+            .map_or_else(String::new, |session_id| {
+                format!("&session_id={}", url_encode(session_id))
+            });
+        let handoff_qs = if hermes_first_prompt {
+            qs.clone()
+        } else {
+            policy_cwd
+                .as_deref()
+                .map(|cwd| {
+                    marker_query_suffix_without_briefing(
+                        cwd,
+                        args.project_strategy.and_then(|s| s.baked()),
+                    )
+                })
+                .unwrap_or_default()
+        };
+        let profile_qs = if hermes_first_prompt {
+            ""
+        } else {
+            "&profile_digest=0"
+        };
+        let handoff_url = format!(
+            "{base}/handoff?agent={}{handoff_qs}{managed_qs}{native_session_qs}{profile_qs}{claim_qs}",
+            args.agent
+        );
+        if let Some(handoff) =
+            get_handoff(&client, &handoff_url, bearer.as_deref(), handoff_timeout()).await
+        {
+            writeln!(stdout, "{}", hermes_prompt_context_envelope(handoff))?;
+            return Ok(());
+        }
+    }
+
     // post-tool-use: Grok shows hookSpecificOutput.additionalContext to the
     // model after the tool result. SessionStart and UserPromptSubmit stdout
     // are discarded, so this is the event that can carry a handoff without
     // burning it. One fetch per session. A session that never calls a tool
     // leaves the handoff open for memory_handoff_accept.
+    // The same event carries a "reload context" recap the session's prompt
+    // asked for, once, after any handoff.
     if HookEvent::parse(&args.event) == HookEvent::PostToolUse
         && AgentKind::from_wire(&args.agent).post_tool_injects_handoff()
+        && !subagent_payload
     {
         let shown = handoff_shown_path(
             &dd,
@@ -984,26 +2865,57 @@ where
             canonical_session_id.as_deref(),
             policy_cwd.as_deref(),
         );
-        if !shown.is_file() && !payload_is_subagent(&json) {
+        let recap_pending = recap_pending_path(
+            &dd,
+            &args.agent,
+            canonical_session_id.as_deref(),
+            policy_cwd.as_deref(),
+        );
+        let wants_handoff = handoff_scoped && !shown.is_file();
+        let wants_recap = canonical_session_id.is_some() && recap_pending_is_fresh(&recap_pending);
+        if wants_handoff || wants_recap {
             let client = build_client();
             let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
-            let native_session_qs = canonical_session_id
-                .as_deref()
-                .map_or_else(String::new, |session_id| {
-                    format!("&session_id={}", url_encode(session_id))
-                });
-            let handoff_url = format!(
-                "{base}/handoff?agent={}{qs}{managed_qs}{native_session_qs}",
-                args.agent
-            );
-            let handoff =
-                get_handoff(&client, &handoff_url, bearer.as_deref(), handoff_timeout()).await;
-            // Only a real body consumes this session's one chance. An empty
-            // or failed claim must retry on the next parent tool; a child
-            // session that errors must not burn the baton for the parent.
-            if let Some(handoff) = handoff {
-                mark_briefed(&shown);
-                let envelope = grok_post_tool_handoff_envelope(&handoff);
+            let mut parts = Vec::new();
+            if wants_handoff {
+                let native_session_qs = canonical_session_id
+                    .as_deref()
+                    .map_or_else(String::new, |session_id| {
+                        format!("&session_id={}", url_encode(session_id))
+                    });
+                let handoff_url = format!(
+                    "{base}/handoff?agent={}{qs}{managed_qs}{native_session_qs}{claim_qs}",
+                    args.agent
+                );
+                // Only a real body consumes this session's one chance. An empty
+                // or failed claim must retry on the next parent tool; a child
+                // session that errors must not burn the baton for the parent.
+                if let Some(handoff) =
+                    get_handoff(&client, &handoff_url, bearer.as_deref(), handoff_timeout()).await
+                {
+                    mark_briefed(&shown);
+                    parts.push(handoff);
+                }
+            }
+            // With no handoff the server's default budget already fits.
+            let recap_budget = match parts.first() {
+                Some(handoff) => grok_recap_room(handoff.chars().count()).map(Some),
+                None => Some(None),
+            };
+            if wants_recap
+                && let Some(session_id) = canonical_session_id.as_deref()
+                && let Some(budget) = recap_budget
+            {
+                let url = recap_url(base, &args.agent, session_id, budget);
+                if let Some(recap) =
+                    get_handoff(&client, &url, bearer.as_deref(), handoff_timeout()).await
+                {
+                    let _ = fs::remove_file(&recap_pending);
+                    parts.push(recap);
+                }
+            }
+            if !parts.is_empty() {
+                let envelope = grok_post_tool_handoff_envelope(&parts.join("\n\n"));
                 writeln!(stdout, "{envelope}")?;
                 return Ok(());
             }
@@ -1014,8 +2926,12 @@ where
     // to flush the shared spool. `session-end` remains the primary close path,
     // but `stop` and `pre-compact` also trigger the helper so delivery does not
     // rely on the single hook most likely to be cancelled during agent shutdown.
-    if !external_capture
-        && should_spawn_background_drainer(&args.event)
+    if !external_capture && session_end_drains_in_process(agent_kind, &args.event) {
+        drain_session_end_in_process(&spool, &dd, max_attempts).await;
+    } else if !external_capture
+        && (incremental_background_drain
+            || should_spawn_background_drainer(&args.event)
+            || json.get("_ai_memory_usage_calls").is_some())
         && let Err(err) = after_background_drain_event_enqueue(
             &dd,
             // The install's own token, resolved the same way an install-default
@@ -1030,7 +2946,10 @@ where
         )
     {
         eprintln!(
-            "ai-memory hook warning: failed to start background spool drainer; event remains queued: {err}"
+            "{}",
+            crate::localization::process_diagnostic(&format!(
+                "ai-memory hook warning: failed to start background spool drainer; event remains queued: {err}"
+            ))
         );
     }
 
@@ -1042,60 +2961,429 @@ fn parse_hook_payload(mut payload: String) -> serde_json::Result<(String, serde_
     if payload.starts_with('\u{feff}') {
         payload.drain(..'\u{feff}'.len_utf8());
     }
-    let json = serde_json::from_str(&payload)?;
-    Ok((payload, json))
+    match serde_json::from_str(&payload) {
+        Ok(json) => Ok((payload, json)),
+        // The repaired text becomes the spooled body: the server parses it
+        // with `serde_json` too and would reject the original.
+        Err(error) => {
+            let repaired =
+                ai_memory_hooks::replace_lone_surrogate_escapes(&payload).ok_or(error)?;
+            let json = serde_json::from_str(&repaired)?;
+            Ok((repaired, json))
+        }
+    }
 }
 
 fn hook_context(agent: &str, raw: &serde_json::Value) -> (Option<String>, Option<String>) {
-    let (cwd, session_id) = canonical_context(raw);
-    if cwd.is_some() {
-        return (cwd, session_id);
-    }
-    if AgentKind::from_wire(agent) == AgentKind::Devin {
-        (
-            resolve_cwd_with_fallbacks(raw, env_lookup, || std::env::current_dir().ok()),
-            session_id,
-        )
+    let (_, session_id) = canonical_context(raw);
+    let cwd = resolve_hook_cwd_with(agent, raw, env_lookup, || std::env::current_dir().ok());
+    (cwd, session_id)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileRouteAnchor {
+    marker: Option<PathBuf>,
+    repository: Option<PathBuf>,
+}
+
+/// Find the existing directory that can establish routing for a file target.
+/// New files may name one or more not-yet-created parent directories.
+fn existing_target_dir(path: &Path) -> Option<PathBuf> {
+    let mut candidate = if path.is_dir() {
+        path.to_path_buf()
     } else {
-        (
-            extract_cwd(raw).filter(|cwd| !cwd.trim().is_empty()),
-            session_id,
+        path.parent()?.to_path_buf()
+    };
+    loop {
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+        candidate = candidate.parent()?.to_path_buf();
+    }
+}
+
+fn file_route_anchor(cwd: &Path) -> FileRouteAnchor {
+    let cwd_text = cwd.to_string_lossy();
+    FileRouteAnchor {
+        marker: crate::marker::find_marker(&cwd_text),
+        repository: ai_memory_consolidate::discover_main_repo_root(cwd).ok(),
+    }
+}
+
+/// Pick a destination cwd only when a tool call's absolute location (file
+/// targets, a search directory, a shell `workdir`) proves a single
+/// repository/marker boundary different from the payload cwd, and the payload
+/// cwd's own capture policy would keep the event.
+///
+/// The second condition keeps a reroute from escaping the source's
+/// `ignore_paths`: patterns may name paths outside the source checkout
+/// (`~/vault/**`, an absolute path), and a shell command's arguments may name
+/// source files while its `workdir` points elsewhere. Without a reroute the
+/// event stays with the payload cwd, whose policy then drops it exactly as it
+/// would have before any rerouting existed.
+pub(crate) fn tool_location_routing_cwd(
+    agent: AgentKind,
+    raw: &serde_json::Value,
+    payload_cwd: &str,
+) -> Option<String> {
+    let paths = absolute_tool_location_paths(agent, raw, payload_cwd)?;
+    let source_dir = existing_target_dir(Path::new(payload_cwd))?;
+    let source_anchor = file_route_anchor(&source_dir);
+    let mut selected: Option<(FileRouteAnchor, PathBuf)> = None;
+    for path in paths {
+        let dir = existing_target_dir(Path::new(&path))?;
+        let anchor = file_route_anchor(&dir);
+        // An arbitrary absolute path is not a project and must not mint a new
+        // scope merely because a file tool happened to inspect it.
+        if anchor.marker.is_none() && anchor.repository.is_none() {
+            return None;
+        }
+        match &selected {
+            Some((expected, _)) if *expected != anchor => return None,
+            Some(_) => {}
+            None => selected = Some((anchor, dir)),
+        }
+    }
+    let (target_anchor, dir) = selected?;
+    if target_anchor == source_anchor {
+        return None;
+    }
+    let source_keeps = capture_policy(payload_cwd)
+        .inspect(agent, raw, &lexical_capture_cwd(payload_cwd))
+        .protocol()
+        .disposition()
+        == CaptureDisposition::Keep;
+    source_keeps.then(|| dir.to_string_lossy().into_owned())
+}
+
+/// How many markers other than the event's own one tool call may make
+/// [`foreign_capture_decision`] apply.
+const MAX_FOREIGN_MARKERS: usize = 16;
+/// How many directories, and directory entries read, following the glob
+/// syntax of one tool call's locations may cost, and how long: a hook has
+/// about 200 ms in all.
+const MAX_GLOB_DIRECTORIES: usize = 256;
+const MAX_GLOB_ENTRIES: usize = 32_768;
+const MAX_GLOB_TIME: Duration = Duration::from_millis(50);
+/// How many filesystem probes looking up the markers of one call's locations
+/// may cost; each directory's marker is found once ([`MarkerMemo`]), so only
+/// a tree built to be deep and wide reaches it.
+///
+/// [`MarkerMemo`]: crate::marker::MarkerMemo
+const MAX_LOOKUP_PROBES: usize = 16_384;
+
+/// The stricter decision of every other marker that governs a location the
+/// tool call names: a file-tool target, or a path a shell argument spells,
+/// resolved from the event's `cwd`. A checkout's `ignore_paths` must hold
+/// when the call is made from another checkout or an unmarked directory
+/// (`cat ../a/secret.env`), so each such marker's policy inspects the call
+/// as the event's own does. `None` when no other marker governs one.
+///
+/// Markers are found by the same lexical walk as the event's (no
+/// canonicalization), from the nearest existing directory of each location,
+/// with each directory's answer remembered for every lookup that passes it
+/// ([`MarkerMemo`]), so a deep tree costs one probe per directory. A location
+/// with glob syntax ([`glob_walk`]) is looked up from its literal root first,
+/// and, when that root lies outside the event's own checkout, every directory the
+/// glob could pass through below the root is checked for a marker of its
+/// own: each glob segment lists the child directories (never following a
+/// symlink), and a `**` lists the whole subtree except the own checkout's. A
+/// glob rooted inside the event's own checkout is not walked, so a monorepo's
+/// `packages/*/x` costs nothing; a checkout nested inside the event's own is
+/// not reached through one. The own checkout is the nearest `.git` root of
+/// the cwd unless that is the filesystem root or lies at or above the home
+/// directory ([`own_checkout`]).
+///
+/// The walk and the lookups share one budget of time, directories, entries
+/// and probes. Locations outside the own checkout come first: there a call
+/// naming more locations or markers than the bounds, a walk or lookup past
+/// the budget, glob syntax the walk cannot follow, or locations that cannot
+/// be read is unprovable and gets the fail-closed decision of an invalid
+/// policy. Inside the own checkout the own policy governs, so running out of
+/// budget there ends the lookup without failing closed.
+///
+/// [`MarkerMemo`]: crate::marker::MarkerMemo
+pub(crate) fn foreign_capture_decision(
+    agent: AgentKind,
+    raw: &serde_json::Value,
+    inspection_cwd: &str,
+    own_marker: Option<&Path>,
+) -> Option<CaptureDecision> {
+    foreign_decision_within(
+        agent,
+        raw,
+        inspection_cwd,
+        own_marker,
+        home_dir().as_deref(),
+        || GlobBudget::new(MAX_GLOB_TIME),
+    )
+}
+
+/// [`foreign_capture_decision`] with the home directory and the budget given;
+/// the budget is made once the event's own lookups are done.
+fn foreign_decision_within(
+    agent: AgentKind,
+    raw: &serde_json::Value,
+    inspection_cwd: &str,
+    own_marker: Option<&Path>,
+    home: Option<&Path>,
+    budget: impl FnOnce() -> GlobBudget,
+) -> Option<CaptureDecision> {
+    let unprovable = || {
+        Some(
+            CapturePolicy::resolve(CaptureSource::Invalid, inspection_cwd, None).inspect(
+                agent,
+                raw,
+                inspection_cwd,
+            ),
         )
+    };
+    let Some(locations) =
+        capture_lookup_locations(agent, raw, inspection_cwd, home.and_then(Path::to_str))
+    else {
+        return unprovable();
+    };
+    let mut markers: Vec<PathBuf> = Vec::new();
+    let mut memo = crate::marker::MarkerMemo::with_home(home);
+    // The event's own lookups already paid for these, outside the budget; a
+    // location below the cwd then stops at it.
+    let cwd = Path::new(inspection_cwd);
+    let checkout = memo
+        .checkout_root(cwd, &mut || Some(()))
+        .flatten()
+        .filter(|root| own_checkout(root, home));
+    memo.remember(cwd, own_marker);
+    if cwd.is_dir() {
+        memo.note_directory(cwd);
     }
+    let mut walk = budget();
+    // Locations outside the own checkout first: there another checkout's
+    // policy may apply, so running out of budget there is unprovable, and a
+    // long list inside the checkout must not spend it first. Inside it the
+    // own policy governs, as for a glob rooted there; a marker nested in it
+    // is found while the budget lasts, the shallowest locations first.
+    let (outside, mut inside): (Vec<LookupLocation>, Vec<LookupLocation>) =
+        locations.into_iter().partition(|location| {
+            checkout
+                .as_deref()
+                .is_none_or(|checkout| !Path::new(&location.path).starts_with(checkout))
+        });
+    inside.sort_by_key(|location| Path::new(&location.path).components().count());
+    let inside_from = outside.len();
+    for (index, location) in outside.into_iter().chain(inside).enumerate() {
+        // Past a bound, a location inside the own checkout ends the lookup;
+        // one outside it is unprovable.
+        let exhausted = || {
+            if index >= inside_from {
+                None
+            } else {
+                Some(unprovable())
+            }
+        };
+        let (lookup, steps) = match location.walk() {
+            GlobWalk::Literal => (location.path, None),
+            GlobWalk::Unprovable => return unprovable(),
+            GlobWalk::Walk { root, steps } => (root, Some(steps)),
+        };
+        // The literal root's marker first: a few probes, before a directory
+        // listing that may spend the rest of the time budget on its own.
+        let Some(dir) = memo.existing_dir(Path::new(&lookup), &mut || walk.probe()) else {
+            match exhausted() {
+                Some(decision) => return decision,
+                None => break,
+            }
+        };
+        let marker = match dir {
+            Some(dir) => {
+                let Some(marker) = memo.find_marker(&dir, &mut || walk.probe()) else {
+                    match exhausted() {
+                        Some(decision) => return decision,
+                        None => break,
+                    }
+                };
+                marker
+            }
+            None => None,
+        };
+        let below = match steps {
+            Some(steps) => {
+                let Some(found) =
+                    walk.markers_below(Path::new(&lookup), &steps, checkout.as_deref())
+                else {
+                    return unprovable();
+                };
+                found
+            }
+            None => Vec::new(),
+        };
+        for marker in marker.into_iter().chain(below) {
+            if Some(marker.as_path()) == own_marker || markers.contains(&marker) {
+                continue;
+            }
+            if markers.len() == MAX_FOREIGN_MARKERS {
+                return unprovable();
+            }
+            markers.push(marker);
+        }
+    }
+    markers
+        .iter()
+        .map(|marker| {
+            marker_capture_policy(marker, inspection_cwd).inspect(agent, raw, inspection_cwd)
+        })
+        .reduce(CaptureDecision::stricter)
 }
 
-/// Where one event is delivered (#992).
-#[derive(Debug)]
-enum HookRoute {
-    /// No marker selects a server: the install-time `--server-url`, exactly
-    /// as before profiles existed.
-    InstallDefault,
-    /// The marker's profile resolved; its URL and token replace the install's.
-    Profile(ResolvedServer),
-    /// The marker selects a profile that did not resolve. Nothing is emitted.
-    Rejected {
-        /// The selected name, when it is a valid one (safe to print).
-        name: Option<ProfileName>,
-        reason: Rejection,
-    },
+/// Whether a checkout root counts as the event's own for the rules that a
+/// glob rooted inside it is not walked and that its locations come last:
+/// not the filesystem root, and not at or above the home directory (a
+/// dotfiles repository in `$HOME` would otherwise make every other checkout
+/// under it "own"). It still counts as a checkout for marker lookups.
+fn own_checkout(root: &Path, home: Option<&Path>) -> bool {
+    let home = home.map(crate::marker::absolute_normalized);
+    root.parent().is_some() && !home.is_some_and(|home| home.starts_with(root))
 }
 
-impl HookRoute {
-    fn profile_name(&self) -> Option<&ProfileName> {
-        match self {
-            Self::InstallDefault => None,
-            Self::Profile(resolved) => Some(&resolved.name),
-            Self::Rejected { name, .. } => name.as_ref(),
+/// What following one call's glob locations and looking up their markers
+/// has cost so far.
+struct GlobBudget {
+    directories: usize,
+    entries: usize,
+    probes: usize,
+    /// Time spent since the walk started; injectable so a test can stand in
+    /// for a slow filesystem.
+    elapsed: Box<dyn FnMut() -> Duration>,
+    limit: Duration,
+}
+
+impl GlobBudget {
+    fn new(limit: Duration) -> Self {
+        let started = std::time::Instant::now();
+        Self::with_clock(limit, Box::new(move || started.elapsed()))
+    }
+
+    fn with_clock(limit: Duration, elapsed: Box<dyn FnMut() -> Duration>) -> Self {
+        Self {
+            directories: 0,
+            entries: 0,
+            probes: 0,
+            elapsed,
+            limit,
         }
     }
 
-    /// Label for `--check-capture`. Never a URL, path, or token.
-    fn resolution(&self) -> &'static str {
-        match self {
-            Self::InstallDefault => "install-default",
-            Self::Profile(_) => "marker",
-            Self::Rejected { reason, .. } => reason.as_str(),
+    /// Counts one more filesystem probe of the marker lookup; `None` past
+    /// [`MAX_LOOKUP_PROBES`] or the time budget the walk shares.
+    fn probe(&mut self) -> Option<()> {
+        self.probes += 1;
+        (self.probes <= MAX_LOOKUP_PROBES && (self.elapsed)() <= self.limit).then_some(())
+    }
+
+    /// Counts one more directory the glob reaches; `None` past the bound.
+    fn reach(&mut self) -> Option<()> {
+        self.directories += 1;
+        (self.directories <= MAX_GLOB_DIRECTORIES).then_some(())
+    }
+
+    /// The marker files of every directory `steps` can reach below `root`,
+    /// `root` itself excluded (its lookup is the caller's). Nothing when
+    /// `root` lies inside the event's own `checkout`, and a `**` lists
+    /// nothing inside it. `None` past the bounds.
+    /// A step that reaches no directory ends the walk: the glob then matches
+    /// nothing there.
+    fn markers_below(
+        &mut self,
+        root: &Path,
+        steps: &[GlobStep],
+        checkout: Option<&Path>,
+    ) -> Option<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        if checkout.is_some_and(|checkout| root.starts_with(checkout)) {
+            return Some(found);
         }
+        let mut current = vec![root.to_path_buf()];
+        for step in steps {
+            let mut next = Vec::new();
+            for dir in &current {
+                match step {
+                    GlobStep::Named(name) => {
+                        let child = dir.join(name);
+                        if child.is_dir() {
+                            next.push(child);
+                        }
+                    }
+                    GlobStep::Matching(segment) => {
+                        next.extend(self.child_directories(dir)?.into_iter().filter(|child| {
+                            child.file_name().is_some_and(|name| {
+                                glob_segment_matches(segment, &name.to_string_lossy())
+                            })
+                        }))
+                    }
+                    GlobStep::Any => next.extend(self.child_directories(dir)?),
+                    GlobStep::AnyDepth => {
+                        if checkout.is_some_and(|checkout| dir.starts_with(checkout)) {
+                            continue;
+                        }
+                        // Counted as listed: a deep tree must not cost a
+                        // full listing before the bound applies. The own
+                        // checkout's subtree is skipped, as a glob rooted
+                        // in it is.
+                        let outside = |path: &PathBuf| {
+                            checkout.is_none_or(|checkout| !path.starts_with(checkout))
+                        };
+                        let mut pending: Vec<PathBuf> = self
+                            .child_directories(dir)?
+                            .into_iter()
+                            .filter(outside)
+                            .collect();
+                        while let Some(below) = pending.pop() {
+                            self.reach()?;
+                            pending.extend(
+                                self.child_directories(&below)?.into_iter().filter(outside),
+                            );
+                            next.push(below);
+                        }
+                    }
+                }
+            }
+            for dir in &next {
+                if !matches!(step, GlobStep::AnyDepth) {
+                    self.reach()?;
+                }
+                let marker = dir.join(ai_memory_core::repository_identity::MARKER_FILENAME);
+                if marker.is_file() {
+                    found.push(marker);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            current = next;
+        }
+        Some(found)
+    }
+
+    /// The child directories of `dir`, symlinks left out. An unreadable
+    /// directory has none the glob could match either.
+    fn child_directories(&mut self, dir: &Path) -> Option<Vec<PathBuf>> {
+        if (self.elapsed)() > self.limit {
+            return None;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Some(Vec::new());
+        };
+        let mut children = Vec::new();
+        for entry in entries {
+            self.entries += 1;
+            if self.entries > MAX_GLOB_ENTRIES {
+                return None;
+            }
+            let Ok(entry) = entry else { continue };
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                children.push(entry.path());
+            }
+        }
+        Some(children)
     }
 }
 
@@ -1114,25 +3402,76 @@ fn resolve_hook_route(
     let cwd = policy_cwd
         .map(str::to_owned)
         .or_else(|| process_cwd().map(|dir| dir.to_string_lossy().into_owned()));
-    let Some(selection) = cwd
-        .as_deref()
-        .and_then(|cwd| crate::marker::find_server_selection(cwd, home.as_deref()))
-    else {
-        return HookRoute::InstallDefault;
-    };
-    let Some(raw_name) = selection.name else {
-        return HookRoute::Rejected {
-            name: None,
-            reason: Rejection::UnreadableMarker,
-        };
-    };
-    match server_profiles::resolve(data_dir, &raw_name, &selection.marker_dir, home.as_deref()) {
-        Ok(resolved) => HookRoute::Profile(resolved),
-        Err(reason) => HookRoute::Rejected {
-            name: ProfileName::parse(&raw_name),
-            reason,
-        },
+    cwd.as_deref().map_or(HookRoute::InstallDefault, |cwd| {
+        server_profiles::route_for_cwd(data_dir, cwd, home.as_deref())
+    })
+}
+
+/// Whether the live hook would deliver events from `destination` to the same
+/// server as events from `source`, resolving each like [`resolve_hook_route`].
+/// A refused selection on either side delivers nowhere, so it never matches.
+/// A transcript import posts everything to one endpoint, so an event the hook
+/// would send elsewhere must not ride along.
+pub(crate) fn delivers_to_same_server(data_dir: &Path, source: &str, destination: &str) -> bool {
+    match (
+        resolve_hook_route(data_dir, Some(source), || None),
+        resolve_hook_route(data_dir, Some(destination), || None),
+    ) {
+        (HookRoute::InstallDefault, HookRoute::InstallDefault) => true,
+        (HookRoute::Profile(source), HookRoute::Profile(destination)) => source == destination,
+        _ => false,
     }
+}
+
+/// Whether the live hook would file events from `destination` under the same
+/// project as events from `source`. Both must send the same routing hints
+/// ([`hook_scope`]). When those hints name no project or identity, the server
+/// derives one from the cwd itself. Under the default `basename` strategy it
+/// names the project after the cwd's own folder, and a cwd below a project
+/// anchored at its repository root (one first seen at that root) joins that
+/// project: the two agree in the same directory, or when `source` is the
+/// root of the repository and marker boundary `destination` lies in. Two
+/// subdirectories of one repository are two projects. Under `repo-root` it
+/// matches the cwd to the project that owns the enclosing repository: the
+/// two then agree inside one repository and marker boundary, or, outside any
+/// repository, in the same directory.
+/// A transcript import posts every event under one project, so an event the
+/// hook would file under another project must not ride along.
+pub(crate) fn routes_to_same_project(source: &str, destination: &str) -> bool {
+    routes_to_same_project_with(source, destination, |cwd| hook_scope(cwd, None))
+}
+
+fn routes_to_same_project_with(
+    source: &str,
+    destination: &str,
+    scope_of: impl Fn(&str) -> HookScope,
+) -> bool {
+    let scope = scope_of(source);
+    if scope != scope_of(destination) {
+        return false;
+    }
+    if scope.names_the_project() {
+        return true;
+    }
+    let (source_dir, destination_dir) = (
+        lexical_capture_cwd(source),
+        lexical_capture_cwd(destination),
+    );
+    if source_dir == destination_dir {
+        return true;
+    }
+    let anchor = |cwd: &str| existing_target_dir(Path::new(cwd)).map(|dir| file_route_anchor(&dir));
+    let same_repository = || match (anchor(source), anchor(destination)) {
+        (Some(source), Some(destination)) => source.repository.is_some() && source == destination,
+        _ => false,
+    };
+    if scope.derives_from_repo_root() {
+        return same_repository();
+    }
+    let source_dir = Path::new(&source_dir);
+    Path::new(&destination_dir).starts_with(source_dir)
+        && crate::marker::checkout_root(source_dir).as_deref() == Some(source_dir)
+        && same_repository()
 }
 
 /// Normalize the raw hook `cwd` into the base `policy.inspect` joins a tool
@@ -1152,11 +3491,42 @@ fn resolve_hook_route(
 /// including for a candidate file that doesn't exist on disk (canonicalize
 /// would `Err` on that and silently fall back to the raw, un-normalized
 /// cwd).
-fn lexical_capture_cwd(cwd: &str) -> String {
+pub(crate) fn lexical_capture_cwd(cwd: &str) -> String {
     crate::marker::absolute_normalized(Path::new(cwd))
         .into_os_string()
         .into_string()
         .unwrap_or_else(|_| cwd.to_owned())
+}
+
+/// The `_ai_memory_file` field for a kept file-tool PostToolUse (#1843): the
+/// one file the call names, relative to the checkout root of `cwd` (the
+/// lexical inspection cwd) and `/`-separated, or why the client has none.
+/// `None` when the call names no single file. Lexical like the capture
+/// policy, so a symlinked cwd is not resolved; relative to the checkout root
+/// rather than the marker, so two worktrees produce the same key.
+fn file_path_field(
+    agent: AgentKind,
+    raw: &serde_json::Value,
+    cwd: &str,
+) -> Option<serde_json::Value> {
+    let FileTarget::One(path) = file_target(agent, raw)? else {
+        return None;
+    };
+    let cwd = Path::new(cwd);
+    let Some(root) = crate::marker::checkout_root(cwd) else {
+        return Some(file_field(Err(FileSkip::NoCheckout)));
+    };
+    let absolute = crate::marker::absolute_normalized(&cwd.join(path));
+    let Ok(relative) = absolute.strip_prefix(&root) else {
+        return Some(file_field(Err(FileSkip::OutsideCheckout)));
+    };
+    let key = relative
+        .components()
+        .map(|component| component.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()
+        .map(|segments| segments.join("/"))
+        .filter(|key| ai_memory_core::valid_file_path_key(key));
+    Some(file_field(key.as_deref().ok_or(FileSkip::Refused)))
 }
 
 /// File under the data dir holding the per-install capture mode (#446).
@@ -1169,6 +3539,27 @@ fn lexical_capture_cwd(cwd: &str) -> String {
 /// path could forget.
 pub(crate) const CAPTURE_MODE_FILE: &str = "capture-mode";
 
+/// Marker presence is the opt-in signal under allowlist mode. Resolved from
+/// the same upward walk the policy uses, so opting in needs no new file.
+fn marker_present(cwd: Option<&str>) -> bool {
+    cwd.is_some_and(|cwd| crate::marker::find_marker(cwd).is_some())
+}
+
+/// An unreadable routing marker emits nothing rather than guess a scope.
+fn routing_valid(cwd: Option<&str>) -> bool {
+    cwd.is_none_or(|cwd| crate::marker::routing_selection(cwd).is_ok())
+}
+
+/// The hook's repository admission gate (#446) for a transcript import from
+/// the checkout at `cwd`: this install's persisted capture mode, the marker
+/// opt-in, and a readable routing marker. `backfill` and the `ai-memory run`
+/// ledger import nothing — prompts included — from a checkout the live hook
+/// would emit nothing for.
+pub(crate) fn checkout_admits_capture(data_dir: &Path, cwd: &str) -> bool {
+    repository_admits_capture(persisted_capture_mode(data_dir), marker_present(Some(cwd)))
+        && routing_valid(Some(cwd))
+}
+
 /// Read the persisted capture mode. Anything unreadable, absent, or
 /// unrecognised means the historical default: this file can only ever tighten
 /// capture, never silently loosen it below what the operator already had.
@@ -1179,6 +3570,14 @@ fn persisted_capture_mode(data_dir: &Path) -> CaptureMode {
     }
 }
 
+/// Whether this install's capture mode admits a checkout at `cwd`: the same
+/// gate a live hook applies, for callers that replay events outside a hook
+/// (`finalize-session`).
+pub(crate) fn admits_capture_at(data_dir: &Path, cwd: &Path) -> bool {
+    let marker_present = crate::marker::find_marker(&cwd.to_string_lossy()).is_some();
+    repository_admits_capture(persisted_capture_mode(data_dir), marker_present)
+}
+
 fn is_tool_event(event: &str) -> bool {
     matches!(
         event.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
@@ -1186,18 +3585,19 @@ fn is_tool_event(event: &str) -> bool {
     )
 }
 
-/// Resolve the data dir cheaply, without loading the full config (the hook
-/// fast-path skips config for latency). Mirrors `config.rs`: explicit
-/// `--data-dir`, else `AI_MEMORY_DATA_DIR`, else the platform local-data dir.
+/// Resolve the data dir for tests that exercise the hook implementation
+/// directly: explicit `--data-dir`, then the captured runtime environment, then
+/// the platform local-data directory.
+#[cfg(test)]
 fn resolve_data_dir(data_dir: Option<&Path>) -> PathBuf {
+    resolve_data_dir_with(data_dir, &RuntimeEnv::from_process())
+}
+
+fn resolve_data_dir_with(data_dir: Option<&Path>, runtime_env: &RuntimeEnv) -> PathBuf {
     let dir = data_dir
         .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("AI_MEMORY_DATA_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| {
-            dirs::data_local_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("ai-memory")
-        });
+        .or_else(|| runtime_env.data_dir().map(Path::to_path_buf))
+        .unwrap_or_else(crate::config::default_data_dir);
     // Recover already-installed hooks that baked a safe verbatim data-dir form.
     match dir.to_str() {
         Some(s) if s.starts_with(r"\\?\") => {
@@ -1210,6 +3610,63 @@ fn resolve_data_dir(data_dir: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_handoff_env_forwards_only_an_explicit_opt_out() {
+        let lookup = |value: Option<&'static str>| {
+            move |name: &str| {
+                (name == AUTO_HANDOFF_ENV)
+                    .then_some(value)
+                    .flatten()
+                    .map(str::to_owned)
+            }
+        };
+        for off in ["off", "0", "false", "NO", " Off "] {
+            assert_eq!(
+                auto_handoff_query_suffix_with(lookup(Some(off))),
+                "&auto_handoff=0",
+                "{off}"
+            );
+        }
+        for keep in [None, Some(""), Some("on"), Some("1"), Some("maybe")] {
+            assert_eq!(auto_handoff_query_suffix_with(lookup(keep)), "", "{keep:?}");
+        }
+    }
+
+    #[test]
+    fn session_origin_env_forwards_only_the_recognised_token() {
+        let lookup = |value: Option<&'static str>| {
+            move |name: &str| {
+                (name == SESSION_ORIGIN_ENV)
+                    .then_some(value)
+                    .flatten()
+                    .map(str::to_owned)
+            }
+        };
+        assert_eq!(
+            session_origin_query_suffix_with(lookup(Some("automation"))),
+            "&session_origin=automation",
+        );
+        assert_eq!(
+            session_origin_query_suffix_with(lookup(Some(" automation "))),
+            "&session_origin=automation",
+        );
+        // An unknown or absent origin forwards nothing, so the server sees an
+        // ordinary interactive session (#2180).
+        for none in [
+            None,
+            Some(""),
+            Some("auto"),
+            Some("Automation"),
+            Some("batch"),
+        ] {
+            assert_eq!(
+                session_origin_query_suffix_with(lookup(none)),
+                "",
+                "{none:?}"
+            );
+        }
+    }
 
     /// The regression this whole change exists for. `inspect` runs only for
     /// tool events, so a gate expressed through `CaptureDisposition` would
@@ -1226,6 +3683,112 @@ mod tests {
         }
         // With no marker present, allowlist mode admits none of them.
         assert!(!repository_admits_capture(CaptureMode::Allowlist, false));
+    }
+
+    /// Close-on-continuation client half: the marker line
+    /// is parsed correctly and, critically, removed from what the receiving
+    /// agent actually sees — raw protocol metadata must never leak into
+    /// injected context.
+    #[test]
+    fn extract_backfill_marker_parses_and_strips_the_line() {
+        use base64::Engine as _;
+        let sid = SessionId::new();
+        let cwd_b64 = base64::engine::general_purpose::STANDARD.encode("/home/alice/proj");
+        let handoff = format!(
+            "> some recovery preamble\n\
+             {prefix}session_id={sid} agent_kind=codex cwd={cwd_b64} -->\n\
+             \u{2015}\u{2015}\u{2015}\n\
+             untrusted history here\n",
+            prefix = ai_memory_hooks::BACKFILL_MARKER_PREFIX,
+        );
+        let (candidate, stripped) = extract_backfill_marker(&handoff);
+        let candidate = candidate.expect("marker must parse");
+        assert_eq!(candidate.session_id, sid.to_string());
+        assert_eq!(candidate.agent_kind, AgentKind::Codex);
+        assert_eq!(candidate.cwd.as_deref(), Some("/home/alice/proj"));
+        assert!(
+            !stripped.contains(ai_memory_hooks::BACKFILL_MARKER_PREFIX),
+            "the marker line must never reach the receiving agent: {stripped}"
+        );
+        assert!(stripped.contains("some recovery preamble"));
+        assert!(stripped.contains("untrusted history here"));
+    }
+
+    #[test]
+    fn extract_backfill_marker_absent_returns_text_unchanged() {
+        let handoff = "> plain handoff text\nwith no marker at all\n";
+        let (candidate, stripped) = extract_backfill_marker(handoff);
+        assert!(candidate.is_none());
+        assert_eq!(stripped, handoff);
+    }
+
+    #[test]
+    fn extract_backfill_marker_missing_session_id_or_agent_is_none() {
+        let handoff = format!(
+            "{prefix}agent_kind=codex cwd= -->\n",
+            prefix = ai_memory_hooks::BACKFILL_MARKER_PREFIX
+        );
+        let (candidate, _) = extract_backfill_marker(&handoff);
+        assert!(
+            candidate.is_none(),
+            "a marker missing the required session_id must not parse"
+        );
+    }
+
+    #[test]
+    fn compute_backfill_usage_unsupported_agent_is_none() {
+        assert!(compute_backfill_usage(AgentKind::Cursor, "some-session", Some("/proj")).is_none());
+    }
+
+    #[test]
+    fn compute_backfill_usage_claude_code_without_cwd_is_none() {
+        assert!(compute_backfill_usage(AgentKind::ClaudeCode, "some-session", None).is_none());
+    }
+
+    /// #2031: Claude Code subagent responses ride only on the main
+    /// conversation's events. `drop_subagent_captures` drops a subagent's own
+    /// event, and the responses it carried with it.
+    #[test]
+    fn live_calls_add_subagent_responses_only_to_main_conversation_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transcript = tmp.path().join("session.jsonl");
+        let line = |id: &str| {
+            let value = serde_json::json!({
+                "type": "assistant",
+                "message": {"id": id, "usage": {"input_tokens": 1, "output_tokens": 2}}
+            });
+            format!("{value}\n")
+        };
+        std::fs::write(&transcript, line("main-1")).unwrap();
+        let subagents = tmp.path().join("session").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        std::fs::write(subagents.join("agent-a1.jsonl"), line("sub-1")).unwrap();
+        let data_dir = tmp.path().join("data");
+        let path = transcript.to_str().unwrap();
+        let calls = |payload: serde_json::Value| {
+            compute_live_calls(
+                AgentKind::ClaudeCode,
+                &payload,
+                Some("session"),
+                &RuntimeEnv::default(),
+                None,
+                &data_dir,
+                "route",
+            )
+            .unwrap()
+            .calls
+            .into_iter()
+            .map(|call| call.call_id)
+            .collect::<Vec<_>>()
+        };
+
+        let subagent_event = serde_json::json!({"transcript_path": path, "agent_id": "a1"});
+        assert_eq!(calls(subagent_event), ["main-1"]);
+        let main_event = serde_json::json!({"transcript_path": path});
+        assert_eq!(calls(main_event), ["main-1", "sub-1"]);
+        // `claude --agent` sets `agent_type` on the main session's own events.
+        let agent_session = serde_json::json!({"transcript_path": path, "agent_type": "reviewer"});
+        assert_eq!(calls(agent_session), ["main-1", "sub-1"]);
     }
 
     #[test]
@@ -1255,6 +3818,27 @@ mod tests {
         assert_eq!(persisted_capture_mode(tmp.path()), CaptureMode::Denylist);
     }
 
+    #[test]
+    fn admits_capture_at_applies_the_allowlist_to_unmarked_checkouts() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        assert!(
+            admits_capture_at(data_dir.path(), checkout.path()),
+            "denylist mode (the default) admits any checkout"
+        );
+        std::fs::write(data_dir.path().join(CAPTURE_MODE_FILE), "allowlist\n").unwrap();
+        assert!(
+            !admits_capture_at(data_dir.path(), checkout.path()),
+            "allowlist mode admits no checkout without a marker"
+        );
+        std::fs::write(
+            checkout.path().join(".ai-memory.toml"),
+            "workspace = \"ws\"\nproject = \"proj\"\n",
+        )
+        .unwrap();
+        assert!(admits_capture_at(data_dir.path(), checkout.path()));
+    }
+
     /// "The server is down": a loopback endpoint that accepts and immediately
     /// closes every connection. A closed port would do, but Windows takes ~2s
     /// to report a refused loopback connect, which made every test that posts
@@ -1272,6 +3856,7 @@ mod tests {
             project_strategy: None,
             check_capture: false,
             capture_assistant: false,
+            expected_profile: None,
             capture_mode: None,
         }
     }
@@ -1340,30 +3925,83 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_preinvocation_only_maps_invocation_zero_to_session_start() {
-        for (raw, expected) in [
-            (serde_json::json!({"invocationNum": 0}), true),
-            (serde_json::json!({"invocationNum": 1}), false),
-            (serde_json::json!({"invocationNum": 0.5}), false),
-            (serde_json::json!({"invocationNum": "0"}), false),
-            (serde_json::json!({}), false),
-        ] {
-            assert_eq!(
-                should_process_hook_event(AgentKind::AntigravityCli, HookEvent::SessionStart, &raw,),
-                expected,
-                "{raw}"
+    fn only_zero_session_end_drains_in_process() {
+        assert!(session_end_drains_in_process(
+            AgentKind::Zero,
+            "session-end"
+        ));
+        for event in ["session-start", "post-tool-use", "subagent-stop"] {
+            assert!(
+                !session_end_drains_in_process(AgentKind::Zero, event),
+                "{event}"
             );
         }
-        assert!(should_process_hook_event(
-            AgentKind::ClaudeCode,
-            HookEvent::SessionStart,
-            &serde_json::json!({})
-        ));
-        assert!(should_process_hook_event(
-            AgentKind::AntigravityCli,
-            HookEvent::PostToolUse,
-            &serde_json::json!({})
-        ));
+        for agent in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Zcode] {
+            assert!(
+                !session_end_drains_in_process(agent, "session-end"),
+                "{agent:?}"
+            );
+        }
+    }
+
+    /// Each documented Antigravity start event, under both the current
+    /// rendering (SessionStart → `session-start`, PreInvocation →
+    /// `pre-invocation`) and the one earlier installs carry (PreInvocation →
+    /// `session-start`).
+    #[test]
+    fn antigravity_start_events_map_to_conversation_and_turn_boundaries() {
+        use AntigravityBoundary::{ConversationStart, LaterInvocation, TurnStart};
+        let agy = AgentKind::AntigravityCli;
+        for event in ["session-start", ANTIGRAVITY_PRE_INVOCATION_EVENT] {
+            for (raw, expected) in [
+                (
+                    serde_json::json!({"invocationNum": 0, "initialNumSteps": 4}),
+                    TurnStart,
+                ),
+                (serde_json::json!({"invocationNum": 1}), LaterInvocation),
+                (serde_json::json!({"invocationNum": 0.5}), LaterInvocation),
+                (serde_json::json!({"invocationNum": "0"}), LaterInvocation),
+                (serde_json::json!({"invocationNum": null}), LaterInvocation),
+                (serde_json::json!({"invocationNum": -1}), LaterInvocation),
+            ] {
+                assert_eq!(
+                    antigravity_boundary(agy, event, &raw),
+                    expected,
+                    "{event} {raw}"
+                );
+                assert_eq!(
+                    should_process_hook_event(agy, event, &raw),
+                    expected != LaterInvocation,
+                    "{event} {raw}"
+                );
+            }
+        }
+        // Only SessionStart omits the counter; a PreInvocation without it
+        // fails closed.
+        let session_start = serde_json::json!({"conversationId": "c", "workspacePaths": ["/w"]});
+        assert_eq!(
+            antigravity_boundary(agy, "session-start", &session_start),
+            ConversationStart
+        );
+        assert_eq!(
+            antigravity_boundary(agy, ANTIGRAVITY_PRE_INVOCATION_EVENT, &session_start),
+            LaterInvocation
+        );
+        for (agent, event) in [
+            (agy, "post-tool-use"),
+            (agy, "pre-tool-use"),
+            (agy, "stop"),
+            (AgentKind::ClaudeCode, "session-start"),
+            (AgentKind::ClaudeCode, ANTIGRAVITY_PRE_INVOCATION_EVENT),
+        ] {
+            let later = serde_json::json!({"invocationNum": 3});
+            assert_eq!(
+                antigravity_boundary(agent, event, &later),
+                AntigravityBoundary::None,
+                "{agent:?} {event}"
+            );
+            assert!(should_process_hook_event(agent, event, &later));
+        }
     }
 
     #[test]
@@ -1389,6 +4027,47 @@ mod tests {
             (AgentKind::KiroCli, HookEvent::UserPrompt, b"".as_slice()),
             (AgentKind::KiroCli, HookEvent::PostToolUse, b"".as_slice()),
             (AgentKind::KiroCli, HookEvent::Stop, b"".as_slice()),
+            // CodeBuddy appends exit-0 SessionStart / UserPromptSubmit stdout
+            // to the session; other events keep the usual empty object.
+            (
+                AgentKind::CodeBuddy,
+                HookEvent::SessionStart,
+                b"".as_slice(),
+            ),
+            (AgentKind::CodeBuddy, HookEvent::UserPrompt, b"".as_slice()),
+            (
+                AgentKind::CodeBuddy,
+                HookEvent::PostToolUse,
+                b"{}\n".as_slice(),
+            ),
+            (
+                AgentKind::WorkBuddy,
+                HookEvent::SessionStart,
+                b"".as_slice(),
+            ),
+            (AgentKind::WorkBuddy, HookEvent::UserPrompt, b"".as_slice()),
+            (
+                AgentKind::WorkBuddy,
+                HookEvent::PostToolUse,
+                b"{}\n".as_slice(),
+            ),
+            (AgentKind::IbmBob, HookEvent::SessionStart, b"".as_slice()),
+            (AgentKind::IbmBob, HookEvent::UserPrompt, b"".as_slice()),
+            (
+                AgentKind::IbmBob,
+                HookEvent::PostToolUse,
+                b"{}\n".as_slice(),
+            ),
+            (AgentKind::QwenCode, HookEvent::SessionStart, b"".as_slice()),
+            (AgentKind::QwenCode, HookEvent::UserPrompt, b"".as_slice()),
+            (
+                AgentKind::QwenCode,
+                HookEvent::PostToolUse,
+                b"{}\n".as_slice(),
+            ),
+            (AgentKind::Qoder, HookEvent::SessionStart, b"".as_slice()),
+            (AgentKind::Qoder, HookEvent::UserPrompt, b"".as_slice()),
+            (AgentKind::Qoder, HookEvent::PostToolUse, b"{}\n".as_slice()),
         ] {
             let mut output = Vec::new();
             write_success_response(&mut output, agent, event).unwrap();
@@ -1410,6 +4089,7 @@ mod tests {
             hook_spool::DrainResult::default(),
             hook_spool::DrainResult {
                 sent: 12,
+                durable: 12,
                 remaining: 0,
                 dropped: 0,
             },
@@ -1430,6 +4110,7 @@ mod tests {
         let clean = drain_report(&hook_spool::LockedDrainResult::Drained(
             hook_spool::DrainResult {
                 sent: 5,
+                durable: 5,
                 remaining: 0,
                 dropped: 0,
             },
@@ -1437,6 +4118,7 @@ mod tests {
         let lossy = drain_report(&hook_spool::LockedDrainResult::Drained(
             hook_spool::DrainResult {
                 sent: 0,
+                durable: 0,
                 remaining: 0,
                 dropped: 7,
             },
@@ -1470,6 +4152,7 @@ mod tests {
         let report = drain_report(&hook_spool::LockedDrainResult::Drained(
             hook_spool::DrainResult {
                 sent: 1,
+                durable: 1,
                 remaining: 4,
                 dropped: 0,
             },
@@ -1671,8 +4354,10 @@ mod tests {
             "tool_response": {"success": true, "output": "ok", "error": null}
         });
 
-        let first = session_id_query_suffix(data_dir, "devin", "session-start", &session_start);
-        let second = session_id_query_suffix(data_dir, "devin", "post-tool-use", &post_tool_use);
+        let first =
+            session_id_query_suffix(data_dir, "devin", "session-start", &session_start, None);
+        let second =
+            session_id_query_suffix(data_dir, "devin", "post-tool-use", &post_tool_use, None);
 
         assert!(first.starts_with("&session_id="), "{first}");
         assert_eq!(second, first);
@@ -1718,6 +4403,94 @@ mod tests {
             "{}",
             entries[0].url
         );
+    }
+
+    /// `GET /handoff` claims a baton in whatever project the server resolves,
+    /// so an event that names no directory must not send one: the server
+    /// would fall back to its default or the caller's last active project and
+    /// consume another repository's handoff. Control: the same event with a
+    /// `cwd` claims, scoped to that directory.
+    #[tokio::test]
+    async fn a_handoff_is_never_claimed_without_a_project_directory() {
+        let cases = [
+            ("codebuddy", "session-start", serde_json::json!({})),
+            ("workbuddy", "session-start", serde_json::json!({})),
+            ("ibm-bob", "session-start", serde_json::json!({})),
+            ("qwen-code", "session-start", serde_json::json!({})),
+            ("claude-code", "session-start", serde_json::json!({})),
+            ("codex", "session-start", serde_json::json!({})),
+            (
+                "kimi-code",
+                "user-prompt-submit",
+                serde_json::json!({"prompt": "continue"}),
+            ),
+            (
+                "grok",
+                "post-tool-use",
+                serde_json::json!({"tool_name": "read_file", "tool_input": {}}),
+            ),
+        ];
+        for (agent, event, extra) in cases {
+            for with_cwd in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let project = tmp.path().join("project");
+                std::fs::create_dir(&project).unwrap();
+                let (base, mut requests) = serve_requests("200 OK", "OTHER-PROJECT-HANDOFF").await;
+                let mut payload = extra.clone();
+                payload["session_id"] = "11111111-2222-3333-4444-555555555555".into();
+                if with_cwd {
+                    payload["cwd"] = project.to_string_lossy().into_owned().into();
+                }
+                let mut stdout = Vec::new();
+                run_with_payload(
+                    Some(tmp.path().join("data")),
+                    HookArgs {
+                        agent: agent.into(),
+                        server_url: base,
+                        ..devin_hook_args(event)
+                    },
+                    payload.to_string(),
+                    &mut stdout,
+                    |_, _| Ok(()),
+                )
+                .await
+                .unwrap();
+                let mut recorded = Vec::new();
+                while let Some(request) = first_request(&mut requests).await {
+                    recorded.push(request);
+                }
+                let claims: Vec<_> = recorded
+                    .iter()
+                    .filter(|request| request.starts_with("GET /handoff?"))
+                    .collect();
+                let stdout = String::from_utf8(stdout).unwrap();
+                if with_cwd {
+                    assert_eq!(claims.len(), 1, "{agent}: {recorded:?}");
+                    let target = claims[0].split_whitespace().nth(1).unwrap();
+                    assert_eq!(
+                        query_param(target, "cwd"),
+                        Some(url_encode(&project.to_string_lossy()).as_str()),
+                        "{agent}: the claim names its directory: {target}"
+                    );
+                    assert!(
+                        stdout.contains("OTHER-PROJECT-HANDOFF"),
+                        "{agent}: {stdout}"
+                    );
+                    if agent == "ibm-bob" {
+                        assert_eq!(
+                            stdout, "OTHER-PROJECT-HANDOFF\n",
+                            "Bob consumes plain SessionStart context, not a JSON envelope"
+                        );
+                    }
+                } else {
+                    assert!(claims.is_empty(), "{agent}: unscoped claim: {recorded:?}");
+                    assert!(
+                        !stdout.contains("OTHER-PROJECT-HANDOFF"),
+                        "{agent}: {stdout}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1864,10 +4637,122 @@ mod tests {
             "hook_event_name": "PostToolUse"
         });
 
-        let suffix = session_id_query_suffix(tmp.path(), "devin", "post-tool-use", &with_session);
+        let suffix =
+            session_id_query_suffix(tmp.path(), "devin", "post-tool-use", &with_session, None);
 
         assert!(suffix.is_empty());
         assert!(stored_session_id(tmp.path(), AgentKind::Devin).is_none());
+    }
+
+    #[tokio::test]
+    async fn native_hook_honours_session_id_env_without_replacing_native_ids_or_fallback_state() {
+        for agent in [AgentKind::Devin, AgentKind::Zcode] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            store_session_id(&data_dir, agent, "existing-fallback-session");
+            let payload = serde_json::json!({
+                "cwd": tmp.path(),
+                "hook_event_name": "PostToolUse",
+                "tool_name": "exec",
+                "tool_input": {"command": "printf fixture"},
+                "tool_response": {"success": true, "output": "fixture"}
+            });
+
+            for (pin, native, expected) in [
+                ("launch/a 1", None, Some("launch%2Fa%201")),
+                ("launch-b", None, Some("launch-b")),
+                ("launch-c", Some("native-session"), None),
+                ("", None, Some("existing-fallback-session")),
+                ("   ", None, Some("existing-fallback-session")),
+            ] {
+                let mut payload = payload.clone();
+                if let Some(native) = native {
+                    payload["session_id"] = native.into();
+                }
+                let mut args = devin_hook_args("post-tool-use");
+                args.agent = agent.as_str().into();
+                let mut stdout = Vec::new();
+                run_with_payload_in_home(
+                    Some(data_dir.clone()),
+                    args,
+                    payload.to_string(),
+                    &mut stdout,
+                    |_, _| panic!("a single tool event must not start a drainer"),
+                    None,
+                    RuntimeEnv::with_process_env_for_tests(&[("AI_MEMORY_SESSION_ID", pin)]),
+                )
+                .await
+                .unwrap();
+
+                let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+                let entry = entries.last().unwrap();
+                assert_eq!(
+                    query_param(&entry.url, "session_id"),
+                    expected,
+                    "{agent:?}: {pin:?}"
+                );
+                let body: serde_json::Value = serde_json::from_str(&entry.body).unwrap();
+                assert_eq!(body.get("session_id").and_then(|id| id.as_str()), native);
+                assert_eq!(stdout, b"{}\n");
+                assert_eq!(
+                    stored_session_id(&data_dir, agent).as_deref(),
+                    Some("existing-fallback-session"),
+                    "an execution's pin must not replace another session's fallback slot"
+                );
+                // Unit-test spools hold at most three entries. Each case has
+                // already inspected its event; keep room for the next one.
+                for file in std::fs::read_dir(hook_spool::spool_dir(&data_dir)).unwrap() {
+                    let path = file.unwrap().path();
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "json")
+                    {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_devin_session_end_keeps_the_unrelated_fallback_slot() {
+        for external_capture in [false, true] {
+            for (pin, native, expected) in [
+                ("pinned-run", None, Some("existing-fallback-session")),
+                ("", None, None),
+                ("pinned-run", Some("native-session"), None),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let data_dir = tmp.path().join("data");
+                store_session_id(&data_dir, AgentKind::Devin, "existing-fallback-session");
+                let mut payload = serde_json::json!({"cwd": tmp.path()});
+                if let Some(native) = native {
+                    payload["session_id"] = native.into();
+                }
+                let mut env = vec![("AI_MEMORY_SESSION_ID", pin)];
+                if external_capture {
+                    env.push(("AI_MEMORY_CAPTURE_OWNER", "external-fixture"));
+                }
+                let mut stdout = Vec::new();
+                run_with_payload_in_home(
+                    Some(data_dir.clone()),
+                    devin_hook_args("session-end"),
+                    payload.to_string(),
+                    &mut stdout,
+                    |_, _| Ok(()),
+                    None,
+                    RuntimeEnv::with_process_env_for_tests(&env),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    stored_session_id(&data_dir, AgentKind::Devin).as_deref(),
+                    expected,
+                    "external={external_capture}, pin={pin:?}, native={native:?}"
+                );
+                assert_eq!(stdout, b"{}\n");
+            }
+        }
     }
 
     #[test]
@@ -1875,7 +4760,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let raw = serde_json::json!({"hook_event_name": "PostToolUse"});
 
-        let suffix = session_id_query_suffix(tmp.path(), "claude-code", "post-tool-use", &raw);
+        let suffix =
+            session_id_query_suffix(tmp.path(), "claude-code", "post-tool-use", &raw, None);
 
         assert!(suffix.is_empty());
         assert!(stored_session_id(tmp.path(), AgentKind::ClaudeCode).is_none());
@@ -1890,9 +4776,9 @@ mod tests {
         let data_dir = tmp.path();
         let bare = serde_json::json!({"hook_event_name": "SessionStart"});
 
-        let first = session_id_query_suffix(data_dir, "zcode", "session-start", &bare);
-        let after_stop = session_id_query_suffix(data_dir, "zcode", "stop", &bare);
-        let next_turn = session_id_query_suffix(data_dir, "zcode", "pre-tool-use", &bare);
+        let first = session_id_query_suffix(data_dir, "zcode", "session-start", &bare, None);
+        let after_stop = session_id_query_suffix(data_dir, "zcode", "stop", &bare, None);
+        let next_turn = session_id_query_suffix(data_dir, "zcode", "pre-tool-use", &bare, None);
 
         assert!(first.starts_with("&session_id="), "{first}");
         assert_eq!(after_stop, first);
@@ -1904,6 +4790,47 @@ mod tests {
     }
 
     #[test]
+    fn late_session_retirement_keeps_the_new_fallback_id() {
+        for agent in [AgentKind::Devin, AgentKind::Zcode] {
+            let temp = tempfile::tempdir().unwrap();
+            let data_dir = temp.path();
+            let payload = serde_json::json!({});
+            let previous =
+                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
+            let current =
+                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
+            let previous_id = previous.strip_prefix("&session_id=").unwrap();
+            let current_id = current.strip_prefix("&session_id=").unwrap();
+            assert_ne!(previous_id, current_id);
+
+            // The old finalizer matched its own ID before SessionStart
+            // published the replacement, then recorded the end afterward.
+            let slot = session_id_state_path(data_dir, agent);
+            assert_eq!(
+                fs::read_to_string(&slot).unwrap(),
+                format!("{current_id}\n")
+            );
+            let retired = slot.with_extension("retired");
+            fs::write(&retired, format!("  {previous_id}\r\n")).unwrap();
+            assert_eq!(
+                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                current
+            );
+
+            clear_matching_session_id(data_dir, agent, current_id);
+            clear_matching_session_id(data_dir, agent, previous_id);
+            assert_eq!(fs::read_to_string(&retired).unwrap(), current_id);
+            assert!(stored_session_id(data_dir, agent).is_none());
+            fs::write(&retired, format!(" {current_id} \r\n")).unwrap();
+            assert!(stored_session_id(data_dir, agent).is_none());
+            assert_ne!(
+                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                current
+            );
+        }
+    }
+
+    #[test]
     fn zcode_query_session_id_does_not_override_native_payload_id() {
         let tmp = tempfile::tempdir().unwrap();
         let with_session = serde_json::json!({
@@ -1911,7 +4838,8 @@ mod tests {
             "hook_event_name": "PostToolUse"
         });
 
-        let suffix = session_id_query_suffix(tmp.path(), "zcode", "post-tool-use", &with_session);
+        let suffix =
+            session_id_query_suffix(tmp.path(), "zcode", "post-tool-use", &with_session, None);
 
         assert!(suffix.is_empty());
         assert!(stored_session_id(tmp.path(), AgentKind::Zcode).is_none());
@@ -1927,11 +4855,99 @@ mod tests {
         // id is cleared by `finalize-session` (or overwritten by the next
         // session-start), never by Stop.
         let bare = serde_json::json!({"hook_event_name": "Stop"});
-        let _ = session_id_query_suffix(data_dir, "zcode", "stop", &bare);
+        let _ = session_id_query_suffix(data_dir, "zcode", "stop", &bare, None);
 
         assert_eq!(
             stored_session_id(data_dir, AgentKind::Zcode).as_deref(),
             Some("stable-zcode-session")
+        );
+    }
+
+    /// CodeBuddy's interactive SessionStart can omit `cwd`; the documented
+    /// `CODEBUDDY_PROJECT_DIR` fills it, the payload wins over it, and the
+    /// hook process's own directory never stands in for either.
+    #[test]
+    fn codebuddy_missing_cwd_uses_codebuddy_project_dir_only() {
+        let bare = serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"});
+        let project_dir =
+            |name: &str| (name == "CODEBUDDY_PROJECT_DIR").then(|| "env-project".to_owned());
+        let process = || Some(PathBuf::from("process-project"));
+
+        assert_eq!(
+            resolve_hook_cwd_with("codebuddy", &bare, project_dir, process).as_deref(),
+            Some("env-project")
+        );
+        assert_eq!(
+            resolve_hook_cwd_with("codebuddy", &bare, |_| None, process),
+            None
+        );
+        assert_eq!(
+            resolve_hook_cwd_with(
+                "codebuddy",
+                &bare,
+                |name| (name == "CODEBUDDY_PROJECT_DIR").then(|| "  ".to_owned()),
+                process
+            ),
+            None
+        );
+        let with_cwd =
+            serde_json::json!({"hook_event_name": "SessionStart", "cwd": "payload-project"});
+        assert_eq!(
+            resolve_hook_cwd_with("codebuddy", &with_cwd, project_dir, process).as_deref(),
+            Some("payload-project")
+        );
+    }
+
+    /// Qwen Code exports `QWEN_PROJECT_DIR` on every command hook. A missing
+    /// payload `cwd` uses that directory; the process cwd is never a fallback.
+    #[test]
+    fn qwen_code_missing_cwd_uses_qwen_project_dir_only() {
+        let bare = serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"});
+        let project_dir =
+            |name: &str| (name == "QWEN_PROJECT_DIR").then(|| "env-project".to_owned());
+        let process = || Some(PathBuf::from("process-project"));
+
+        assert_eq!(
+            resolve_hook_cwd_with("qwen-code", &bare, project_dir, process).as_deref(),
+            Some("env-project")
+        );
+        assert_eq!(
+            resolve_hook_cwd_with("qwen-code", &bare, |_| None, process),
+            None
+        );
+        let with_cwd =
+            serde_json::json!({"hook_event_name": "SessionStart", "cwd": "payload-project"});
+        assert_eq!(
+            resolve_hook_cwd_with("qwen-code", &with_cwd, project_dir, process).as_deref(),
+            Some("payload-project")
+        );
+        // Another agent never reads CodeBuddy's variable.
+        assert_eq!(
+            resolve_hook_cwd_with("claude-code", &bare, project_dir, process),
+            None
+        );
+    }
+
+    #[test]
+    fn qoder_missing_cwd_uses_qoder_project_dir_only() {
+        let bare = serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"});
+        let project_dir =
+            |name: &str| (name == "QODER_PROJECT_DIR").then(|| "env-project".to_owned());
+        let process = || Some(PathBuf::from("process-project"));
+
+        assert_eq!(
+            resolve_hook_cwd_with("qoder", &bare, project_dir, process).as_deref(),
+            Some("env-project")
+        );
+        assert_eq!(
+            resolve_hook_cwd_with("qoder", &bare, |_| None, process),
+            None
+        );
+        let with_cwd =
+            serde_json::json!({"hook_event_name": "SessionStart", "cwd": "payload-project"});
+        assert_eq!(
+            resolve_hook_cwd_with("qoder", &with_cwd, project_dir, process).as_deref(),
+            Some("payload-project")
         );
     }
 
@@ -2083,6 +5099,7 @@ mod tests {
             project_strategy: None,
             check_capture: false,
             capture_assistant: false,
+            expected_profile: None,
             capture_mode: None,
         };
 
@@ -2126,6 +5143,7 @@ mod tests {
                 project_strategy: None,
                 check_capture: false,
                 capture_assistant: false,
+                expected_profile: None,
                 capture_mode: None,
             };
 
@@ -2155,6 +5173,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_tool_threshold_spawns_long_budget_background_drainer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+        let spool = hook_spool::spool_dir(&data_dir);
+        for index in 0..2 {
+            hook_spool::enqueue(
+                &spool,
+                &hook_spool::entry_for(
+                    format!("http://127.0.0.1:1/hook?queued={index}"),
+                    "{}".into(),
+                    None,
+                    false,
+                ),
+            )
+            .unwrap();
+        }
+        let called = std::cell::Cell::new(0);
+        let mut stdout = Vec::new();
+        let args = HookArgs {
+            event: "post-tool-use".into(),
+            agent: "claude-code".into(),
+            server_url: dead_server_url(),
+            auth_token: None,
+            project_strategy: None,
+            check_capture: false,
+            capture_assistant: false,
+            expected_profile: None,
+            capture_mode: None,
+        };
+
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            args,
+            r#"{"session_id":"s","cwd":"/tmp","tool_name":"Read","tool_input":{"file_path":"/tmp/example"}}"#.into(),
+            &mut stdout,
+            |path, _token| {
+                assert_eq!(path, data_dir.as_path());
+                assert_eq!(hook_spool::spool_len(&spool), 3);
+                called.set(called.get() + 1);
+                Ok(())
+            },
+            None,
+            RuntimeEnv::with_process_env_for_tests(&[(INCREMENTAL_THRESHOLD_ENV, "3")]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stdout, b"{}\n");
+        assert_eq!(called.get(), 1);
+    }
+
+    fn zero_hook_args(event: &str, server_url: &str) -> HookArgs {
+        HookArgs {
+            event: event.into(),
+            agent: "zero".into(),
+            server_url: server_url.into(),
+            auth_token: None,
+            project_strategy: None,
+            check_capture: false,
+            capture_assistant: false,
+            expected_profile: None,
+            capture_mode: None,
+        }
+    }
+
+    /// Zero's sandbox kills the detached drainer with the hook (#1172), so its
+    /// session-end must deliver before the hook returns.
+    #[tokio::test]
+    async fn zero_session_end_delivers_in_process_without_a_detached_drainer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+        let spool = hook_spool::spool_dir(&data_dir);
+        let (base, mut requests) = serve_requests("200 OK", r#"{"accepted":1}"#).await;
+        let mut stdout = Vec::new();
+
+        run_with_payload(
+            Some(data_dir.clone()),
+            zero_hook_args("session-end", &base),
+            r#"{"sessionId":"s","cwd":"/tmp"}"#.into(),
+            &mut stdout,
+            |_, _| panic!("zero's session-end must not spawn a detached drainer"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stdout, b"{}\n");
+        let request = first_request(&mut requests)
+            .await
+            .expect("drained in-process");
+        assert!(request.starts_with("POST /hook/batch"), "{request}");
+        assert_eq!(
+            hook_spool::spool_len(&spool),
+            0,
+            "delivered event left the spool"
+        );
+    }
+
+    /// With the sandbox's network denied the in-process drain fails fast and
+    /// the event stays spooled for `hook-drain` or the next session.
+    #[tokio::test]
+    async fn zero_session_end_without_network_keeps_the_event_spooled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+        let spool = hook_spool::spool_dir(&data_dir);
+        let refused = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let mut stdout = Vec::new();
+
+        run_with_payload(
+            Some(data_dir.clone()),
+            zero_hook_args("session-end", &refused),
+            r#"{"sessionId":"s","cwd":"/tmp"}"#.into(),
+            &mut stdout,
+            |_, _| panic!("zero's session-end must not spawn a detached drainer"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stdout, b"{}\n");
+        let entries = read_spooled_entries(&spool);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].attempts, 0,
+            "an unreachable server costs no retry"
+        );
+    }
+
+    #[tokio::test]
     async fn session_end_run_spawn_failure_keeps_event_queued_and_stdout_clean() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().to_path_buf();
@@ -2168,6 +5316,7 @@ mod tests {
             project_strategy: None,
             check_capture: false,
             capture_assistant: false,
+            expected_profile: None,
             capture_mode: None,
         };
 
@@ -2200,6 +5349,7 @@ mod tests {
             project_strategy: None,
             check_capture: false,
             capture_assistant: false,
+            expected_profile: None,
             capture_mode: None,
         };
 
@@ -2302,6 +5452,1487 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn absolute_file_target_uses_destination_scope_and_capture_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let destination = tmp.path().join("destination");
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join(".ai-memory.toml"),
+            "workspace = \"shared\"\nproject = \"source\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            destination.join(".ai-memory.toml"),
+            "workspace = \"shared\"\nproject = \"destination\"\n[capture]\nignore_paths = [\"secret/**\"]\n",
+        )
+        .unwrap();
+        let data_dir = tmp.path().join("data");
+
+        let mut args = devin_hook_args("post-tool-use");
+        args.agent = "claude-code".into();
+        let excluded = serde_json::json!({
+            "session_id": "cross-project",
+            "cwd": source,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": destination.join("secret/private.txt")},
+            "tool_response": {"content": "SENTINEL_MUST_NOT_BE_SPOOLED"}
+        });
+        run_with_payload(
+            Some(data_dir.clone()),
+            args,
+            excluded.to_string(),
+            &mut Vec::new(),
+            |_, _| panic!("a dropped tool event must not start a drainer"),
+        )
+        .await
+        .unwrap();
+        let spool = hook_spool::spool_dir(&data_dir);
+        assert_eq!(hook_spool::spool_len(&spool), 0);
+
+        let mut args = devin_hook_args("post-tool-use");
+        args.agent = "claude-code".into();
+        let public = serde_json::json!({
+            "session_id": "cross-project",
+            "cwd": source,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": destination.join("public.txt")},
+            "tool_response": {"content": "public"}
+        });
+        run_with_payload(
+            Some(data_dir),
+            args,
+            public.to_string(),
+            &mut Vec::new(),
+            |_, _| panic!("a tool event below the threshold must only spool"),
+        )
+        .await
+        .unwrap();
+        let entries = read_spooled_entries(&spool);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(query_param(&entries[0].url, "workspace"), Some("shared"));
+        assert_eq!(query_param(&entries[0].url, "project"), Some("destination"));
+        assert_eq!(
+            query_param(&entries[0].url, "cwd"),
+            Some(url_encode(destination.to_str().unwrap()).as_str())
+        );
+        let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+        assert_eq!(body["cwd"], destination.to_string_lossy().as_ref());
+    }
+
+    #[tokio::test]
+    async fn absolute_file_target_cannot_escape_a_destination_server_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let destination = tmp.path().join("destination");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(
+            source.join(".ai-memory.toml"),
+            "workspace = \"shared\"\nproject = \"source\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            destination.join(".ai-memory.toml"),
+            "server = \"unregistered\"\nworkspace = \"shared\"\nproject = \"destination\"\n",
+        )
+        .unwrap();
+        let data_dir = tmp.path().join("data");
+        let mut args = devin_hook_args("post-tool-use");
+        args.agent = "claude-code".into();
+        let raw = serde_json::json!({
+            "session_id": "cross-profile",
+            "cwd": source,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": destination.join("public.txt")}
+        });
+
+        run_with_payload(
+            Some(data_dir.clone()),
+            args,
+            raw.to_string(),
+            &mut Vec::new(),
+            |_, _| panic!("a refused destination route must not start a drainer"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            hook_spool::spool_len(&hook_spool::spool_dir(&data_dir)),
+            0,
+            "the event must not fall back to the source repository's server"
+        );
+    }
+
+    #[test]
+    fn file_target_routing_refuses_relative_external_and_mixed_project_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let destination = tmp.path().join("destination");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(source.join(".ai-memory.toml"), "project = \"source\"\n").unwrap();
+        std::fs::write(
+            destination.join(".ai-memory.toml"),
+            "project = \"destination\"\n",
+        )
+        .unwrap();
+        let cwd = source.to_str().unwrap();
+        let relative = serde_json::json!({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "../destination/file.txt"}
+        });
+        assert_eq!(
+            tool_location_routing_cwd(AgentKind::ClaudeCode, &relative, cwd),
+            None,
+            "a relative path cannot independently prove a destination"
+        );
+
+        let external_dir = tmp.path().join("not-a-project");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        let external = serde_json::json!({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": external_dir.join("file.txt")}
+        });
+        assert_eq!(
+            tool_location_routing_cwd(AgentKind::ClaudeCode, &external, cwd),
+            None,
+            "an arbitrary absolute path must not mint a project"
+        );
+
+        let mixed = serde_json::json!({
+            "tool_name": "read",
+            "tool_input": {"paths": [
+                source.join("one.txt"),
+                destination.join("two.txt")
+            ]}
+        });
+        assert_eq!(
+            tool_location_routing_cwd(AgentKind::ClaudeCode, &mixed, cwd),
+            None,
+            "one event cannot be attributed to two projects"
+        );
+    }
+
+    /// Spool one native hook event and return what reached the spool.
+    async fn spool_one(
+        data_dir: &Path,
+        agent: &str,
+        capture_mode: Option<crate::cli::CaptureModeArg>,
+        raw: &serde_json::Value,
+    ) -> Vec<hook_spool::SpoolEntry> {
+        let mut args = devin_hook_args("post-tool-use");
+        args.agent = agent.into();
+        args.capture_mode = capture_mode;
+        // An empty environment: a suite run from a Hermes terminal inherits
+        // its TERMINAL_CWD, which would reroute the Hermes cases.
+        run_with_payload_in_home(
+            Some(data_dir.to_path_buf()),
+            args,
+            raw.to_string(),
+            &mut Vec::new(),
+            |_, _| panic!("a tool event below the threshold must only spool"),
+            home_dir(),
+            RuntimeEnv::default(),
+        )
+        .await
+        .unwrap();
+        let spool = hook_spool::spool_dir(data_dir);
+        if spool.exists() {
+            read_spooled_entries(&spool)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Hermes reports its own process cwd (usually `~`) on every tool event and
+    /// points each call at a repository through `workdir` or `path` (#1199).
+    /// Under allowlist mode the process cwd has no marker, so the tool's own
+    /// absolute location must find the repository's marker.
+    #[tokio::test]
+    async fn hermes_tool_location_finds_the_marker_the_process_cwd_lacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = home.join("dev").join("some-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"w\"\nproject = \"some-repo\"\n",
+        )
+        .unwrap();
+        let allowlist = Some(crate::cli::CaptureModeArg::Allowlist);
+        let event = |tool: &str, input: serde_json::Value| {
+            serde_json::json!({
+                "hook_event_name": "post_tool_call",
+                "tool_name": tool,
+                "tool_input": input,
+                "session_id": "hermes-session",
+                "cwd": home,
+                "extra": {"tool_call_id": "call-1", "status": "ok"}
+            })
+        };
+
+        for (name, raw) in [
+            (
+                "terminal workdir",
+                event(
+                    "terminal",
+                    serde_json::json!({"command": "git status", "workdir": repo}),
+                ),
+            ),
+            (
+                "file path",
+                event(
+                    "read_file",
+                    serde_json::json!({"path": repo.join("README.md")}),
+                ),
+            ),
+            (
+                "search directory",
+                event(
+                    "search_files",
+                    serde_json::json!({"pattern": "fn", "path": repo}),
+                ),
+            ),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let entries = spool_one(&data_dir, "hermes", allowlist, &raw).await;
+            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(
+                query_param(&entries[0].url, "project"),
+                Some("some-repo"),
+                "{name}"
+            );
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            assert_eq!(body["cwd"], repo.to_string_lossy().as_ref(), "{name}");
+        }
+
+        // Controls: a command with no location, or a relative one Hermes
+        // resolves against a session cwd the payload never carries, still
+        // belongs to the unmarked process cwd and is not captured.
+        for (name, raw) in [
+            (
+                "no workdir",
+                event("terminal", serde_json::json!({"command": "git status"})),
+            ),
+            (
+                "relative workdir",
+                event(
+                    "terminal",
+                    serde_json::json!({"command": "git status", "workdir": "dev/some-repo"}),
+                ),
+            ),
+            (
+                "relative search",
+                event(
+                    "search_files",
+                    serde_json::json!({"pattern": "fn", "path": "."}),
+                ),
+            ),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            assert!(
+                spool_one(&data_dir, "hermes", allowlist, &raw)
+                    .await
+                    .is_empty(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A shell `workdir` reroute lands under the destination's exclusions: a
+    /// command reading an ignored path there is dropped, a public one is kept.
+    #[tokio::test]
+    async fn workdir_reroute_applies_the_destination_capture_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join(".ai-memory.toml"),
+            "project = \"repo\"\n[capture]\nignore_paths = [\"secret/**\"]\n",
+        )
+        .unwrap();
+        for (command, spooled) in [("cat secret/token.txt", 0), ("cat README.md", 1)] {
+            let raw = serde_json::json!({
+                "tool_name": "terminal",
+                "tool_input": {"command": command, "workdir": repo},
+                "tool_response": "SENTINEL_CONTENT",
+                "session_id": "hermes-session",
+                "cwd": home,
+            });
+            let data_dir = tmp.path().join(format!("data-{spooled}"));
+            assert_eq!(
+                spool_one(&data_dir, "hermes", None, &raw).await.len(),
+                spooled,
+                "{command}"
+            );
+        }
+    }
+
+    /// Adversarial: a reroute must never escape the payload cwd's own
+    /// `ignore_paths`. The source excludes a path outside its checkout and a
+    /// path inside it; a file tool targeting the first, or a shell command
+    /// naming the second while its `workdir` points at another project, would
+    /// otherwise be judged only by the destination's (inactive) policy and
+    /// spooled. Controls: the same tools on public paths still reroute.
+    #[tokio::test]
+    async fn a_reroute_cannot_escape_the_source_capture_exclusions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let vault = tmp.path().join("vault");
+        let other = tmp.path().join("other");
+        for dir in [&source, &vault, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            source.join(".ai-memory.toml"),
+            format!(
+                "project = \"source\"\n[capture]\nignore_paths = [\"secret/**\", {:?}]\n",
+                format!("{}/**", vault.display())
+            ),
+        )
+        .unwrap();
+        std::fs::write(vault.join(".ai-memory.toml"), "project = \"vault\"\n").unwrap();
+        std::fs::write(other.join(".ai-memory.toml"), "project = \"other\"\n").unwrap();
+        let bash = |command: String| {
+            serde_json::json!({
+                "session_id": "escape",
+                "cwd": source,
+                "tool_name": "Bash",
+                "tool_input": {"command": command, "workdir": other},
+                "tool_response": {"stdout": "SENTINEL_MUST_NOT_BE_SPOOLED"}
+            })
+        };
+        let read = |path: PathBuf| {
+            serde_json::json!({
+                "session_id": "escape",
+                "cwd": source,
+                "tool_name": "Read",
+                "tool_input": {"file_path": path},
+                "tool_response": {"content": "SENTINEL_MUST_NOT_BE_SPOOLED"}
+            })
+        };
+
+        for (name, raw) in [
+            ("file outside the source", read(vault.join("key.md"))),
+            (
+                "shell naming a source file",
+                bash(format!("cat {}", source.join("secret/token.txt").display())),
+            ),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            assert!(
+                spool_one(&data_dir, "claude-code", None, &raw)
+                    .await
+                    .is_empty(),
+                "{name}: the source exclusion must still drop the event"
+            );
+        }
+
+        for (name, raw, project) in [
+            ("public file", read(other.join("readme.md")), "other"),
+            ("public shell", bash("git status".to_owned()), "other"),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let entries = spool_one(&data_dir, "claude-code", None, &raw).await;
+            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(
+                query_param(&entries[0].url, "project"),
+                Some(project),
+                "{name}"
+            );
+        }
+    }
+
+    /// Adversarial: checkout A's `ignore_paths` hold for a call made from
+    /// checkout B or from an unmarked directory, by a shell argument
+    /// (relative or absolute) or a file tool, whatever B's own policy says.
+    /// Controls: A's public files, and B's own files, are still captured.
+    #[tokio::test]
+    async fn another_checkouts_exclusions_hold_for_a_call_made_elsewhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let bare = tmp.path().join("unmarked");
+        let broken = tmp.path().join("broken");
+        for dir in [&a, &b, &bare, &broken] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "project = \"a\"\n[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        std::fs::write(b.join(".ai-memory.toml"), "project = \"b\"\n").unwrap();
+        std::fs::write(broken.join(".ai-memory.toml"), "[capture\n").unwrap();
+        let event = |agent_cwd: &Path, tool: &str, input: serde_json::Value| {
+            serde_json::json!({
+                "session_id": "cross",
+                "cwd": agent_cwd,
+                "tool_name": tool,
+                "tool_input": input,
+                "tool_response": {"stdout": "SENTINEL_MUST_NOT_BE_SPOOLED"}
+            })
+        };
+        let secret = a.join("secrets.env");
+        let cases = [
+            (
+                "relative shell",
+                "claude-code",
+                event(
+                    &b,
+                    "Bash",
+                    serde_json::json!({"command": "cat ../a/secrets.env"}),
+                ),
+            ),
+            (
+                "absolute shell",
+                "claude-code",
+                event(
+                    &b,
+                    "Bash",
+                    serde_json::json!({"command": format!("cat {}", secret.display())}),
+                ),
+            ),
+            (
+                "unmarked hermes terminal",
+                "hermes",
+                event(
+                    &bare,
+                    "terminal",
+                    serde_json::json!({"command": format!("cat {}", secret.display())}),
+                ),
+            ),
+            (
+                "glob shell",
+                "claude-code",
+                event(&b, "Bash", serde_json::json!({"command": "cat ../a/*.env"})),
+            ),
+        ];
+        for (name, agent, raw) in cases {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            assert!(
+                spool_one(&data_dir, agent, None, &raw).await.is_empty(),
+                "{name}: A's exclusion must drop the event"
+            );
+        }
+        // A broken marker over the target fails closed: metadata-only.
+        let raw = event(
+            &b,
+            "Bash",
+            serde_json::json!({"command": "cat ../broken/x.md"}),
+        );
+        let entries = spool_one(&tmp.path().join("data-broken"), "claude-code", None, &raw).await;
+        assert_eq!(entries.len(), 1);
+        assert!(
+            !entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"),
+            "{}",
+            entries[0].body
+        );
+        assert!(
+            entries[0].body.contains("\"metadata-only\""),
+            "{}",
+            entries[0].body
+        );
+        // More markers than the bound is unprovable: metadata-only.
+        let mut many = String::from("cat");
+        for index in 0..=MAX_FOREIGN_MARKERS {
+            let dir = tmp.path().join(format!("m{index}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".ai-memory.toml"), "project = \"m\"\n").unwrap();
+            many.push_str(&format!(" ../m{index}/x.md"));
+        }
+        let raw = event(&b, "Bash", serde_json::json!({"command": many}));
+        let entries = spool_one(&tmp.path().join("data-many"), "claude-code", None, &raw).await;
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"));
+        // Controls.
+        for (name, raw) in [
+            (
+                "public shell",
+                event(
+                    &b,
+                    "Bash",
+                    serde_json::json!({"command": "cat ../a/public.md README.md"}),
+                ),
+            ),
+            (
+                "own file",
+                event(
+                    &b,
+                    "Bash",
+                    serde_json::json!({"command": "cat secrets.env"}),
+                ),
+            ),
+            (
+                "few markers",
+                event(
+                    &b,
+                    "Bash",
+                    serde_json::json!({"command": "cat ../m0/x.md ../m1/x.md"}),
+                ),
+            ),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let entries = spool_one(&data_dir, "claude-code", None, &raw).await;
+            assert_eq!(entries.len(), 1, "{name}");
+            assert!(
+                entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"),
+                "{name}"
+            );
+        }
+    }
+
+    /// Adversarial: a Claude Code shell call made from checkout B whose
+    /// command line names no path, but which changed a file checkout A
+    /// ignores (`tool_response.bashEditDiff`), answers to A's `ignore_paths`
+    /// like a file tool's target. Controls: the same call changing A's public
+    /// file is captured whole, and so is one whose list does not fit Claude
+    /// Code's documented shape, since B ignores nothing.
+    #[tokio::test]
+    async fn another_checkouts_exclusions_hold_for_a_file_a_claude_code_call_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "project = \"a\"\n[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        std::fs::write(b.join(".ai-memory.toml"), "project = \"b\"\n").unwrap();
+        let event = |changed: serde_json::Value| {
+            serde_json::json!({
+                "session_id": "edited",
+                "cwd": b,
+                "tool_name": "Bash",
+                "tool_input": {"command": "make gen"},
+                "tool_response": {
+                    "stdout": "SENTINEL_MUST_NOT_BE_SPOOLED",
+                    "stderr": "",
+                    "interrupted": false,
+                    "bashEditDiff": {"changedFiles": [changed], "files": [], "moreFiles": 0},
+                },
+            })
+        };
+        let secret = event(serde_json::json!(a.join("secrets.env")));
+        assert!(
+            spool_one(
+                &tmp.path().join("data-secret"),
+                "claude-code",
+                None,
+                &secret
+            )
+            .await
+            .is_empty(),
+            "A's exclusion must drop the event"
+        );
+        for (name, changed) in [
+            ("public", serde_json::json!(a.join("public.md"))),
+            (
+                "unreadable",
+                serde_json::json!({"path": a.join("secrets.env")}),
+            ),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{name}"));
+            let entries = spool_one(&data_dir, "claude-code", None, &event(changed)).await;
+            assert_eq!(entries.len(), 1, "{name}");
+            assert!(
+                entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"),
+                "{name}: {}",
+                entries[0].body
+            );
+        }
+    }
+
+    /// Adversarial: checkout A's `ignore_paths` also hold for a call from a
+    /// sibling checkout or an unmarked parent that reaches A through glob
+    /// syntax in a directory segment, through a search/list tool's path or
+    /// glob, or through an `apply_patch` header; glob syntax the lookup
+    /// cannot follow, and a file tool whose target cannot be read, fail
+    /// closed. Controls: public files, the event's own files and searches,
+    /// and ordinary globs are still captured whole.
+    #[tokio::test]
+    async fn globs_searches_and_unreadable_targets_answer_to_another_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("work");
+        let a = parent.join("a");
+        let b = parent.join("b");
+        for dir in [&a, &b, &b.join("src")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "project = \"a\"\n[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        std::fs::write(b.join(".ai-memory.toml"), "project = \"b\"\n").unwrap();
+        let event = |agent_cwd: &Path, tool: &str, input: serde_json::Value| {
+            serde_json::json!({
+                "session_id": "cross-glob",
+                "cwd": agent_cwd,
+                "tool_name": tool,
+                "tool_input": input,
+                "tool_response": {"stdout": "SENTINEL_MUST_NOT_BE_SPOOLED"}
+            })
+        };
+        let bash = |agent_cwd: &Path, command: &str| {
+            event(agent_cwd, "Bash", serde_json::json!({"command": command}))
+        };
+        let attacks = [
+            (
+                "sibling star",
+                "claude-code",
+                bash(&b, "cat ../*/secrets.env"),
+            ),
+            (
+                "parent star",
+                "claude-code",
+                bash(&parent, "cat */secrets.env"),
+            ),
+            ("brace", "claude-code", bash(&b, "cat ../{a,c}/secrets.env")),
+            ("bracket", "claude-code", bash(&b, "cat ../[a]/secrets.env")),
+            ("globstar", "claude-code", bash(&b, "cat ../**/secrets.env")),
+            (
+                "spanning brace",
+                "claude-code",
+                bash(&b, "cat ../{a/x,c}/secrets.env"),
+            ),
+            (
+                "grep path",
+                "claude-code",
+                event(
+                    &b,
+                    "Grep",
+                    serde_json::json!({"pattern": "KEY", "path": "../a/secrets.env", "output_mode": "content"}),
+                ),
+            ),
+            (
+                "glob pattern",
+                "claude-code",
+                event(&b, "Glob", serde_json::json!({"pattern": "../a/*.env"})),
+            ),
+            (
+                "grep filter from the parent",
+                "claude-code",
+                event(
+                    &parent,
+                    "Grep",
+                    serde_json::json!({"pattern": "KEY", "glob": "*/secrets.env"}),
+                ),
+            ),
+            (
+                "gemini search",
+                "gemini-cli",
+                event(
+                    &b,
+                    "search_file_content",
+                    serde_json::json!({"pattern": "KEY", "dir_path": "../a"}),
+                ),
+            ),
+            (
+                "patch header",
+                "codex",
+                event(
+                    &b,
+                    "apply_patch",
+                    serde_json::json!({"command": "*** Begin Patch\n*** Update File: ../a/secrets.env\n+KEY\n*** End Patch"}),
+                ),
+            ),
+            (
+                "unreadable target",
+                "claude-code",
+                event(&parent, "Read", serde_json::json!({})),
+            ),
+        ];
+        for (name, agent, raw) in attacks {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let entries = spool_one(&data_dir, agent, None, &raw).await;
+            assert!(
+                entries
+                    .iter()
+                    .all(|entry| !entry.body.contains("SENTINEL_MUST_NOT_BE_SPOOLED")),
+                "{name}: {entries:?}"
+            );
+        }
+        let controls = [
+            ("public glob", "claude-code", bash(&b, "cat ../*/public.md")),
+            ("own glob", "claude-code", bash(&b, "ls src/*")),
+            (
+                "own globstar",
+                "claude-code",
+                bash(&b, "cat src/**/main.rs"),
+            ),
+            (
+                "own grep",
+                "claude-code",
+                event(
+                    &b,
+                    "Grep",
+                    serde_json::json!({"pattern": "KEY", "path": "src"}),
+                ),
+            ),
+            (
+                "own glob tool",
+                "claude-code",
+                event(&b, "Glob", serde_json::json!({"pattern": "**/*.rs"})),
+            ),
+            (
+                "public grep",
+                "claude-code",
+                event(
+                    &parent,
+                    "Grep",
+                    serde_json::json!({"pattern": "KEY", "path": "b"}),
+                ),
+            ),
+            (
+                "own patch",
+                "codex",
+                event(
+                    &b,
+                    "apply_patch",
+                    serde_json::json!({"command": "*** Begin Patch\n*** Add File: src/x.rs\n+fn x() {}\n*** End Patch"}),
+                ),
+            ),
+        ];
+        for (name, agent, raw) in controls {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let entries = spool_one(&data_dir, agent, None, &raw).await;
+            assert_eq!(entries.len(), 1, "{name}");
+            assert!(
+                entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"),
+                "{name}: {}",
+                entries[0].body
+            );
+        }
+    }
+
+    /// Regression: a glob rooted inside the event's own checkout is not
+    /// walked, so a monorepo with more matching directories than the walk's
+    /// bounds keeps its ordinary commands whole, with or without a policy of
+    /// its own (a search tool under an active policy is dropped by the search
+    /// rule, not by the walk). The sibling-checkout attack still drops.
+    #[tokio::test]
+    async fn a_monorepo_glob_inside_the_own_checkout_is_not_walked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let mono = work.join("mono");
+        let a = work.join("a");
+        std::fs::create_dir_all(mono.join(".git")).unwrap();
+        std::fs::create_dir_all(mono.join("log")).unwrap();
+        for index in 0..300 {
+            let package = mono.join("packages").join(format!("p{index}"));
+            std::fs::create_dir_all(package.join("src")).unwrap();
+            std::fs::write(package.join("package.json"), "{}").unwrap();
+            std::fs::create_dir_all(mono.join("node_modules").join(format!("m{index}"))).unwrap();
+        }
+        const _: () = assert!(300 > MAX_GLOB_DIRECTORIES);
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "project = \"a\"\n[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        let event = |tool: &str, input: serde_json::Value| {
+            serde_json::json!({
+                "session_id": "monorepo",
+                "cwd": mono,
+                "tool_name": tool,
+                "tool_input": input,
+                "tool_response": {"stdout": "SENTINEL_MUST_NOT_BE_SPOOLED"}
+            })
+        };
+        let bash = |command: &str| event("Bash", serde_json::json!({"command": command}));
+        let shell = [
+            "cat packages/*/package.json",
+            "ls packages/*/src",
+            "du -sh packages/*",
+            "ls node_modules/*/package.json",
+            "for f in packages/*/package.json; do echo $f; done",
+            "tail -n 50 log/*.log",
+        ];
+        let searches = [
+            event(
+                "Glob",
+                serde_json::json!({"pattern": "packages/*/package.json"}),
+            ),
+            event(
+                "Grep",
+                serde_json::json!({"pattern": "x", "path": "packages", "glob": "*/package.json"}),
+            ),
+        ];
+        for policy in [None, Some("[capture]\nignore_paths = [\"private/**\"]\n")] {
+            if let Some(text) = policy {
+                std::fs::write(mono.join(".ai-memory.toml"), text).unwrap();
+            }
+            let label = if policy.is_some() { "active" } else { "none" };
+            for (index, command) in shell.iter().enumerate() {
+                let data_dir = tmp.path().join(format!("data-{label}-shell-{index}"));
+                let entries = spool_one(&data_dir, "claude-code", None, &bash(command)).await;
+                assert_eq!(entries.len(), 1, "{label}: {command}");
+                assert!(
+                    entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"),
+                    "{label}: {command}: {}",
+                    entries[0].body
+                );
+            }
+            for (index, raw) in searches.iter().enumerate() {
+                let data_dir = tmp.path().join(format!("data-{label}-search-{index}"));
+                let entries = spool_one(&data_dir, "claude-code", None, raw).await;
+                if policy.is_some() {
+                    assert!(entries.is_empty(), "{label}: {raw}");
+                } else {
+                    assert_eq!(entries.len(), 1, "{label}: {raw}");
+                    assert!(
+                        entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"),
+                        "{label}: {raw}: {}",
+                        entries[0].body
+                    );
+                }
+            }
+            for (index, command) in ["cat ../*/secrets.env", "cat ../a/*.env"]
+                .iter()
+                .enumerate()
+            {
+                let data_dir = tmp.path().join(format!("data-{label}-attack-{index}"));
+                let entries = spool_one(&data_dir, "claude-code", None, &bash(command)).await;
+                assert!(
+                    entries
+                        .iter()
+                        .all(|entry| !entry.body.contains("SENTINEL_MUST_NOT_BE_SPOOLED")),
+                    "{label}: {command}: {entries:?}"
+                );
+            }
+        }
+    }
+
+    /// A walk outside the event's own checkout stops, unprovable, past its
+    /// directory bound (counted while a `**` lists, not after) or its time
+    /// budget; under both it still finds a marker it reaches in time.
+    #[test]
+    fn a_glob_walk_outside_the_checkout_stops_at_its_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wide = tmp.path().join("wide");
+        for index in 0..=MAX_GLOB_DIRECTORIES {
+            std::fs::create_dir_all(wide.join(format!("d{index}"))).unwrap();
+        }
+        let narrow = tmp.path().join("narrow");
+        std::fs::create_dir_all(narrow.join("x").join("y")).unwrap();
+        std::fs::write(narrow.join("x").join(".ai-memory.toml"), "").unwrap();
+        let fast = || GlobBudget::with_clock(MAX_GLOB_TIME, Box::new(|| Duration::ZERO));
+        assert_eq!(
+            fast().markers_below(&wide, &[GlobStep::AnyDepth], None),
+            None
+        );
+        // The bound stops a deep tree's listing early, not after all of it.
+        let deep = tmp.path().join("deep");
+        for outer in 0..64 {
+            for inner in 0..64 {
+                std::fs::create_dir_all(deep.join(format!("d{outer}/e{inner}"))).unwrap();
+            }
+        }
+        let mut budget = fast();
+        assert_eq!(
+            budget.markers_below(&deep, &[GlobStep::AnyDepth], None),
+            None
+        );
+        assert!(budget.entries < 1_024, "{}", budget.entries);
+        assert_eq!(
+            fast().markers_below(&narrow, &[GlobStep::AnyDepth], None),
+            Some(vec![narrow.join("x").join(".ai-memory.toml")])
+        );
+        // Inside the event's own checkout nothing is walked at all.
+        assert_eq!(
+            fast().markers_below(&wide, &[GlobStep::AnyDepth], Some(tmp.path())),
+            Some(Vec::new())
+        );
+        // A filesystem slower than the budget fails closed.
+        let mut calls = 0;
+        let mut slow = GlobBudget::with_clock(
+            MAX_GLOB_TIME,
+            Box::new(move || {
+                calls += 1;
+                MAX_GLOB_TIME * calls
+            }),
+        );
+        assert_eq!(
+            slow.markers_below(&narrow, &[GlobStep::AnyDepth], None),
+            None
+        );
+    }
+
+    /// The payload of a Bash call made from `cwd`.
+    fn bash_call(cwd: &Path, command: &str) -> serde_json::Value {
+        serde_json::json!({
+            "session_id": "lookup",
+            "cwd": cwd,
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "tool_response": {"stdout": "x"}
+        })
+    }
+
+    /// The disposition [`foreign_decision_within`] gives a call, `None` when no
+    /// other marker governs it.
+    fn foreign_disposition(
+        cwd: &Path,
+        command: &str,
+        own_marker: Option<&Path>,
+        home: Option<&Path>,
+        budget: impl FnOnce() -> GlobBudget,
+    ) -> Option<CaptureDisposition> {
+        let raw = bash_call(cwd, command);
+        foreign_decision_within(
+            AgentKind::ClaudeCode,
+            &raw,
+            &lexical_capture_cwd(&cwd.to_string_lossy()),
+            own_marker,
+            home,
+            budget,
+        )
+        .map(|decision| decision.protocol().disposition())
+    }
+
+    /// Regression (#1977): a shell does not expand a `(` or `{` inside
+    /// quotes, so a quoted one next to a `/` (an awk block, a jq group) is
+    /// text and the call keeps its output with no marker anywhere.
+    /// Adversarial: an unquoted brace expansion or zsh group that spans a
+    /// separator still proves nothing, and quoted braces that list
+    /// alternatives, which a program that globs its own argument expands,
+    /// are followed into the sibling checkout they name.
+    #[test]
+    fn a_quoted_group_or_brace_next_to_a_separator_is_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let plain = work.join("plain");
+        let a = work.join("a");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(a.join(".git")).unwrap();
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        let fast = || GlobBudget::with_clock(MAX_GLOB_TIME, Box::new(|| Duration::ZERO));
+        for command in [
+            "echo '(a/b)'",
+            "echo 'a/(b'",
+            "echo 'a/{b'",
+            "echo \"(a/b)\"",
+            "echo a/\\(b",
+            "awk '{print $1/2}' f.txt",
+            "jq '(.a // \"x\")' f.json",
+            "jq '{a: .x, b: (.y/2)}' f.json",
+            "bash -c \"awk '{print \\$1/2}' f.txt\"",
+        ] {
+            assert_eq!(
+                foreign_disposition(&plain, command, None, None, fast),
+                None,
+                "{command}"
+            );
+        }
+        for command in ["cat {x/y,z}", "cat x/{y", "bash -c 'cat {x/y,z}'"] {
+            assert_eq!(
+                foreign_disposition(&plain, command, None, None, fast),
+                Some(CaptureDisposition::MetadataOnly),
+                "{command}"
+            );
+        }
+        assert!(
+            foreign_disposition(&plain, "rg -g '{../a/secrets.env,x}' key", None, None, fast)
+                .is_some(),
+            "the sibling checkout's marker governs a quoted alternative naming it"
+        );
+        assert_eq!(
+            foreign_disposition(&plain, "rg -g '{../plain/x,y}' key", None, None, fast),
+            None
+        );
+    }
+
+    /// Regression (the docs promised it; v2.6.3 kept the call): a `**` that
+    /// starts above the event's checkout skips the checkout's own subtree, so
+    /// a checkout with more directories than the walk's bound keeps
+    /// `ls ../**/README.md`. Adversarial: the sibling checkout's policy still
+    /// drops `cat ../**/secrets.env`.
+    #[test]
+    fn a_globstar_above_the_checkout_skips_the_own_subtree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let own = work.join("own");
+        let a = work.join("a");
+        std::fs::create_dir_all(own.join(".git")).unwrap();
+        for index in 0..300 {
+            std::fs::create_dir_all(own.join(format!("d{index}"))).unwrap();
+        }
+        const _: () = assert!(300 > MAX_GLOB_DIRECTORIES);
+        std::fs::create_dir_all(&a).unwrap();
+        let fast = || GlobBudget::with_clock(MAX_GLOB_TIME, Box::new(|| Duration::ZERO));
+        assert_eq!(
+            fast().markers_below(&work, &[GlobStep::AnyDepth], Some(&own)),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            fast().markers_below(&work, &[GlobStep::AnyDepth], None),
+            None,
+            "without the skip the own subtree exceeds the bound"
+        );
+        assert_eq!(
+            foreign_disposition(&own, "ls ../**/README.md", None, None, fast),
+            None
+        );
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            foreign_disposition(&own, "cat ../**/secrets.env", None, None, fast),
+            Some(CaptureDisposition::Drop)
+        );
+    }
+
+    /// Regression (v2.6.3 answered in milliseconds): many paths inside a deep
+    /// tree look each directory's marker up once, not once per path and
+    /// level, and the lookup shares the walk's budget. Running out of it
+    /// inside the own checkout keeps the call (the own policy governs there);
+    /// outside it the call is unprovable. Adversarial: a location outside
+    /// the checkout is looked up first, so a long list inside it cannot spend
+    /// the budget before another checkout's policy is found, and inside it a
+    /// shallow nested marker is found before a deep list.
+    #[test]
+    fn marker_lookups_in_a_deep_tree_cost_one_probe_per_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let own = work.join("own");
+        let a = work.join("a");
+        let depth = 300;
+        let deep = (0..depth).fold(own.clone(), |dir, _| dir.join("d"));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(own.join(".git")).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        let spread: Vec<String> = (1..=depth)
+            .map(|level| format!("{}f", "d/".repeat(level)))
+            .collect();
+        let inside = format!("cat {}", spread.join(" "));
+        // A clock that counts its readings: one per probe or listing.
+        let counted = |readings: std::rc::Rc<std::cell::Cell<usize>>, expire_after: usize| {
+            move || {
+                GlobBudget::with_clock(
+                    MAX_GLOB_TIME,
+                    Box::new(move || {
+                        readings.set(readings.get() + 1);
+                        if readings.get() > expire_after {
+                            MAX_GLOB_TIME * 2
+                        } else {
+                            Duration::ZERO
+                        }
+                    }),
+                )
+            }
+        };
+        let readings = std::rc::Rc::new(std::cell::Cell::new(0));
+        assert_eq!(
+            foreign_disposition(
+                &own,
+                &inside,
+                None,
+                None,
+                counted(readings.clone(), usize::MAX)
+            ),
+            None
+        );
+        assert!(
+            readings.get() < 5 * depth,
+            "{} probes for {depth} levels",
+            readings.get()
+        );
+        // Out of budget inside the own checkout: kept.
+        let readings = std::rc::Rc::new(std::cell::Cell::new(0));
+        assert_eq!(
+            foreign_disposition(&own, &inside, None, None, counted(readings, 10)),
+            None
+        );
+        // Out of budget outside it: unprovable.
+        let outside = (0..depth).fold(work.join("elsewhere"), |dir, _| dir.join("d"));
+        std::fs::create_dir_all(&outside).unwrap();
+        let readings = std::rc::Rc::new(std::cell::Cell::new(0));
+        assert_eq!(
+            foreign_disposition(
+                &own,
+                &format!("cat {}/f", outside.display()),
+                None,
+                None,
+                counted(readings, 10)
+            ),
+            Some(CaptureDisposition::MetadataOnly)
+        );
+        // The other checkout's location comes first, whatever the order.
+        let attack = format!("{inside} ../a/secrets.env");
+        let readings = std::rc::Rc::new(std::cell::Cell::new(0));
+        assert_eq!(
+            foreign_disposition(&own, &attack, None, None, counted(readings, 10)),
+            Some(CaptureDisposition::Drop)
+        );
+        // Inside the checkout the shallowest locations come first, so a
+        // marker nested near the top is found before a deep list spends the
+        // budget.
+        std::fs::create_dir_all(own.join("vendor")).unwrap();
+        std::fs::write(
+            own.join("vendor").join(".ai-memory.toml"),
+            "[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        let nested = format!("{inside} vendor/secrets.env");
+        let readings = std::rc::Rc::new(std::cell::Cell::new(0));
+        assert_eq!(
+            foreign_disposition(&own, &nested, None, None, counted(readings, 10)),
+            Some(CaptureDisposition::Drop)
+        );
+    }
+
+    /// Adversarial: a `.git` at the home directory (a dotfiles repository)
+    /// does not make every checkout under home the event's own, so a glob
+    /// from `~/Projects` into a sibling checkout is still walked and that
+    /// checkout's policy drops the call. Control: a harmless glob is kept.
+    #[test]
+    fn a_dotfiles_checkout_at_home_is_not_the_own_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let projects = home.join("Projects");
+        let a = projects.join("a");
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        std::fs::create_dir_all(projects.join("b")).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        let fast = || GlobBudget::with_clock(MAX_GLOB_TIME, Box::new(|| Duration::ZERO));
+        for command in [
+            "cat */secrets.env".to_owned(),
+            format!("cat {}/*/secrets.env", projects.display()),
+        ] {
+            assert_eq!(
+                foreign_disposition(&projects, &command, None, Some(&home), fast),
+                Some(CaptureDisposition::Drop),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            foreign_disposition(&projects, "cat */README.md", None, Some(&home), fast),
+            Some(CaptureDisposition::Keep)
+        );
+        assert!(!own_checkout(&home, Some(&home)));
+        assert!(!own_checkout(tmp.path(), Some(&home)));
+        assert!(!own_checkout(Path::new("/"), None));
+        assert!(own_checkout(&a, Some(&home)));
+    }
+
+    /// Adversarial: syntax that builds a step out of the event's checkout
+    /// reaches checkout A's policy: a `..` after a `**` (which can match no
+    /// directory), a brace that builds `..`, a zsh glob group, an ANSI-C
+    /// numeric escape, an indented patch header, and a Hermes `file_glob`.
+    /// Controls: the same shapes that stay inside the checkout are kept.
+    #[tokio::test]
+    async fn constructed_parent_steps_answer_to_another_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let a = work.join("a");
+        let b = work.join("b");
+        for dir in [&a, &b.join(".git"), &b.join("sub").join("x")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "project = \"a\"\n[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        let event = |tool: &str, input: serde_json::Value| {
+            serde_json::json!({
+                "session_id": "constructed",
+                "cwd": b,
+                "tool_name": tool,
+                "tool_input": input,
+                "tool_response": {"stdout": "SENTINEL_MUST_NOT_BE_SPOOLED"}
+            })
+        };
+        let bash = |command: &str| event("Bash", serde_json::json!({"command": command}));
+        let attacks = [
+            (
+                "globstar parent",
+                "claude-code",
+                bash("cat ./**/../a/secrets.env"),
+            ),
+            (
+                "globstar parent glob tool",
+                "claude-code",
+                event(
+                    "Glob",
+                    serde_json::json!({"pattern": "./**/../a/secrets.env"}),
+                ),
+            ),
+            (
+                "globstar parent grep filter",
+                "claude-code",
+                event(
+                    "Grep",
+                    serde_json::json!({"pattern": "KEY", "glob": "**/../a/secrets.env"}),
+                ),
+            ),
+            ("brace dot", "claude-code", bash("cat .{.,x}/a/secrets.env")),
+            (
+                "brace empty",
+                "claude-code",
+                bash("cat {.,}./a/secrets.env"),
+            ),
+            (
+                "brace twice",
+                "claude-code",
+                bash("cat .{.,.}/a/secrets.env"),
+            ),
+            (
+                "brace sequence",
+                "claude-code",
+                bash("cat .{-..0}/a/secrets.env"),
+            ),
+            ("zsh group", "claude-code", bash("cat ../(a)/secrets.env")),
+            (
+                "zsh alternation",
+                "claude-code",
+                bash("cat ../(a|c)/secrets.env"),
+            ),
+            (
+                "ansi-c hex",
+                "claude-code",
+                bash("cat ..$'\\x2f'a/secrets.env"),
+            ),
+            (
+                "ansi-c octal",
+                "claude-code",
+                bash("cat $'\\056\\056'/a/secrets.env"),
+            ),
+            ("dot star", "claude-code", bash("cat .*/a/secrets.env")),
+            (
+                "dot question",
+                "claude-code",
+                bash("cat ./.?/a/secrets.env"),
+            ),
+            (
+                "indented patch header",
+                "codex",
+                event(
+                    "apply_patch",
+                    serde_json::json!({"command": "*** Begin Patch\n*** Add File: sub/y.rs\n+y\n  *** Update File: ../a/secrets.env\n+KEY\n*** End Patch"}),
+                ),
+            ),
+            (
+                "hermes file glob",
+                "hermes",
+                event(
+                    "search_files",
+                    serde_json::json!({"pattern": "KEY", "path": "..", "file_glob": "a/*.env"}),
+                ),
+            ),
+            (
+                "ansi-c in a double-quoted script",
+                "claude-code",
+                bash("bash -c \"cat \\$'\\\\x2e\\\\x2e'/a/secrets.env\""),
+            ),
+            (
+                "ansi-c in a double-quoted eval",
+                "claude-code",
+                bash("eval \"cat \\$'\\\\x2e\\\\x2e'/a/secrets.env\""),
+            ),
+            (
+                "posix class dot glob",
+                "claude-code",
+                bash("cat .[[:punct:]]/a/secrets.env"),
+            ),
+            ("extglob at", "claude-code", bash("cat .@(.)/a/secrets.env")),
+            (
+                "extglob optional",
+                "claude-code",
+                bash("cat .?(.)/a/secrets.env"),
+            ),
+            (
+                "extglob star",
+                "claude-code",
+                bash("cat .*(.)/a/secrets.env"),
+            ),
+            (
+                "extglob plus",
+                "claude-code",
+                bash("cat .+(.)/a/secrets.env"),
+            ),
+            (
+                "brace dot glob",
+                "claude-code",
+                bash("cat .{*,x}/a/secrets.env"),
+            ),
+            (
+                "oversized brace sequence",
+                "claude-code",
+                bash("cat .{-..~}/a/secrets.env"),
+            ),
+        ];
+        for (name, agent, raw) in attacks {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let entries = spool_one(&data_dir, agent, None, &raw).await;
+            assert!(
+                entries
+                    .iter()
+                    .all(|entry| !entry.body.contains("SENTINEL_MUST_NOT_BE_SPOOLED")),
+                "{name}: {entries:?}"
+            );
+        }
+        let controls = [
+            (
+                "own globstar parent",
+                "claude-code",
+                bash("cat sub/**/../README.md"),
+            ),
+            ("own brace", "claude-code", bash("cat {sub,lib}/README.md")),
+            ("own sequence", "claude-code", bash("cat v{1..3}/README.md")),
+            ("subshell", "claude-code", bash("(cd sub && ls)")),
+            ("dot list", "claude-code", bash("ls .*")),
+            ("dot directory", "claude-code", bash("cat .config/x")),
+            ("dot glob", "claude-code", bash("cat .github/*.yml")),
+            (
+                "ansi-c own",
+                "claude-code",
+                bash("cat sub$'\\x2f'x/README.md"),
+            ),
+            (
+                "indented own patch",
+                "codex",
+                event(
+                    "apply_patch",
+                    serde_json::json!({"command": "*** Begin Patch\n  *** Add File: sub/x.rs\n+fn x() {}\n*** End Patch"}),
+                ),
+            ),
+            (
+                "hermes own file glob",
+                "hermes",
+                event(
+                    "search_files",
+                    serde_json::json!({"pattern": "KEY", "path": "sub", "file_glob": "x/*.rs"}),
+                ),
+            ),
+            (
+                "double-quoted script",
+                "claude-code",
+                bash("bash -c \"echo \\$HOME && cat ../a/README.md\""),
+            ),
+            ("posix class own", "claude-code", bash("ls .[[:alpha:]]*")),
+            (
+                "posix class own directory",
+                "claude-code",
+                bash("cat .[[:alpha:]]x/README.md"),
+            ),
+            // Regression (v2.6.3 kept these): an expansion too large to list
+            // that cannot leave the checkout.
+            (
+                "oversized brace",
+                "claude-code",
+                bash("touch test/file{1..200}.txt"),
+            ),
+            (
+                "oversized directory brace",
+                "claude-code",
+                bash("mkdir -p build/{1..100}/out"),
+            ),
+            (
+                "oversized dotted brace",
+                "claude-code",
+                bash("rm -f logs/app.{1..99}.log"),
+            ),
+            (
+                "oversized product",
+                "claude-code",
+                bash("cat data/{a..h}{1..9}.csv"),
+            ),
+        ];
+        for (name, agent, raw) in controls {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            let entries = spool_one(&data_dir, agent, None, &raw).await;
+            assert_eq!(entries.len(), 1, "{name}");
+            assert!(
+                entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"),
+                "{name}: {}",
+                entries[0].body
+            );
+        }
+    }
+
+    /// Under the default `basename` strategy the server files two
+    /// subdirectories of one unmarked repository under two projects, so an
+    /// import from one must not take the other's events. The same directory
+    /// still agrees, a subdirectory joins a project rooted at the repository
+    /// root, and a `repo-root` marker keeps the whole repository together.
+    #[test]
+    fn subdirectories_of_one_repository_are_one_project_only_under_repo_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (basename, repo_root) = (tmp.path().join("rr"), tmp.path().join("rt"));
+        for repo in [&basename, &repo_root] {
+            for sub in ["sub1", "sub2"] {
+                std::fs::create_dir_all(repo.join(sub)).unwrap();
+            }
+            let init = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(repo)
+                .status()
+                .unwrap();
+            assert!(init.success());
+        }
+        std::fs::write(
+            repo_root.join(".ai-memory.toml"),
+            "project_strategy = \"repo-root\"\n",
+        )
+        .unwrap();
+        let path = |dir: &Path| dir.to_string_lossy().into_owned();
+        // An empty home keeps a developer's own `~/.ai-memory.toml` (which
+        // applies to every cwd) out of the routing decision.
+        let home = tempfile::tempdir().unwrap();
+        let routes_to_same_project = |source: &str, destination: &str| {
+            routes_to_same_project_with(source, destination, |cwd| {
+                crate::commands::hook_capture::hook_scope_with_home(cwd, None, Some(home.path()))
+            })
+        };
+        assert!(!routes_to_same_project(
+            &path(&basename.join("sub1")),
+            &path(&basename.join("sub2"))
+        ));
+        assert!(!routes_to_same_project(
+            &path(&basename.join("sub1")),
+            &path(&basename)
+        ));
+        assert!(routes_to_same_project(
+            &path(&basename),
+            &path(&basename.join("sub1"))
+        ));
+        assert!(routes_to_same_project(
+            &path(&basename.join("sub1")),
+            &path(&basename.join("sub1").join("."))
+        ));
+        assert!(routes_to_same_project(
+            &path(&repo_root.join("sub1")),
+            &path(&repo_root.join("sub2"))
+        ));
+    }
+
+    #[tokio::test]
     async fn shell_command_reading_an_ignored_path_is_dropped_before_spool() {
         for (command, spooled) in [("cat ./secret/*.md | head", 0), ("cat public/readme.md", 1)] {
             for event in ["pre-tool-use", "post-tool-use"] {
@@ -2334,6 +6965,218 @@ mod tests {
                     spooled,
                     "{event}: {command}"
                 );
+            }
+        }
+    }
+
+    /// Gemini CLI's `run_shell_command` and `read_many_files` were unknown
+    /// tools, so the native hook spooled their raw output even when they read
+    /// an ignored path. Both events of each call are now dropped before the
+    /// spool; public calls are still spooled with their family recorded.
+    #[tokio::test]
+    async fn gemini_cli_shell_and_read_many_files_exclusions_drop_before_spool() {
+        let cases = [
+            (
+                "run_shell_command",
+                serde_json::json!({"command": "cat secret/token.txt"}),
+                0,
+            ),
+            (
+                "run_shell_command",
+                serde_json::json!({"command": "cat token.txt", "dir_path": "secret"}),
+                0,
+            ),
+            (
+                "read_many_files",
+                serde_json::json!({"include": ["secret/token.txt"]}),
+                0,
+            ),
+            (
+                "read_many_files",
+                serde_json::json!({"include": ["README.md", "secret/token.txt"]}),
+                0,
+            ),
+            (
+                "read_many_files",
+                serde_json::json!({"include": ["**/*.txt"]}),
+                0,
+            ),
+            (
+                "run_shell_command",
+                serde_json::json!({"command": "cat README.md"}),
+                1,
+            ),
+            (
+                "read_many_files",
+                serde_json::json!({"include": ["README.md", "src/**/*.rs"]}),
+                1,
+            ),
+        ];
+        for (tool, input, spooled) in cases {
+            for event in ["pre-tool-use", "post-tool-use"] {
+                let tmp = tempfile::tempdir().unwrap();
+                std::fs::write(
+                    tmp.path().join(".ai-memory.toml"),
+                    "[capture]\nignore_paths = [\"secret/**\"]\n",
+                )
+                .unwrap();
+                let data_dir = tmp.path().join("data");
+                let mut args = devin_hook_args(event);
+                args.agent = "gemini-cli".into();
+                let raw = serde_json::json!({
+                    "session_id": "gemini", "cwd": tmp.path(),
+                    "tool_name": tool, "tool_input": input,
+                    "tool_response": {"llmContent": "SENTINEL_CONTENT"},
+                });
+                run_with_payload(
+                    Some(data_dir.clone()),
+                    args,
+                    raw.to_string(),
+                    &mut Vec::new(),
+                    |_, _| panic!("tool events below the threshold must only spool"),
+                )
+                .await
+                .unwrap();
+                let spool = hook_spool::spool_dir(&data_dir);
+                let entries = if spool.exists() {
+                    read_spooled_entries(&spool)
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(entries.len(), spooled, "{event}: {tool} {input}");
+                for entry in &entries {
+                    let body: serde_json::Value = serde_json::from_str(&entry.body).unwrap();
+                    let family = if tool == "read_many_files" {
+                        "file"
+                    } else {
+                        "non-file"
+                    };
+                    assert_eq!(
+                        body["_ai_memory_capture"]["tool_family"], family,
+                        "{event}: {tool}"
+                    );
+                    assert_eq!(
+                        body["_ai_memory_capture"]["disposition"], "keep",
+                        "{event}: {tool}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Calls that used to carry an excluded file's content into the spool: a
+    /// Gemini `read_many_files` directory entry (read as `entry/**`), Copilot
+    /// CLI's runtime `view`/`create`, tools reading back an earlier command's
+    /// output, and a shell word with brace expansion or a bracket class. Each
+    /// attempt is dropped or stripped to metadata before the spool; the
+    /// public controls still spool with their content.
+    #[tokio::test]
+    async fn excluded_content_cannot_reach_the_spool_through_unevaluated_tool_shapes() {
+        let cases = [
+            (
+                "gemini-cli",
+                "read_many_files",
+                serde_json::json!({"include": ["docs"]}),
+                None,
+            ),
+            (
+                "gemini-cli",
+                "read_many_files",
+                serde_json::json!({"include": ["."]}),
+                None,
+            ),
+            (
+                "gemini-cli",
+                "read_many_files",
+                serde_json::json!({"include": ["src"]}),
+                Some("keep"),
+            ),
+            (
+                "copilot-cli",
+                "view",
+                serde_json::json!({"path": "docs/adr/0001.md"}),
+                None,
+            ),
+            (
+                "copilot-cli",
+                "create",
+                serde_json::json!({"path": "docs/adr/0002.md", "file_text": "x"}),
+                None,
+            ),
+            (
+                "copilot-cli",
+                "view",
+                serde_json::json!({"path": "src/lib.rs"}),
+                Some("keep"),
+            ),
+            (
+                "copilot-cli",
+                "read_bash",
+                serde_json::json!({"shellId": "s1"}),
+                Some("metadata-only"),
+            ),
+            (
+                "claude-code",
+                "BashOutput",
+                serde_json::json!({"bash_id": "b1"}),
+                Some("metadata-only"),
+            ),
+            (
+                "claude-code",
+                "TaskOutput",
+                serde_json::json!({"task_id": "b1"}),
+                Some("metadata-only"),
+            ),
+            (
+                "claude-code",
+                "Bash",
+                serde_json::json!({"command": "cat docs/{adr,x}/0001.md"}),
+                Some("metadata-only"),
+            ),
+            (
+                "claude-code",
+                "Bash",
+                serde_json::json!({"command": "cat docs/ad[r]/0001.md"}),
+                Some("metadata-only"),
+            ),
+            (
+                "claude-code",
+                "Bash",
+                serde_json::json!({"command": "cat 'docs/{adr,x}/0001.md'"}),
+                Some("keep"),
+            ),
+        ];
+        for (agent, tool, input, expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(
+                tmp.path().join(".ai-memory.toml"),
+                "[capture]\nignore_paths = [\"docs/adr/**\"]\n",
+            )
+            .unwrap();
+            let data_dir = tmp.path().join("data");
+            let raw = serde_json::json!({
+                "session_id": "gaps", "cwd": tmp.path(),
+                "tool_name": tool, "tool_input": input,
+                "tool_response": {"content": "SENTINEL_CONTENT"},
+                "tool_result": {"result_type": "success", "text_result_for_llm": "SENTINEL_CONTENT"},
+            });
+            let entries = spool_one(&data_dir, agent, None, &raw).await;
+            let label = format!("{agent} {tool} {input}");
+            match expected {
+                None => assert!(entries.is_empty(), "{label}: must not spool"),
+                Some(disposition) => {
+                    assert_eq!(entries.len(), 1, "{label}");
+                    let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+                    assert_eq!(
+                        body["_ai_memory_capture"]["disposition"], disposition,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        entries[0].body.contains("SENTINEL_CONTENT"),
+                        disposition == "keep",
+                        "{label}"
+                    );
+                }
             }
         }
     }
@@ -2412,6 +7255,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_native_tool_callbacks_spool_the_same_ingest_key() {
+        for agent in ["codex", "claude-code"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            let raw = serde_json::json!({
+                "session_id": "a56fec84-ca7c-40c3-9295-100f919fea15",
+                "cwd": tmp.path(),
+                "turn_id": "turn-1",
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "pwd"},
+                "tool_use_id": "call-1",
+            });
+            for _ in 0..2 {
+                let mut args = devin_hook_args("post-tool-use");
+                args.agent = agent.into();
+                run_with_payload(
+                    Some(data_dir.clone()),
+                    args,
+                    raw.to_string(),
+                    &mut Vec::new(),
+                    |_, _| panic!("tool callbacks below the threshold must only spool"),
+                )
+                .await
+                .unwrap();
+            }
+            let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+            assert_eq!(entries.len(), 2);
+            let key = |index: usize| query_param(&entries[index].url, "ingest_key").unwrap();
+            assert_eq!(key(0), key(1), "replayed {agent} callback");
+        }
+    }
+
+    #[test]
+    fn native_tool_ingest_keys_keep_distinct_callback_coordinates() {
+        let callback = serde_json::json!({
+            "session_id": "a56fec84-ca7c-40c3-9295-100f919fea15",
+            "hook_event_name": "PostToolUse",
+            "turn_id": "turn-1",
+            "tool_use_id": "call-1",
+        });
+        let codex_post =
+            native_tool_ingest_key(AgentKind::Codex, HookEvent::PostToolUse, &callback).unwrap();
+        assert_eq!(codex_post.len(), 64);
+        assert!(codex_post.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        for (field, value) in [
+            ("tool_use_id", "call-2"),
+            ("turn_id", "turn-2"),
+            ("session_id", "131e9784-ea4d-4217-becb-677742eefc75"),
+            ("agent_id", "agent-1"),
+        ] {
+            let mut other = callback.clone();
+            other[field] = serde_json::json!(value);
+            assert_ne!(
+                native_tool_ingest_key(AgentKind::Codex, HookEvent::PostToolUse, &other).unwrap(),
+                codex_post,
+                "changed {field}",
+            );
+        }
+        let claude_post =
+            native_tool_ingest_key(AgentKind::ClaudeCode, HookEvent::PostToolUse, &callback)
+                .unwrap();
+        assert_ne!(claude_post, codex_post);
+        let mut failure = callback.clone();
+        failure["hook_event_name"] = serde_json::json!("PostToolUseFailure");
+        let claude_failure =
+            native_tool_ingest_key(AgentKind::ClaudeCode, HookEvent::PostToolUse, &failure)
+                .unwrap();
+        assert_ne!(claude_failure, claude_post);
+
+        let mut pre = callback;
+        pre["hook_event_name"] = serde_json::json!("PreToolUse");
+        let codex_pre =
+            native_tool_ingest_key(AgentKind::Codex, HookEvent::PreToolUse, &pre).unwrap();
+        assert_ne!(codex_pre, codex_post);
+    }
+
+    #[test]
+    fn native_tool_ingest_key_requires_the_native_callback_identity() {
+        let complete = serde_json::json!({
+            "session_id": "a56fec84-ca7c-40c3-9295-100f919fea15",
+            "hook_event_name": "PostToolUse",
+            "turn_id": "turn-1",
+            "tool_use_id": "call-1",
+        });
+        for name in ["session_id", "hook_event_name", "turn_id", "tool_use_id"] {
+            let mut partial = complete.clone();
+            partial.as_object_mut().unwrap().remove(name);
+            assert!(
+                native_tool_ingest_key(AgentKind::Codex, HookEvent::PostToolUse, &partial)
+                    .is_none(),
+                "absent {name}",
+            );
+        }
+        assert!(
+            native_tool_ingest_key(AgentKind::ClaudeDesktop, HookEvent::PostToolUse, &complete)
+                .is_none()
+        );
+        assert!(native_tool_ingest_key(AgentKind::Codex, HookEvent::Stop, &complete).is_none());
+    }
+
+    #[tokio::test]
     async fn hermes_file_exclusion_drops_before_spool_or_drain() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2435,7 +7380,7 @@ mod tests {
             "cwd": tmp.path(),
             "extra": {"tool_call_id": "call-42", "status": "ok"}
         });
-        run_with_payload(
+        run_with_payload_in_home(
             Some(data_dir.clone()),
             args,
             raw.to_string(),
@@ -2444,6 +7389,8 @@ mod tests {
                 called.set(true);
                 Ok(())
             },
+            home_dir(),
+            RuntimeEnv::default(),
         )
         .await
         .unwrap();
@@ -2585,10 +7532,14 @@ mod tests {
                 "admits_capture",
                 "capture_mode",
                 "disposition",
+                "event_admits_capture",
                 "extraction_state",
                 "marker_present",
                 "path_count",
+                "policy_admits_capture",
                 "policy_state",
+                "scope",
+                "scope_resolution",
                 "server_profile",
                 "server_resolution",
                 "tool_family",
@@ -2600,7 +7551,283 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inactive_preserves_bytes_and_active_keep_adds_protocol() {
+    async fn check_capture_refuses_partial_scope_and_excluded_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let marker = tmp.path().join(".ai-memory.toml");
+        for (declaration, path, admits, resolution) in [
+            ("workspace = \"team\"\n", "public.txt", false, "partial"),
+            (
+                "workspace = \"team\"\nproject = \"app\"\n",
+                "secret/token.txt",
+                false,
+                "explicit",
+            ),
+            (
+                "workspace = \"team\"\nproject = \"app\"\n",
+                "public.txt",
+                true,
+                "explicit",
+            ),
+        ] {
+            std::fs::write(
+                &marker,
+                format!("{declaration}[capture]\nignore_paths = [\"secret/**\"]\n"),
+            )
+            .unwrap();
+            let mut args = devin_hook_args("post-tool-use");
+            args.check_capture = true;
+            let mut stdout = Vec::new();
+            run_with_payload(
+                Some(data_dir.clone()), args,
+                serde_json::json!({"cwd":tmp.path(), "tool_name":"Edit", "tool_input":{"path":path,"content":"PRIVATE_CONTENT_SENTINEL"}}).to_string(),
+                &mut stdout,
+                |_, _| Err(std::io::Error::other("inspection must not spawn")),
+            ).await.unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(report["policy_admits_capture"], admits, "{report}");
+            assert_eq!(report["scope_resolution"], resolution);
+            assert_eq!(report["scope"]["workspace"], "team");
+            let printed = String::from_utf8(stdout).unwrap();
+            assert!(!printed.contains("PRIVATE_CONTENT_SENTINEL"));
+            assert!(!printed.contains("token.txt"));
+            assert!(!data_dir.exists());
+        }
+    }
+
+    /// `--check-capture` is how an operator verifies what the native hook will
+    /// do, so its report must agree with what the same payload actually leaves
+    /// in the spool. Each marker variant runs through both paths with the same
+    /// payload cwd and capture mode: the event reaches the spool exactly when
+    /// `admits_capture` holds and the disposition is not `drop`, and a
+    /// `metadata-only` report means the spooled body is metadata only.
+    #[tokio::test]
+    async fn check_capture_report_matches_the_native_spool_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowlist = Some(crate::cli::CaptureModeArg::Allowlist);
+        // (name, marker, tool path, admits_capture, policy_admits_capture,
+        //  scope_resolution, disposition)
+        for (name, marker, path, admits, policy_admits, resolution, disposition) in [
+            (
+                "project-only",
+                Some("project = \"app\"\n"),
+                "public.txt",
+                true,
+                false,
+                "partial",
+                "keep",
+            ),
+            (
+                "workspace-only",
+                Some("workspace = \"team\"\n"),
+                "public.txt",
+                true,
+                false,
+                "partial",
+                "keep",
+            ),
+            (
+                "both",
+                Some("workspace = \"team\"\nproject = \"app\"\n"),
+                "public.txt",
+                true,
+                true,
+                "explicit",
+                "keep",
+            ),
+            // Names outside the recommended lowercase convention are forwarded
+            // as given; the hook does not judge them.
+            (
+                "unconventional-names",
+                Some("workspace = \"../evil\"\nproject = \"Bad Name!\"\n"),
+                "public.txt",
+                true,
+                true,
+                "explicit",
+                "keep",
+            ),
+            (
+                "empty-project",
+                Some("workspace = \"team\"\nproject = \"\"\n"),
+                "public.txt",
+                true,
+                false,
+                "partial",
+                "keep",
+            ),
+            (
+                "invalid-toml",
+                Some("workspace = \"team\nproject = [\n"),
+                "public.txt",
+                true,
+                true,
+                "server-derived",
+                "metadata-only",
+            ),
+            (
+                "capture-exclusion",
+                Some(
+                    "workspace = \"team\"\nproject = \"app\"\n\
+                     [capture]\nignore_paths = [\"secret/**\"]\n",
+                ),
+                "secret/token.txt",
+                true,
+                false,
+                "explicit",
+                "drop",
+            ),
+            (
+                "no-marker",
+                None,
+                "public.txt",
+                false,
+                false,
+                "server-derived",
+                "keep",
+            ),
+        ] {
+            let repo = tmp.path().join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            if let Some(marker) = marker {
+                std::fs::write(repo.join(".ai-memory.toml"), marker).unwrap();
+            }
+            let raw = serde_json::json!({
+                "cwd": repo,
+                "tool_name": "Edit",
+                "tool_input": {"path": path, "content": "PRIVATE_CONTENT_SENTINEL"}
+            });
+
+            let check_data = tmp.path().join(format!("check-{name}"));
+            let mut args = devin_hook_args("post-tool-use");
+            args.check_capture = true;
+            args.capture_mode = allowlist;
+            let mut stdout = Vec::new();
+            run_with_payload(
+                Some(check_data.clone()),
+                args,
+                raw.to_string(),
+                &mut stdout,
+                |_, _| Err(std::io::Error::other("inspection must not spawn")),
+            )
+            .await
+            .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert!(!check_data.exists(), "{name}: inspection wrote state");
+            assert_eq!(report["admits_capture"], admits, "{name}: {report}");
+            assert_eq!(
+                report["policy_admits_capture"], policy_admits,
+                "{name}: {report}"
+            );
+            assert_eq!(report["scope_resolution"], resolution, "{name}: {report}");
+            assert_eq!(report["disposition"], disposition, "{name}: {report}");
+
+            let entries = spool_one(
+                &tmp.path().join(format!("spool-{name}")),
+                "devin",
+                allowlist,
+                &raw,
+            )
+            .await;
+            let reported_spool =
+                report["admits_capture"] == true && report["disposition"] != "drop";
+            assert_eq!(
+                entries.len(),
+                usize::from(reported_spool),
+                "{name}: check-capture reported {report} but the native hook spooled {}",
+                entries.len()
+            );
+            if let Some(entry) = entries.first() {
+                let metadata_only = entry.body.contains("\"disposition\":\"metadata-only\"");
+                assert_eq!(
+                    metadata_only,
+                    report["disposition"] == "metadata-only",
+                    "{name}: {}",
+                    entry.body
+                );
+                assert_eq!(
+                    entry.body.contains("PRIVATE_CONTENT_SENTINEL"),
+                    !metadata_only,
+                    "{name}: {}",
+                    entry.body
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn check_capture_bounds_marker_hints_and_refuses_oversized_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        for (workspace, identity, admits) in [
+            ("x".repeat(513), "app".to_owned(), false),
+            ("team".to_owned(), "y".repeat(513), false),
+            ("team".to_owned(), "y".repeat(512), true),
+        ] {
+            std::fs::write(
+                tmp.path().join(".ai-memory.toml"),
+                format!(
+                    "workspace = \"{workspace}\"\nproject = \"app\"\nidentity = \"{identity}\"\n"
+                ),
+            )
+            .unwrap();
+            let mut args = devin_hook_args("post-tool-use");
+            args.check_capture = true;
+            let mut stdout = Vec::new();
+            run_with_payload(
+                Some(data_dir.clone()), args,
+                serde_json::json!({"cwd":tmp.path(), "tool_name":"Edit", "tool_input":{"path":"public.txt"}}).to_string(),
+                &mut stdout,
+                |_, _| Err(std::io::Error::other("inspection must not spawn")),
+            ).await.unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(report["policy_admits_capture"], admits, "{report}");
+            assert_eq!(
+                report["scope_resolution"],
+                if admits { "explicit" } else { "unavailable" }
+            );
+            assert_eq!(report["scope"]["project"], "app");
+            let printed = String::from_utf8(stdout).unwrap();
+            for (field, value) in [("workspace", &workspace), ("identity", &identity)] {
+                if value.len() > 512 {
+                    assert!(report["scope"][field].is_null(), "{report}");
+                    assert!(!printed.contains(value));
+                } else {
+                    assert_eq!(report["scope"][field], value.as_str());
+                }
+            }
+            assert!(!data_dir.exists());
+            // Inspection bounds do not change the native routing contract.
+            let suffix = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+            assert!(suffix.contains(&workspace));
+            assert!(suffix.contains(&format!("&identity={identity}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn check_capture_reports_rejected_lifecycle_without_delivery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let mut args = devin_hook_args("session-start");
+        args.agent = "antigravity-cli".into();
+        args.check_capture = true;
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data_dir.clone()),
+            args,
+            serde_json::json!({"cwd":tmp.path(),"invocationNum":4}).to_string(),
+            &mut stdout,
+            |_, _| Err(std::io::Error::other("inspection must not spawn")),
+        )
+        .await
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(report["event_admits_capture"], false);
+        assert_eq!(report["policy_admits_capture"], false);
+        assert!(!data_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn inactive_appends_only_the_file_field_and_active_keep_adds_protocol() {
         let tmp = tempfile::tempdir().unwrap();
         let inactive_data = tmp.path().join("inactive-data");
         let inactive_payload =
@@ -2616,9 +7843,16 @@ mod tests {
         )
         .await
         .unwrap();
+        // A file-tool PostToolUse now carries the file path field (#1843),
+        // appended; no claim is attached under an inactive policy and every
+        // other byte is as the harness sent it.
+        let expected = format!(
+            r#"{},"_ai_memory_file":{{"version":1,"skipped":"no_checkout"}}}}"#,
+            inactive_payload.strip_suffix('}').unwrap()
+        );
         assert_eq!(
             read_spooled_entries(&hook_spool::spool_dir(&inactive_data))[0].body,
-            inactive_payload
+            expected
         );
 
         std::fs::write(
@@ -2643,6 +7877,202 @@ mod tests {
         .unwrap();
         assert_eq!(body["_ai_memory_capture"]["disposition"], "keep");
         assert_eq!(body["_ai_memory_capture"]["policy_state"], "active");
+    }
+
+    /// Run one native hook event into its own data dir and return the spooled
+    /// body, or `None` when nothing was spooled.
+    async fn spooled_body(
+        data: PathBuf,
+        event: &str,
+        agent: &str,
+        payload: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let mut args = devin_hook_args(event);
+        args.agent = agent.into();
+        run_with_payload(
+            Some(data.clone()),
+            args,
+            payload.to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        let spool = hook_spool::spool_dir(&data);
+        if !spool.exists() {
+            return None;
+        }
+        read_spooled_entries(&spool)
+            .first()
+            .map(|entry| serde_json::from_str(&entry.body).unwrap())
+    }
+
+    /// #1843: a kept file-tool PostToolUse carries `_ai_memory_file` with the
+    /// one file's checkout-relative path, under an inactive or an active
+    /// policy, or why it has none. A PreToolUse, a two-file patch and a
+    /// metadata-only event carry no field, and an ignored path is not sent.
+    #[tokio::test]
+    async fn post_tool_use_carries_the_file_field_or_its_skip_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("crates")).unwrap();
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../repo/.git/worktrees/w\n").unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let active = tmp.path().join("active");
+        std::fs::create_dir_all(active.join(".git")).unwrap();
+        std::fs::write(
+            active.join(".ai-memory.toml"),
+            "[capture]\nignore_paths = [\"secret/**\"]\n",
+        )
+        .unwrap();
+        let read = |cwd: &Path, path: &str| {
+            serde_json::json!({
+                "session_id": "file-field", "cwd": cwd, "tool_name": "Read",
+                "tool_input": { "file_path": path }, "tool_response": { "content": "x" },
+            })
+        };
+        let patch = |cwd: &Path, headers: &str| {
+            let mut body = ai_memory_hooks::tool_call_payload(
+                AgentKind::Codex,
+                "apply_patch",
+                Some(&serde_json::json!({
+                    "input": format!("*** Begin Patch\n{headers}*** End Patch")
+                })),
+                None,
+            );
+            body["session_id"] = "file-field".into();
+            body["cwd"] = cwd.to_string_lossy().as_ref().into();
+            body
+        };
+        let path = |p: &str| Some(serde_json::json!({ "version": 1, "path": p }));
+        let skipped = |r: &str| Some(serde_json::json!({ "version": 1, "skipped": r }));
+        let absolute = repo.join("src/a.rs").to_string_lossy().into_owned();
+        let long = "a".repeat(ai_memory_core::FILE_PATH_MAX_CHARS + 1);
+        let cases = [
+            (
+                "post-tool-use",
+                "claude-code",
+                read(&repo, "src/lib.rs"),
+                path("src/lib.rs"),
+            ),
+            (
+                "post-tool-use",
+                "claude-code",
+                read(&repo.join("crates"), "../README.md"),
+                path("README.md"),
+            ),
+            (
+                "post-tool-use",
+                "claude-code",
+                read(&repo, &absolute),
+                path("src/a.rs"),
+            ),
+            (
+                "post-tool-use",
+                "claude-code",
+                read(&worktree, "x.rs"),
+                path("x.rs"),
+            ),
+            (
+                "post-tool-use",
+                "claude-code",
+                read(&repo, "/etc/hosts"),
+                skipped("outside_checkout"),
+            ),
+            (
+                "post-tool-use",
+                "claude-code",
+                read(&plain, "x.rs"),
+                skipped("no_checkout"),
+            ),
+            (
+                "post-tool-use",
+                "claude-code",
+                read(&repo, &long),
+                skipped("refused"),
+            ),
+            (
+                "pre-tool-use",
+                "claude-code",
+                read(&repo, "src/lib.rs"),
+                None,
+            ),
+            (
+                "post-tool-use",
+                "codex",
+                patch(&repo, "*** Update File: a.rs\n*** Delete File: b.rs\n"),
+                None,
+            ),
+            (
+                "post-tool-use",
+                "codex",
+                patch(&repo, "*** Update File: one.rs\n"),
+                path("one.rs"),
+            ),
+            (
+                "post-tool-use",
+                "claude-code",
+                read(&active, "src/lib.rs"),
+                path("src/lib.rs"),
+            ),
+            (
+                "post-tool-use",
+                "codex",
+                patch(&active, "*** Update File: one.rs\n"),
+                None,
+            ),
+        ];
+        for (index, (event, agent, payload, expected)) in cases.into_iter().enumerate() {
+            let body = spooled_body(
+                tmp.path().join(format!("data-{index}")),
+                event,
+                agent,
+                payload,
+            )
+            .await
+            .unwrap_or_else(|| panic!("case {index}: nothing spooled"));
+            assert_eq!(body.get(FILE_FIELD_KEY).cloned(), expected, "case {index}");
+        }
+
+        // A symlinked cwd is not resolved: a path under the link keys from the
+        // link, and the target's own absolute path is outside the checkout
+        // the lexical cwd names.
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&repo, &link).unwrap();
+            for (name, payload, expected) in [
+                ("under", read(&link, "src/lib.rs"), path("src/lib.rs")),
+                (
+                    "target",
+                    read(&link, &absolute),
+                    skipped("outside_checkout"),
+                ),
+            ] {
+                let body = spooled_body(
+                    tmp.path().join(format!("data-link-{name}")),
+                    "post-tool-use",
+                    "claude-code",
+                    payload,
+                )
+                .await
+                .unwrap();
+                assert_eq!(body.get(FILE_FIELD_KEY).cloned(), expected, "{name}");
+            }
+        }
+
+        let ignored = spooled_body(
+            tmp.path().join("data-ignored"),
+            "post-tool-use",
+            "claude-code",
+            read(&active, "secret/key.pem"),
+        )
+        .await;
+        assert_eq!(ignored, None, "an ignored path never leaves the machine");
     }
 
     #[tokio::test]
@@ -2718,6 +8148,7 @@ mod tests {
             project_strategy: None,
             check_capture: false,
             capture_assistant: false,
+            expected_profile: None,
             capture_mode: None,
         }
     }
@@ -2760,6 +8191,7 @@ mod tests {
             project_strategy: None,
             check_capture: false,
             capture_assistant: false,
+            expected_profile: None,
             capture_mode: None,
         };
 
@@ -2792,6 +8224,7 @@ mod tests {
             project_strategy: None,
             check_capture: false,
             capture_assistant: false,
+            expected_profile: None,
             capture_mode: None,
         }
     }
@@ -2805,6 +8238,21 @@ mod tests {
             project_strategy: None,
             check_capture: false,
             capture_assistant: false,
+            expected_profile: None,
+            capture_mode: None,
+        }
+    }
+
+    fn copilot_cli_hook_args(event: &str, server_url: &str) -> HookArgs {
+        HookArgs {
+            event: event.into(),
+            agent: "copilot-cli".into(),
+            server_url: server_url.into(),
+            auth_token: None,
+            project_strategy: None,
+            check_capture: false,
+            capture_assistant: false,
+            expected_profile: None,
             capture_mode: None,
         }
     }
@@ -2818,6 +8266,7 @@ mod tests {
             project_strategy: None,
             check_capture: false,
             capture_assistant: false,
+            expected_profile: None,
             capture_mode: None,
         }
     }
@@ -2887,7 +8336,7 @@ mod tests {
         assert_eq!(
             output,
             serde_json::json!({
-                "injectSteps": [{"ephemeralMessage": "AGY-HANDOFF"}]
+                "injectSteps": [{"systemMessage": {"systemMessage": "AGY-HANDOFF"}}]
             })
         );
         let mut recorded = Vec::new();
@@ -2907,6 +8356,129 @@ mod tests {
             }),
             "{recorded:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn antigravity_second_turn_of_a_conversation_does_not_restart_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let payload = serde_json::json!({
+            "invocationNum": 0,
+            "conversationId": "agy-conversation",
+            "workspacePaths": [tmp.path()]
+        })
+        .to_string();
+        let (base, _first) = serve_requests("200 OK", "AGY-HANDOFF").await;
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data_dir.clone()),
+            antigravity_hook_args("session-start", &base),
+            payload.clone(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let (base, mut requests) = serve_requests("200 OK", "MUST-NOT-BE-CONSUMED").await;
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data_dir.clone()),
+            antigravity_hook_args("session-start", &base),
+            payload,
+            &mut stdout,
+            |_, _| Err(std::io::Error::other("must not spawn")),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stdout, b"{}\n");
+        assert!(first_request(&mut requests).await.is_none());
+    }
+
+    /// A re-read of the same prompt keeps its key (the server drops it), while
+    /// a rewind's new prompt that reuses the step number gets a new one.
+    #[test]
+    fn antigravity_prompt_ingest_key_follows_step_time_and_text() {
+        let prompt = |text: &str, created_at: Option<&str>| ai_memory_hooks::TranscriptPrompt {
+            step_index: Some(4),
+            line_offset: 0,
+            text: text.into(),
+            created_at: created_at.map(Into::into),
+        };
+        let at = Some("2026-10-18T10:00:00Z");
+        let key = antigravity_prompt_ingest_key("conv", &prompt("fix the parser", at));
+        assert_eq!(
+            key,
+            antigravity_prompt_ingest_key("conv", &prompt("fix the parser", at)),
+            "a repeated read is deduplicated"
+        );
+        for other in [
+            antigravity_prompt_ingest_key("conv", &prompt("rewound prompt", at)),
+            antigravity_prompt_ingest_key(
+                "conv",
+                &prompt("fix the parser", Some("2026-10-18T11:00:00Z")),
+            ),
+            antigravity_prompt_ingest_key("other-conv", &prompt("fix the parser", at)),
+        ] {
+            assert_ne!(key, other);
+        }
+        assert!(key.starts_with("agy_") && key.len() == 64);
+    }
+
+    /// A concurrent native SessionStart and first-turn PreInvocation race
+    /// for the same marker: exactly one of them may claim the start (and so
+    /// the handoff); a later boundary of the same conversation never does.
+    #[test]
+    fn antigravity_conversation_start_is_claimed_exactly_once_under_races() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("briefed").join("agy-start-race");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let winners = (0..8)
+            .map(|_| {
+                let marker = marker.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    claim_conversation_start(&marker)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1, "exactly one boundary claims the start");
+        assert!(marker.is_file());
+        assert!(
+            !claim_conversation_start(&marker),
+            "a later turn never re-claims"
+        );
+        // Control: another conversation still claims its own start.
+        let other = tmp.path().join("briefed").join("agy-start-other");
+        assert!(claim_conversation_start(&other));
+    }
+
+    #[test]
+    fn antigravity_conversation_marker_is_keyed_by_a_sanitized_conversation_id() {
+        let dir = Path::new("/d");
+        assert_eq!(
+            antigravity_conversation_start_marker(
+                dir,
+                &serde_json::json!({"conversationId": "a/b"})
+            ),
+            Some(dir.join("briefed").join("agy-start-a_b"))
+        );
+        for raw in [
+            serde_json::json!({}),
+            serde_json::json!({"conversationId": "  "}),
+            serde_json::json!({"conversationId": 7}),
+        ] {
+            assert!(
+                antigravity_conversation_start_marker(dir, &raw).is_none(),
+                "{raw}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2934,6 +8506,582 @@ mod tests {
         assert_eq!(stdout, b"{}\n");
         assert!(first_request(&mut requests).await.is_none());
         assert_eq!(hook_spool::spool_len(&hook_spool::spool_dir(&data_dir)), 0);
+    }
+
+    #[tokio::test]
+    async fn antigravity_native_session_start_delivers_a_persistent_handoff_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let (base, mut requests) = serve_requests("200 OK", "AGY-HANDOFF").await;
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data_dir.clone()),
+            antigravity_hook_args("session-start", &base),
+            serde_json::json!({
+                "conversationId": "agy-native",
+                "workspacePaths": [tmp.path()],
+                "modelName": "gemini-3-pro"
+            })
+            .to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!({
+                "injectSteps": [{"systemMessage": {"systemMessage": "AGY-HANDOFF"}}]
+            })
+        );
+        let mut recorded = Vec::new();
+        while let Some(request) = first_request(&mut requests).await {
+            recorded.push(request);
+        }
+        assert!(
+            recorded.iter().any(|request| {
+                request.starts_with("GET /handoff?") && request.contains("session_id=agy-native")
+            }),
+            "{recorded:?}"
+        );
+
+        // The first turn's PreInvocation follows at once, under the current
+        // rendering and under the one earlier installs carry; neither starts
+        // the conversation again nor claims a second handoff.
+        let spooled = hook_spool::spool_len(&hook_spool::spool_dir(&data_dir));
+        let (base, mut requests) = serve_requests("200 OK", "MUST-NOT-BE-CONSUMED").await;
+        for event in [ANTIGRAVITY_PRE_INVOCATION_EVENT, "session-start"] {
+            let mut stdout = Vec::new();
+            run_with_payload(
+                Some(data_dir.clone()),
+                antigravity_hook_args(event, &base),
+                serde_json::json!({
+                    "invocationNum": 0,
+                    "initialNumSteps": 1,
+                    "conversationId": "agy-native",
+                    "workspacePaths": [tmp.path()]
+                })
+                .to_string(),
+                &mut stdout,
+                |_, _| Err(std::io::Error::other("must not spawn")),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stdout, b"{}\n", "{event}");
+        }
+        assert!(first_request(&mut requests).await.is_none());
+        assert_eq!(
+            hook_spool::spool_len(&hook_spool::spool_dir(&data_dir)),
+            spooled,
+            "a turn start posts no event of its own"
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_first_pre_invocation_starts_the_conversation_without_session_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let (base, mut requests) = serve_requests("200 OK", "AGY-HANDOFF").await;
+        let turn = serde_json::json!({
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "conversationId": "agy-old-build",
+            "workspacePaths": [tmp.path()]
+        })
+        .to_string();
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data_dir.clone()),
+            antigravity_hook_args(ANTIGRAVITY_PRE_INVOCATION_EVENT, &base),
+            turn.clone(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!({
+                "injectSteps": [{"systemMessage": {"systemMessage": "AGY-HANDOFF"}}]
+            })
+        );
+        let mut recorded = Vec::new();
+        while let Some(request) = first_request(&mut requests).await {
+            recorded.push(request);
+        }
+        assert!(
+            recorded
+                .iter()
+                .any(|request| request.contains("event=session-start")),
+            "the fallback posts a session-start: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|request| {
+                request.starts_with("GET /handoff?") && request.contains("session_id=agy-old-build")
+            }),
+            "{recorded:?}"
+        );
+
+        let (base, mut requests) = serve_requests("200 OK", "MUST-NOT-BE-CONSUMED").await;
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data_dir),
+            antigravity_hook_args(ANTIGRAVITY_PRE_INVOCATION_EVENT, &base),
+            turn,
+            &mut stdout,
+            |_, _| Err(std::io::Error::other("must not spawn")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stdout, b"{}\n");
+        assert!(first_request(&mut requests).await.is_none());
+    }
+
+    /// `<home>/.gemini/antigravity/brain/<conversation>/.system_generated/logs/transcript.jsonl`.
+    fn agy_transcript(home: &Path, conversation: &str) -> PathBuf {
+        let logs = home
+            .join(".gemini/antigravity/brain")
+            .join(conversation)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        logs.join("transcript.jsonl")
+    }
+
+    fn append_user_input(transcript: &Path, step: u64, text: &str) {
+        use std::io::Write as _;
+        let line = serde_json::json!({
+            "step_index": step,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-10-18T10:00:00Z",
+            "content": text,
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(transcript)
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    fn agy_event_payload(
+        conversation: &str,
+        workspace: &Path,
+        transcript: &Path,
+        extra: serde_json::Value,
+    ) -> String {
+        let mut payload = serde_json::json!({
+            "conversationId": conversation,
+            "workspacePaths": [workspace],
+            "transcriptPath": transcript,
+            "artifactDirectoryPath": transcript.parent().unwrap().parent().unwrap().parent().unwrap(),
+            "modelName": "gemini-3-pro",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        payload.to_string()
+    }
+
+    async fn run_agy_hook(data_dir: &Path, home: &Path, event: &str, payload: String) {
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.to_path_buf()),
+            antigravity_hook_args(event, &dead_server_url()),
+            payload,
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home.to_path_buf()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The spooled entries, removed from the spool (whose test capacity is
+    /// three) so a longer sequence can keep spooling.
+    fn take_spooled_entries(data_dir: &Path) -> Vec<hook_spool::SpoolEntry> {
+        let spool = hook_spool::spool_dir(data_dir);
+        let entries = read_spooled_entries(&spool);
+        for entry in std::fs::read_dir(&spool).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        entries
+    }
+
+    fn event_names(entries: &[hook_spool::SpoolEntry]) -> Vec<(String, Option<String>)> {
+        entries
+            .iter()
+            .map(|entry| {
+                let body: serde_json::Value = serde_json::from_str(&entry.body).unwrap();
+                (
+                    query_param(&entry.url, "event").unwrap().to_owned(),
+                    body.get("prompt")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    fn spooled_events(data_dir: &Path) -> Vec<(String, Option<String>)> {
+        event_names(&read_spooled_entries(&hook_spool::spool_dir(data_dir)))
+    }
+
+    /// No Antigravity event carries the prompt; the transcript does. Each is
+    /// spooled once as a `user-prompt`: after the start, at the start of its
+    /// turn, and ahead of a Stop that found it unread, so the turn
+    /// checkpoint the Stop publishes includes it.
+    #[tokio::test]
+    async fn antigravity_transcript_prompts_are_spooled_once_in_turn_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data_dir, home, workspace) = (
+            tmp.path().join("data"),
+            tmp.path().join("home"),
+            tmp.path().join("repo"),
+        );
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conversation = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+        let transcript = agy_transcript(&home, conversation);
+        let payload = |extra: serde_json::Value| {
+            agy_event_payload(conversation, &workspace, &transcript, extra)
+        };
+        append_user_input(&transcript, 0, "Fix the login redirect");
+
+        let mut entries = Vec::new();
+        run_agy_hook(
+            &data_dir,
+            &home,
+            "session-start",
+            payload(serde_json::json!({})),
+        )
+        .await;
+        entries.extend(take_spooled_entries(&data_dir));
+        let pre_invocation = ANTIGRAVITY_PRE_INVOCATION_EVENT;
+        for counter in [0, 1, 2] {
+            run_agy_hook(
+                &data_dir,
+                &home,
+                pre_invocation,
+                payload(serde_json::json!({"invocationNum": counter})),
+            )
+            .await;
+            entries.extend(take_spooled_entries(&data_dir));
+        }
+        append_user_input(&transcript, 4, "Add a regression test");
+        run_agy_hook(
+            &data_dir,
+            &home,
+            pre_invocation,
+            payload(serde_json::json!({"invocationNum": 0})),
+        )
+        .await;
+        entries.extend(take_spooled_entries(&data_dir));
+        append_user_input(&transcript, 9, "Also update the docs");
+        let stop = payload(serde_json::json!({
+            "executionNum": 0,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+        }));
+        run_agy_hook(&data_dir, &home, "stop", stop.clone()).await;
+        entries.extend(take_spooled_entries(&data_dir));
+        // A repeated Stop finds nothing new.
+        run_agy_hook(&data_dir, &home, "stop", stop).await;
+        entries.extend(take_spooled_entries(&data_dir));
+
+        let prompt = |text: &str| ("user-prompt".to_owned(), Some(text.to_owned()));
+        assert_eq!(
+            event_names(&entries),
+            [
+                ("session-start".to_owned(), None),
+                prompt("Fix the login redirect"),
+                prompt("Add a regression test"),
+                prompt("Also update the docs"),
+                ("stop".to_owned(), None),
+                ("stop".to_owned(), None),
+            ]
+        );
+
+        let first = &entries[1];
+        let body: serde_json::Value = serde_json::from_str(&first.body).unwrap();
+        assert_eq!(body["conversationId"], conversation);
+        assert_eq!(body["workspacePaths"], serde_json::json!([workspace]));
+        assert_eq!(body["occurred_at"], "2026-10-18T10:00:00Z");
+        assert!(body.get("transcriptPath").is_none(), "{body}");
+        let key = query_param(&first.url, "ingest_key").unwrap();
+        assert!(key.starts_with("agy_") && key.len() == 64, "{key}");
+        let expected_key = antigravity_prompt_ingest_key(
+            conversation,
+            &ai_memory_hooks::TranscriptPrompt {
+                step_index: Some(0),
+                line_offset: 0,
+                text: "Fix the login redirect".into(),
+                created_at: Some("2026-10-18T10:00:00Z".into()),
+            },
+        );
+        assert_eq!(
+            key, expected_key,
+            "stable per conversation, step, time and text"
+        );
+        assert_eq!(query_param(&first.url, "agent"), Some("antigravity-cli"));
+        // The prompt is scoped exactly like the event it rode with.
+        let scope = |url: &str| {
+            url.split('?')
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .filter(|part| !part.starts_with("event=") && !part.starts_with("ingest_key="))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scope(&first.url), scope(&entries[4].url));
+        assert!(antigravity_transcript_prompts_captured(
+            &data_dir,
+            conversation
+        ));
+        assert!(!antigravity_transcript_prompts_captured(
+            &data_dir,
+            "agy-other"
+        ));
+    }
+
+    /// Adversarial: `transcriptPath` is payload input and the hook uploads
+    /// what it reads. Only the named conversation's own transcript under the
+    /// home's Antigravity data directories is read; a forged path outside
+    /// it, or another conversation's transcript, yields no prompt.
+    #[tokio::test]
+    async fn antigravity_transcript_reads_are_confined_to_the_conversations_own_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, workspace) = (tmp.path().join("home"), tmp.path().join("repo"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let foreign = agy_transcript(&tmp.path().join("elsewhere"), "agy-a");
+        append_user_input(&foreign, 0, "outside the home");
+        let other = agy_transcript(&home, "agy-b");
+        append_user_input(&other, 0, "another conversation");
+        let secret = home.join("notes.jsonl");
+        std::fs::write(
+            &secret,
+            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"secret\"}\n",
+        )
+        .unwrap();
+        let stop = serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true});
+        for (case, path) in [
+            ("foreign", &foreign),
+            ("other", &other),
+            ("secret", &secret),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{case}"));
+            run_agy_hook(
+                &data_dir,
+                &home,
+                "stop",
+                agy_event_payload("agy-a", &workspace, path, stop.clone()),
+            )
+            .await;
+            assert_eq!(
+                spooled_events(&data_dir),
+                [("stop".to_owned(), None)],
+                "{case}"
+            );
+            assert!(!antigravity_transcript_prompts_captured(&data_dir, "agy-a"));
+        }
+        // Control: the conversation's own transcript is read.
+        let own = agy_transcript(&home, "agy-a");
+        append_user_input(&own, 0, "own prompt");
+        let data_dir = tmp.path().join("data-own");
+        run_agy_hook(
+            &data_dir,
+            &home,
+            "stop",
+            agy_event_payload("agy-a", &workspace, &own, stop),
+        )
+        .await;
+        assert_eq!(
+            spooled_events(&data_dir),
+            [
+                ("user-prompt".to_owned(), Some("own prompt".to_owned())),
+                ("stop".to_owned(), None)
+            ]
+        );
+    }
+
+    /// A repository the allowlist leaves out emits nothing, prompts included,
+    /// and its transcript is not even read.
+    #[tokio::test]
+    async fn antigravity_transcript_prompts_follow_the_capture_allowlist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data_dir, home, workspace) = (
+            tmp.path().join("data"),
+            tmp.path().join("home"),
+            tmp.path().join("repo"),
+        );
+        std::fs::create_dir_all(&workspace).unwrap();
+        let transcript = agy_transcript(&home, "agy-a");
+        append_user_input(&transcript, 0, "unmarked repository");
+        let mut args = antigravity_hook_args("stop", &dead_server_url());
+        args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            args,
+            agy_event_payload(
+                "agy-a",
+                &workspace,
+                &transcript,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hook_spool::spool_len(&hook_spool::spool_dir(&data_dir)), 0);
+        assert!(!antigravity_transcript_prompts_captured(&data_dir, "agy-a"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_stop_emits_decision_field_on_capture_and_early_return() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data_dir, home, workspace) = (
+            tmp.path().join("data"),
+            tmp.path().join("home"),
+            tmp.path().join("repo"),
+        );
+        std::fs::create_dir_all(&workspace).unwrap();
+        let transcript = agy_transcript(&home, "agy-stop");
+        append_user_input(&transcript, 0, "check stop output");
+
+        // Early-return path: allowlist drops an unmarked repository.
+        let mut dropped_args = antigravity_hook_args("stop", &dead_server_url());
+        dropped_args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+        let mut dropped_stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            dropped_args,
+            agy_event_payload(
+                "agy-stop",
+                &workspace,
+                &transcript,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut dropped_stdout,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(dropped_stdout).unwrap().trim(),
+            r#"{"decision":""}"#
+        );
+
+        // Normal capture path.
+        let mut captured_args = antigravity_hook_args("stop", &dead_server_url());
+        captured_args.capture_mode = Some(crate::cli::CaptureModeArg::Denylist);
+        let mut captured_stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir),
+            captured_args,
+            agy_event_payload(
+                "agy-stop",
+                &workspace,
+                &transcript,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut captured_stdout,
+            |_, _| Ok(()),
+            Some(home),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(captured_stdout).unwrap().trim(),
+            r#"{"decision":""}"#
+        );
+    }
+
+    #[test]
+    fn antigravity_transcript_cursor_store_is_atomic_and_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("hook-state/antigravity-transcripts");
+        let cursor = ai_memory_hooks::TranscriptCursor {
+            file: Some("transcript.jsonl".into()),
+            head: Some("0123456789abcdef".into()),
+            offset: 42,
+            last_step: Some(3),
+            resync: false,
+            prompts: 2,
+        };
+        let path = antigravity_transcript_cursor_path(tmp.path(), "a/b");
+        assert_eq!(path, dir.join("a_b.json"));
+        store_antigravity_transcript_cursor(&path, &cursor);
+        assert_eq!(load_antigravity_transcript_cursor(&path), cursor);
+        assert!(antigravity_transcript_prompts_captured(tmp.path(), "a/b"));
+        // Corrupt state reads as a fresh cursor rather than failing the hook.
+        std::fs::write(&path, b"not json").unwrap();
+        assert_eq!(
+            load_antigravity_transcript_cursor(&path),
+            ai_memory_hooks::TranscriptCursor::default()
+        );
+        std::fs::write(
+            &path,
+            vec![0_u8; (MAX_ANTIGRAVITY_TRANSCRIPT_CURSOR_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert_eq!(
+            load_antigravity_transcript_cursor(&path),
+            ai_memory_hooks::TranscriptCursor::default()
+        );
+        let unrelated = dir.join("keep.lock");
+        std::fs::write(&unrelated, b"not a cursor").unwrap();
+        for n in 0..MAX_ANTIGRAVITY_TRANSCRIPT_CURSORS + 5 {
+            store_antigravity_transcript_cursor(
+                &antigravity_transcript_cursor_path(tmp.path(), &format!("c{n}")),
+                &cursor,
+            );
+        }
+        let names = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".json"))
+            .collect::<Vec<_>>();
+        assert!(
+            names.len() <= MAX_ANTIGRAVITY_TRANSCRIPT_CURSORS,
+            "{}",
+            names.len()
+        );
+        assert!(
+            names.iter().all(|name| name.ends_with(".json")),
+            "{names:?}"
+        );
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"not a cursor");
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp")
+        }));
+    }
+
+    #[test]
+    fn antigravity_transcript_read_deadline_does_not_wait_for_blocked_work() {
+        assert_eq!(run_before_deadline(Duration::from_secs(1), || 42), Some(42));
+
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let result = run_before_deadline(Duration::from_millis(20), move || blocked.recv());
+        drop(release);
+        assert!(result.is_none());
     }
 
     #[tokio::test]
@@ -2966,6 +9114,516 @@ mod tests {
                     && request.contains("agent=kiro-cli")
                     && request.contains("session_id=kiro-session")
             }),
+            "{recorded:?}"
+        );
+    }
+
+    /// Under external capture (`AI_MEMORY_CAPTURE_OWNER` set) the owner's own
+    /// runs share the project with the captured harness, so EVERY handoff-
+    /// delivery front door must only *offer* the pending baton, never consume
+    /// it: each `/handoff` fetch carries `claim=0`. Covers all four doors that
+    /// would otherwise claim — SessionStart, Kimi's UserPromptSubmit, Hermes'
+    /// pre_llm_call and Grok's PostToolUse — so dropping `claim=0` from any one
+    /// bites here. A run without the variable claims as usual (#2148).
+    #[tokio::test]
+    async fn external_capture_offers_the_baton_at_every_handoff_front_door() {
+        // The recorded `GET /handoff` a hook sends for `agent`/`event` with a
+        // payload built against a per-case temp directory, under `runtime_env`.
+        async fn handoff_request(
+            agent: &str,
+            event: &str,
+            payload: impl FnOnce(&Path) -> String,
+            runtime_env: RuntimeEnv,
+        ) -> String {
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, mut requests) = serve_requests("200 OK", "FRONT-DOOR-HANDOFF").await;
+            let args = HookArgs {
+                event: event.into(),
+                agent: agent.into(),
+                server_url: base.clone(),
+                auth_token: None,
+                project_strategy: None,
+                check_capture: false,
+                capture_assistant: false,
+                capture_mode: None,
+                expected_profile: None,
+            };
+            let mut stdout = Vec::new();
+            run_with_payload_in_home(
+                Some(tmp.path().join("data")),
+                args,
+                payload(tmp.path()),
+                &mut stdout,
+                |_, _| Ok(()),
+                None,
+                runtime_env,
+            )
+            .await
+            .unwrap();
+            let mut recorded = Vec::new();
+            while let Some(request) = first_request(&mut requests).await {
+                recorded.push(request);
+            }
+            recorded
+                .into_iter()
+                .find(|request| request.starts_with("GET /handoff?"))
+                .unwrap_or_else(|| panic!("{agent}/{event} fetched no handoff"))
+        }
+
+        let capture = || {
+            RuntimeEnv::with_process_env_for_tests(&[("AI_MEMORY_CAPTURE_OWNER", "owner.robot")])
+        };
+        let session_payload =
+            |cwd: &Path| serde_json::json!({ "session_id": "owner", "cwd": cwd }).to_string();
+
+        let start =
+            handoff_request("claude-code", "session-start", session_payload, capture()).await;
+        assert!(start.contains("claim=0"), "SessionStart: {start}");
+
+        let kimi = handoff_request(
+            "kimi-code",
+            "user-prompt-submit",
+            session_payload,
+            capture(),
+        )
+        .await;
+        assert!(kimi.contains("claim=0"), "Kimi UserPromptSubmit: {kimi}");
+
+        let hermes = handoff_request(
+            "hermes",
+            "user-prompt-submit",
+            |cwd| hermes_payload("pre_llm_call", cwd, pre_llm_call_extra(true)),
+            capture(),
+        )
+        .await;
+        assert!(hermes.contains("claim=0"), "Hermes pre_llm_call: {hermes}");
+
+        let grok = handoff_request(
+            "grok",
+            "post-tool-use",
+            |cwd| {
+                serde_json::json!({ "session_id": "owner", "cwd": cwd, "tool_name": "read_file" })
+                    .to_string()
+            },
+            capture(),
+        )
+        .await;
+        assert!(grok.contains("claim=0"), "Grok PostToolUse: {grok}");
+
+        // Control: without external capture the same start claims (no claim=0).
+        let normal = handoff_request(
+            "claude-code",
+            "session-start",
+            session_payload,
+            RuntimeEnv::with_process_env_for_tests(&[]),
+        )
+        .await;
+        assert!(
+            !normal.contains("claim=0"),
+            "a non-captured start still claims the baton: {normal}"
+        );
+    }
+
+    #[tokio::test]
+    async fn copilot_cli_session_start_prints_top_level_handoff_envelope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "COPILOT-HANDOFF").await;
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(tmp.path().join("data")),
+            copilot_cli_hook_args("session-start", &base),
+            serde_json::json!({
+                "session_id": "copilot-session",
+                "cwd": tmp.path()
+            })
+            .to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        assert_eq!(
+            envelope,
+            serde_json::json!({"additionalContext": "COPILOT-HANDOFF"})
+        );
+        assert!(
+            envelope.get("hookSpecificOutput").is_none(),
+            "Copilot reads the top-level SessionStart envelope"
+        );
+        let mut recorded = Vec::new();
+        while let Some(request) = first_request(&mut requests).await {
+            recorded.push(request);
+        }
+        assert!(
+            recorded.iter().any(|request| {
+                request.starts_with("GET /handoff?")
+                    && request.contains("agent=copilot-cli")
+                    && request.contains("session_id=copilot-session")
+            }),
+            "{recorded:?}"
+        );
+    }
+
+    /// Droid documents SessionStart stdout as context and parses a JSON
+    /// stdout's `hookSpecificOutput.additionalContext`, so `--agent droid`
+    /// fetches the handoff and prints Claude Code's envelope (#1240).
+    #[tokio::test]
+    async fn droid_session_start_prints_hook_specific_handoff_envelope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "DROID-HANDOFF").await;
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(tmp.path().join("data")),
+            HookArgs {
+                agent: "droid".into(),
+                ..copilot_cli_hook_args("session-start", &base)
+            },
+            serde_json::json!({
+                "session_id": "droid-session",
+                "transcript_path": tmp.path().join("s.jsonl"),
+                "cwd": tmp.path(),
+                "permission_mode": "auto-low",
+                "hook_event_name": "SessionStart",
+                "source": "startup"
+            })
+            .to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        assert_eq!(
+            envelope,
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "DROID-HANDOFF",
+                }
+            })
+        );
+        let mut recorded = Vec::new();
+        while let Some(request) = first_request(&mut requests).await {
+            recorded.push(request);
+        }
+        assert!(
+            recorded.iter().any(|request| {
+                request.starts_with("GET /handoff?")
+                    && request.contains("agent=droid")
+                    && request.contains("session_id=droid-session")
+            }),
+            "{recorded:?}"
+        );
+    }
+
+    /// Muse injects SessionStart's `hookSpecificOutput.additionalContext` as
+    /// developer context (verified offline on Muse Code 1.4.7), so `--agent
+    /// muse` fetches the handoff for the payload's UUIDv7 session id and
+    /// prints Claude Code's envelope.
+    #[tokio::test]
+    async fn muse_session_start_prints_hook_specific_handoff_envelope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "MUSE-HANDOFF").await;
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(tmp.path().join("data")),
+            HookArgs {
+                agent: "muse".into(),
+                ..copilot_cli_hook_args("session-start", &base)
+            },
+            serde_json::json!({
+                "cwd": tmp.path(),
+                "hook_event_name": "SessionStart",
+                "model": "muse-wonder-1.0",
+                "model_provider": "meta",
+                "permission_mode": "bypassPermissions",
+                "session_id": "01a13669-dc61-7a72-b5ec-ad2f300ffd26",
+                "source": "startup",
+                "transcript_path": null
+            })
+            .to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        assert_eq!(
+            envelope,
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "MUSE-HANDOFF",
+                }
+            })
+        );
+        let mut recorded = Vec::new();
+        while let Some(request) = first_request(&mut requests).await {
+            recorded.push(request);
+        }
+        assert!(
+            recorded.iter().any(|request| {
+                request.starts_with("GET /handoff?")
+                    && request.contains("agent=muse")
+                    && request.contains("session_id=01a13669-dc61-7a72-b5ec-ad2f300ffd26")
+            }),
+            "{recorded:?}"
+        );
+    }
+
+    /// Muse adds SessionStart and UserPromptSubmit stdout to the turn as
+    /// developer context, so with no handoff to deliver the hook prints
+    /// nothing there, never `{}`. Control: its Stop still replies `{}`, and
+    /// Droid's prompt hook still prints `{}`.
+    #[tokio::test]
+    async fn muse_context_events_print_nothing_without_a_handoff() {
+        let run = |agent: &'static str, event: &'static str| async move {
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, _requests) = serve_requests("404 Not Found", "").await;
+            let mut stdout = Vec::new();
+            run_with_payload(
+                Some(tmp.path().join("data")),
+                HookArgs {
+                    agent: agent.into(),
+                    ..copilot_cli_hook_args(event, &base)
+                },
+                serde_json::json!({
+                    "cwd": tmp.path(),
+                    "hook_event_name": "UserPromptSubmit",
+                    "prompt": "Please do the file steps.",
+                    "session_id": "01a13669-dc61-7a72-b5ec-ad2f300ffd26",
+                    "transcript_path": null,
+                    "turn_id": "ccfe4a87-c654-49f5-b5e9-473015c7a90b"
+                })
+                .to_string(),
+                &mut stdout,
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
+            String::from_utf8(stdout).unwrap()
+        };
+        assert_eq!(run("muse", "user-prompt-submit").await, "");
+        assert_eq!(run("muse", "session-start").await, "");
+        assert_eq!(run("muse", "stop").await.trim(), "{}");
+        assert_eq!(run("droid", "user-prompt-submit").await.trim(), "{}");
+    }
+
+    // ── `[briefing] inject_on_subagent_start` ─────────────────────────────
+
+    fn subagent_start_payload(cwd: &Path) -> serde_json::Value {
+        serde_json::json!({
+            "session_id": "parent-session",
+            "transcript_path": cwd.join("parent.jsonl"),
+            "cwd": cwd,
+            "hook_event_name": "SubagentStart",
+            "agent_id": "agent-abc123",
+            "agent_type": "Explore"
+        })
+    }
+
+    async fn run_subagent_start(
+        data_dir: &Path,
+        args: HookArgs,
+        payload: serde_json::Value,
+    ) -> String {
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data_dir.to_path_buf()),
+            args,
+            payload.to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        String::from_utf8(stdout).unwrap()
+    }
+
+    async fn recorded_requests(
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Vec<String> {
+        let mut recorded = Vec::new();
+        while let Some(request) = first_request(requests).await {
+            recorded.push(request);
+        }
+        recorded
+    }
+
+    /// A repository that opted into `[briefing] inject_on_subagent_start`
+    /// hands its subagents the project brief: the hook reads it from the
+    /// read-only `/brief` route and prints the `SubagentStart` envelope the
+    /// agent adds to the subagent's context. It never asks `/handoff`, whose
+    /// fetch would claim the parent session's baton, and the event itself is
+    /// still captured.
+    #[tokio::test]
+    async fn subagent_start_delivers_the_opted_in_brief() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let repo = repo_with_marker(
+            tmp.path(),
+            "repo",
+            "[briefing]\ninject_on_subagent_start = true\nmax_chars = 6000\n",
+        );
+        let (base, mut requests) = serve_requests("200 OK", "SUBAGENT-BRIEF").await;
+
+        let stdout = run_subagent_start(
+            &data_dir,
+            claude_args("subagent-start", &base),
+            subagent_start_payload(&repo),
+        )
+        .await;
+
+        let envelope: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(
+            envelope,
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SubagentStart",
+                    "additionalContext": "SUBAGENT-BRIEF",
+                }
+            })
+        );
+        let recorded = recorded_requests(&mut requests).await;
+        let brief = recorded
+            .iter()
+            .find(|request| request.starts_with("GET /brief?"))
+            .unwrap_or_else(|| panic!("no brief fetch: {recorded:?}"));
+        assert!(brief.contains("agent=claude-code"), "{brief}");
+        assert!(brief.contains("&cwd="), "{brief}");
+        assert!(brief.contains("&briefing=true"), "{brief}");
+        assert!(brief.contains("&briefing_budget=6000"), "{brief}");
+        assert!(
+            !recorded
+                .iter()
+                .any(|request| request.starts_with("GET /handoff")),
+            "a subagent start must never fetch the handoff: {recorded:?}"
+        );
+        let spooled = spooled_entries(&data_dir);
+        assert_eq!(spooled.len(), 1, "the event is still captured");
+        assert_eq!(
+            query_param(&spooled[0].url, "event"),
+            Some("subagent-start")
+        );
+    }
+
+    /// Without the subagent opt-in nothing changes: no request, and the `{}`
+    /// a subagent start always printed — also when the repository opted into
+    /// the session-start brief only.
+    #[tokio::test]
+    async fn subagent_start_without_the_opt_in_prints_what_it_always_did() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "SUBAGENT-BRIEF").await;
+        for (name, marker) in [
+            ("unmarked", None),
+            (
+                "session-brief-only",
+                Some("[briefing]\ninject_on_session_start = true\n"),
+            ),
+            (
+                "opted-out",
+                Some("[briefing]\ninject_on_subagent_start = false\n"),
+            ),
+        ] {
+            let repo = match marker {
+                Some(marker) => repo_with_marker(tmp.path(), name, marker),
+                None => {
+                    let repo = tmp.path().join(name);
+                    std::fs::create_dir_all(&repo).unwrap();
+                    repo
+                }
+            };
+            let stdout = run_subagent_start(
+                &tmp.path().join(format!("data-{name}")),
+                claude_args("subagent-start", &base),
+                subagent_start_payload(&repo),
+            )
+            .await;
+            assert_eq!(stdout, "{}\n", "{name}");
+        }
+        let recorded = recorded_requests(&mut requests).await;
+        assert!(recorded.is_empty(), "{recorded:?}");
+    }
+
+    /// An empty `/brief` body (nothing to brief) and a 404 (a server that
+    /// predates the route) both leave the subagent with the `{}` it got
+    /// before, and neither falls back to `/handoff`.
+    #[tokio::test]
+    async fn subagent_start_with_no_brief_prints_an_empty_reply() {
+        for status in ["200 OK", "404 Not Found"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = repo_with_marker(
+                tmp.path(),
+                "repo",
+                "[briefing]\ninject_on_subagent_start = true\n",
+            );
+            let (base, mut requests) = serve_requests(status, "").await;
+
+            let stdout = run_subagent_start(
+                &tmp.path().join("data"),
+                claude_args("subagent-start", &base),
+                subagent_start_payload(&repo),
+            )
+            .await;
+
+            assert_eq!(stdout, "{}\n", "{status}");
+            let recorded = recorded_requests(&mut requests).await;
+            assert!(
+                recorded
+                    .iter()
+                    .any(|request| request.starts_with("GET /brief?")),
+                "{status}: {recorded:?}"
+            );
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|request| request.starts_with("GET /handoff")),
+                "{status}: {recorded:?}"
+            );
+        }
+    }
+
+    /// Only the `claude-code` agent documents `SubagentStart` context. Another
+    /// agent with the same marker asks for nothing and replies as before, and
+    /// so does a Cursor payload arriving through the same hook settings, whose
+    /// handling of the envelope is unverified.
+    #[tokio::test]
+    async fn subagent_brief_skips_agents_without_subagent_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo_with_marker(
+            tmp.path(),
+            "repo",
+            "[briefing]\ninject_on_subagent_start = true\n",
+        );
+        let (base, mut requests) = serve_requests("200 OK", "SUBAGENT-BRIEF").await;
+
+        let stdout = run_subagent_start(
+            &tmp.path().join("data-codex"),
+            codex_args("subagent-start", &base),
+            subagent_start_payload(&repo),
+        )
+        .await;
+        assert_eq!(stdout.trim(), "{}");
+
+        let mut cursor = subagent_start_payload(&repo);
+        cursor["cursor_version"] = "2.0.0".into();
+        let stdout = run_subagent_start(
+            &tmp.path().join("data-cursor"),
+            claude_args("subagent-start", &base),
+            cursor,
+        )
+        .await;
+        assert_eq!(stdout.trim(), "{}");
+
+        let recorded = recorded_requests(&mut requests).await;
+        assert!(
+            !recorded
+                .iter()
+                .any(|request| request.starts_with("GET /brief")),
             "{recorded:?}"
         );
     }
@@ -3022,6 +9680,98 @@ mod tests {
         stdout
     }
 
+    /// The Claude Code plugin passes an unset `server_url` option as "": the
+    /// event must go to the install's configured server, never to a bare
+    /// `/hook` path. A real flag value still wins.
+    #[tokio::test]
+    async fn empty_server_url_spools_to_the_configured_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(
+            data_dir.join("config.toml"),
+            "server_url = \"http://configured.example:4321\"\n",
+        )
+        .unwrap();
+        // A process-level override outranks the file, exactly as in production.
+        let expected = std::env::var("AI_MEMORY_SERVER_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| "http://configured.example:4321".to_owned());
+
+        run_prompt(&data_dir, claude_args("user-prompt-submit", ""), &work).await;
+        run_prompt(
+            &data_dir,
+            claude_args("user-prompt-submit", "https://flag.example"),
+            &work,
+        )
+        .await;
+
+        let mut urls: Vec<String> = read_spooled_entries(&hook_spool::spool_dir(&data_dir))
+            .into_iter()
+            .map(|entry| entry.url)
+            .collect();
+        urls.sort();
+        assert_eq!(urls.len(), 2, "{urls:?}");
+        assert!(
+            urls.iter()
+                .any(|url| url.starts_with(&format!("{}/hook?", expected.trim_end_matches('/')))),
+            "{urls:?}"
+        );
+        assert!(
+            urls.iter()
+                .any(|url| url.starts_with("https://flag.example/hook?")),
+            "{urls:?}"
+        );
+    }
+
+    /// The origin check reads the plugin marker and the settings files only
+    /// through the injected lookup, so it is testable without process env.
+    /// Adversarial: a plugin event with a settings hook for the same event is
+    /// dropped; the same event without the origin (a settings-launched copy)
+    /// is never dropped.
+    #[test]
+    fn plugin_copy_is_dropped_only_with_the_plugin_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = tmp.path().join("claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(
+            claude.join("settings.json"),
+            r#"{"hooks":{"UserPromptSubmit":[{"matcher":"","hooks":[{"type":"command","command":"/bin/ai-memory hook --event user-prompt-submit --agent claude-code --server-url http://h"}]}]}}"#,
+        )
+        .unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let raw = serde_json::json!({"session_id": "s", "cwd": work, "prompt": "p"});
+        let args = claude_args("user-prompt-submit", "http://h");
+        let config_dir = claude.to_string_lossy().into_owned();
+        let env = |origin: Option<&'static str>| {
+            let config_dir = config_dir.clone();
+            move |name: &str| match name {
+                "CLAUDE_CONFIG_DIR" => Some(config_dir.clone()),
+                super::super::plugin_origin::HOOK_ORIGIN_ENV => origin.map(str::to_owned),
+                _ => None,
+            }
+        };
+
+        assert!(is_dropped_plugin_copy(
+            &args,
+            &raw,
+            env(Some("claude-code-plugin"))
+        ));
+        assert!(!is_dropped_plugin_copy(&args, &raw, env(None)));
+        assert!(
+            !is_dropped_plugin_copy(
+                &claude_args("stop", "http://h"),
+                &raw,
+                env(Some("claude-code-plugin"))
+            ),
+            "no settings hook for stop: the plugin delivers it"
+        );
+    }
+
     /// Two repositories on one install deliver to two servers, each with its
     /// own token, and neither with the install's persisted one.
     #[tokio::test]
@@ -3076,6 +9826,230 @@ mod tests {
         );
         assert_eq!(entries[1].token.as_deref(), Some("tok-b"));
         assert_eq!(entries[1].profile.as_deref(), Some("team-b"));
+    }
+
+    /// `--expected-profile` (#2122): a generated plugin that forwards a routed
+    /// repository to the native hook passes the profile name it read from the
+    /// marker. The native hook captures only when its own route resolution is
+    /// exactly that profile, and emits nothing — no spool entry, no stdout —
+    /// when the two diverge: a different profile, the install default, a
+    /// refused profile, or a malformed name. The matching control proves the
+    /// guard is not a blanket deny. Fails closed if the guard is removed
+    /// (every divergent case would then deliver to some server).
+    #[tokio::test]
+    async fn expected_profile_captures_on_a_match_and_fails_closed_otherwise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let work = tmp.path().join("work");
+        let repo_a = repo_with_marker(&work, "a", "server = \"team-a\"\n");
+        let repo_b = repo_with_marker(&work, "b", "server = \"team-b\"\n");
+        let plain = repo_with_marker(&work, "plain", "workspace = \"w\"\n");
+        let unknown = repo_with_marker(&work, "unknown", "server = \"nobody\"\n");
+        register_profile(
+            &data_dir,
+            "team-a",
+            "https://a.example",
+            &[&repo_a],
+            Some("tok-a"),
+        );
+        register_profile(
+            &data_dir,
+            "team-b",
+            "https://b.example",
+            &[&repo_b],
+            Some("tok-b"),
+        );
+        crate::config::store_hook_auth_token(&data_dir, "INSTALL-TOKEN").unwrap();
+        let spool = hook_spool::spool_dir(&data_dir);
+
+        let expecting = |profile: &str| {
+            let mut args = claude_args("user-prompt-submit", "https://default.example");
+            args.expected_profile = Some(profile.to_string());
+            args
+        };
+
+        // Control: the expected profile is exactly the one the marker resolves
+        // to, so the event is captured to the profile's server with its token.
+        let out = run_prompt(&data_dir, expecting("team-a"), &repo_a).await;
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "{}\n",
+            "the empty success envelope, never a handoff"
+        );
+        let entries = read_spooled_entries(&spool);
+        assert_eq!(entries.len(), 1, "a matching expected-profile captures");
+        assert_eq!(entries[0].profile.as_deref(), Some("team-a"));
+        assert_eq!(entries[0].token.as_deref(), Some("tok-a"));
+        assert!(
+            entries[0].url.starts_with("https://a.example/hook?"),
+            "{}",
+            entries[0].url
+        );
+
+        // Mismatch: the marker resolves to team-a, but team-b was expected.
+        let out = run_prompt(&data_dir, expecting("team-b"), &repo_a).await;
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "{}\n",
+            "the empty success envelope, never a handoff"
+        );
+        assert_eq!(
+            read_spooled_entries(&spool).len(),
+            1,
+            "a mismatched profile name spools nothing"
+        );
+
+        // Install default: a repo with no `server` key resolves to the install
+        // default, which is never the expected profile — do not fall back.
+        let out = run_prompt(&data_dir, expecting("team-a"), &plain).await;
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "{}\n",
+            "the empty success envelope, never a handoff"
+        );
+        assert_eq!(
+            read_spooled_entries(&spool).len(),
+            1,
+            "the install default is not the expected profile"
+        );
+
+        // Refused: the marker selects an unregistered profile (Rejected route).
+        let out = run_prompt(&data_dir, expecting("nobody"), &unknown).await;
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "{}\n",
+            "the empty success envelope, never a handoff"
+        );
+        assert_eq!(
+            read_spooled_entries(&spool).len(),
+            1,
+            "a refused profile route spools nothing"
+        );
+
+        // Malformed name can never equal a validated profile.
+        let out = run_prompt(&data_dir, expecting("Bad/Name"), &repo_a).await;
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "{}\n",
+            "the empty success envelope, never a handoff"
+        );
+        assert_eq!(
+            read_spooled_entries(&spool).len(),
+            1,
+            "a malformed expected name captures nothing"
+        );
+    }
+
+    /// Front door for Meta Muse Code's settings.json hooks (adversarial),
+    /// with Muse Code 1.4.7 payload shapes: a prompt from a marked checkout
+    /// is scoped by its marker, routed to the marker's server profile with
+    /// the profile's token (never the install's), and keyed by the payload's
+    /// UUIDv7 session id; a `read_file` of an ignored relative path from that
+    /// checkout is dropped before the spool while a control path is kept;
+    /// allowlist mode emits nothing from an unmarked checkout (printing
+    /// nothing either), and the same prompt without allowlist is captured.
+    #[tokio::test]
+    async fn muse_hooks_honour_marker_scope_profiles_exclusions_and_allowlist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let repo = repo_with_marker(
+            tmp.path(),
+            "repo",
+            "workspace = \"mw\"\nproject = \"mp\"\nserver = \"team-a\"\n[capture]\nignore_paths = [\"secret/**\"]\n",
+        );
+        register_profile(
+            &data_dir,
+            "team-a",
+            "https://a.example",
+            &[&repo],
+            Some("tok-a"),
+        );
+        crate::config::store_hook_auth_token(&data_dir, "INSTALL-TOKEN").unwrap();
+        let session = "01a13669-dc61-7a72-b5ec-ad2f300ffd26";
+        let muse = |event: &str| {
+            let mut args = claude_args(event, "https://default.example");
+            args.agent = "muse".into();
+            args
+        };
+        let run = |args: HookArgs, payload: serde_json::Value| {
+            let data_dir = data_dir.clone();
+            async move {
+                let mut stdout = Vec::new();
+                run_with_payload(
+                    Some(data_dir),
+                    args,
+                    payload.to_string(),
+                    &mut stdout,
+                    |_, _| panic!("a Muse event must only spool"),
+                )
+                .await
+                .unwrap();
+                stdout
+            }
+        };
+        let prompt = |cwd: &Path| {
+            serde_json::json!({
+                "cwd": cwd,
+                "hook_event_name": "UserPromptSubmit",
+                "model": "muse-wonder-1.0",
+                "model_provider": "meta",
+                "permission_mode": "bypassPermissions",
+                "prompt": "Please do the file steps.",
+                "session_id": session,
+                "transcript_path": null,
+                "turn_id": "ccfe4a87-c654-49f5-b5e9-473015c7a90b"
+            })
+        };
+        let read = |path: &str| {
+            serde_json::json!({
+                "cwd": repo,
+                "hook_event_name": "PostToolUse",
+                "session_id": session,
+                "tool_input": {"path": path},
+                "tool_name": "read_file",
+                "tool_response": format!("Read text file `{path}`.\n1|SECRET-BODY"),
+                "tool_use_id": "call_bc48188330cd",
+                "transcript_path": null
+            })
+        };
+
+        run(muse("user-prompt-submit"), prompt(&repo)).await;
+        let spool = hook_spool::spool_dir(&data_dir);
+        let entries = read_spooled_entries(&spool);
+        assert_eq!(entries.len(), 1);
+        let url = &entries[0].url;
+        assert!(url.starts_with("https://a.example/hook?"), "{url}");
+        assert_eq!(entries[0].token.as_deref(), Some("tok-a"));
+        assert_eq!(query_param(url, "agent"), Some("muse"));
+        assert_eq!(query_param(url, "workspace"), Some("mw"));
+        assert_eq!(query_param(url, "project"), Some("mp"));
+        let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+        assert_eq!(body["session_id"], session);
+
+        run(muse("post-tool-use"), read("secret/a.txt")).await;
+        assert_eq!(
+            read_spooled_entries(&spool).len(),
+            1,
+            "an ignored relative path is dropped before the spool"
+        );
+        run(muse("post-tool-use"), read("src/lib.rs")).await;
+        assert_eq!(read_spooled_entries(&spool).len(), 2, "control path kept");
+
+        let unmarked = tmp.path().join("unmarked");
+        std::fs::create_dir_all(&unmarked).unwrap();
+        let mut allowlist = muse("user-prompt-submit");
+        allowlist.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+        let stdout = run(allowlist, prompt(&unmarked)).await;
+        assert!(stdout.is_empty(), "{:?}", String::from_utf8_lossy(&stdout));
+        assert_eq!(read_spooled_entries(&spool).len(), 2, "allowlist drop");
+        run(muse("user-prompt-submit"), prompt(&unmarked)).await;
+        let entries = read_spooled_entries(&spool);
+        assert_eq!(entries.len(), 3, "control: denylist captures it");
+        assert!(
+            entries[2].url.starts_with("https://default.example/hook?"),
+            "{}",
+            entries[2].url
+        );
     }
 
     /// Backward compatibility: without a `server` key the install default is
@@ -3156,6 +10130,7 @@ mod tests {
             let stdout = run_prompt(&data_dir, args, cwd).await;
             let output: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
             assert_eq!(output["server_resolution"], resolution, "{}", cwd.display());
+            assert_eq!(output["policy_admits_capture"], resolution == "marker");
             let printed = String::from_utf8(stdout).unwrap();
             for secret in ["tok-", "https://", &*tmp.path().to_string_lossy()] {
                 assert!(!printed.contains(secret), "{printed}");
@@ -3426,6 +10401,7 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_millis(500),
             Some("INSTALL-TOKEN"),
+            hook_spool::MaxAttempts::new(crate::config::DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS),
         )
         .await;
         assert_eq!(result.sent, 2, "{result:?}");
@@ -3599,6 +10575,845 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn claude_user_prompt_injects_a_deduplicated_inbox_notice_after_opt_in() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".ai-memory.toml"),
+            "[messaging]\ninbox_notice_on_prompt = true\n",
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let notice = "1 cross-project message waiting in default/app";
+        let (base, mut requests) = serve_requests("200 OK", notice).await;
+        let make_args = |server: &str| {
+            let mut args = kimi_hook_args("user-prompt-submit", server);
+            args.agent = "claude-code".into();
+            args
+        };
+        let payload = serde_json::json!({
+            "session_id": "claude-session",
+            "cwd": repo.path(),
+            "prompt": "check the inbox"
+        })
+        .to_string();
+
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data.path().to_path_buf()),
+            make_args(&base),
+            payload.clone(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        let output = String::from_utf8_lossy(&stdout);
+        let envelope: serde_json::Value =
+            serde_json::from_str(output.trim_end()).expect("the notice is one JSON envelope");
+        assert_eq!(
+            envelope["hookSpecificOutput"]["additionalContext"], notice,
+            "{envelope}"
+        );
+        let request = first_request(&mut requests).await.unwrap();
+        assert!(request.starts_with("GET /handoff?"), "{request}");
+        assert!(
+            request.contains("agent=claude-code")
+                && request.contains("inbox_only=1")
+                && request.contains("handoff=0")
+                && request.contains("recovery=0")
+                && request.contains("profile_digest=0"),
+            "{request}"
+        );
+
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data.path().to_path_buf()),
+            make_args(&base),
+            payload,
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stdout, b"{}\n",
+            "an unchanged count must stay quiet; got {stdout:?}"
+        );
+        let request = first_request(&mut requests).await.unwrap();
+        assert!(request.starts_with("GET /handoff?"), "{request}");
+    }
+
+    /// A repository that turned handoff and recovery delivery off still gets
+    /// the prompt inbox notice: the request carries each suppression flag
+    /// once, so the server's `HandoffQuery` extractor accepts it instead of
+    /// answering 400 (which the hook swallows as "no notice").
+    #[tokio::test]
+    async fn claude_user_prompt_inbox_notice_survives_delivery_opt_outs() {
+        use ai_memory_hooks::router::HandoffQuery;
+        use axum::extract::Query;
+
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".ai-memory.toml"),
+            "[messaging]\ninbox_notice_on_prompt = true\n\
+             [handoff]\ndeliver_on_session_start = false\n\
+             [recovery]\ndeliver_on_session_start = false\n",
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "1 message waiting").await;
+        let mut args = kimi_hook_args("user-prompt-submit", &base);
+        args.agent = "claude-code".into();
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data.path().to_path_buf()),
+            args,
+            serde_json::json!({"session_id": "claude-session", "cwd": repo.path()}).to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let request = first_request(&mut requests).await.unwrap();
+        let target = request.split_whitespace().nth(1).unwrap();
+        let uri: axum::http::Uri = target.parse().unwrap();
+        let Query(query) = Query::<HandoffQuery>::try_from_uri(&uri)
+            .unwrap_or_else(|e| panic!("the server would reject {target}: {e}"));
+        assert_eq!(query.inbox_only.as_deref(), Some("1"), "{target}");
+        assert_eq!(query.handoff.as_deref(), Some("0"), "{target}");
+        assert_eq!(query.recovery.as_deref(), Some("0"), "{target}");
+    }
+
+    fn hermes_args(event: &str, server_url: &str) -> HookArgs {
+        let mut args = kimi_hook_args(event, server_url);
+        args.agent = "hermes".into();
+        args
+    }
+
+    /// The stdin envelope Hermes gives every shell hook
+    /// (`_payload_fields` in `agent/shell_hooks.py`, v0.22.2).
+    fn hermes_payload(hook_event_name: &str, cwd: &Path, extra: serde_json::Value) -> String {
+        serde_json::json!({
+            "hook_event_name": hook_event_name,
+            "tool_name": null,
+            "tool_input": null,
+            "session_id": "hermes-session",
+            "cwd": cwd,
+            "profile": "default",
+            "extra": extra,
+        })
+        .to_string()
+    }
+
+    fn pre_llm_call_extra(is_first_turn: bool) -> serde_json::Value {
+        serde_json::json!({
+            "task_id": "task-1",
+            "turn_id": "turn-1",
+            "user_message": "refactor the parser",
+            "conversation_history": [
+                {"role": "user", "content": "HISTORY_SENTINEL"}
+            ],
+            "is_first_turn": is_first_turn,
+            "model": "hermes-4",
+            "platform": "cli",
+            "sender_id": ""
+        })
+    }
+
+    /// Run one Hermes hook with an injected environment, so a test never
+    /// inherits a `TERMINAL_CWD` from the shell running the suite.
+    async fn run_hermes(
+        data_dir: &Path,
+        args: HookArgs,
+        payload: String,
+        runtime_env: RuntimeEnv,
+    ) -> Vec<u8> {
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.to_path_buf()),
+            args,
+            payload,
+            &mut stdout,
+            |_, _| Ok(()),
+            None,
+            runtime_env,
+        )
+        .await
+        .unwrap();
+        stdout
+    }
+
+    fn spooled_entries(data_dir: &Path) -> Vec<hook_spool::SpoolEntry> {
+        let spool = hook_spool::spool_dir(data_dir);
+        if spool.exists() {
+            read_spooled_entries(&spool)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// A `pre_llm_call` claims the handoff and prints the one shape Hermes
+    /// adds to the turn: `{"context": "..."}`.
+    #[tokio::test]
+    async fn hermes_prompt_prints_the_handoff_as_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let (base, mut requests) = serve_requests("200 OK", "HERMES-HANDOFF").await;
+        let stdout = run_hermes(
+            &data_dir,
+            hermes_args("user-prompt-submit", &base),
+            hermes_payload("pre_llm_call", tmp.path(), pre_llm_call_extra(true)),
+            RuntimeEnv::default(),
+        )
+        .await;
+
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "{\"context\":\"HERMES-HANDOFF\"}\n"
+        );
+        let request = first_request(&mut requests).await.unwrap();
+        assert!(request.starts_with("GET /handoff?"), "{request}");
+        assert!(request.contains("agent=hermes"), "{request}");
+        assert!(request.contains("session_id=hermes-session"), "{request}");
+
+        // The prompt was captured too, without the conversation history.
+        let entries = spooled_entries(&data_dir);
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0]
+                .url
+                .contains("event=user-prompt-submit&agent=hermes")
+        );
+        let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+        assert_eq!(body["prompt"], "refactor the parser");
+        assert_eq!(body["session_id"], "hermes-session");
+        assert!(
+            !entries[0].body.contains("HISTORY_SENTINEL"),
+            "{}",
+            entries[0].body
+        );
+        assert!(!entries[0].body.contains("conversation_history"));
+    }
+
+    /// No pending handoff: `{}`, which Hermes reads as "no context", never a
+    /// bare body or an empty `context`.
+    #[tokio::test]
+    async fn hermes_prompt_without_a_handoff_prints_an_empty_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("404 Not Found", "").await;
+        let stdout = run_hermes(
+            &tmp.path().join("data"),
+            hermes_args("user-prompt-submit", &base),
+            hermes_payload("pre_llm_call", tmp.path(), pre_llm_call_extra(true)),
+            RuntimeEnv::default(),
+        )
+        .await;
+        assert_eq!(stdout, b"{}\n");
+        let request = first_request(&mut requests).await.unwrap();
+        assert!(request.starts_with("GET /handoff?"), "{request}");
+    }
+
+    /// A resumed Hermes session has history, so `is_first_turn` is false. It
+    /// still checks for a handoff produced by the harness that ran in between,
+    /// but suppresses first-turn briefing and profile composition.
+    #[tokio::test]
+    async fn hermes_resumed_prompt_claims_a_handoff_without_startup_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let (base, mut requests) = serve_requests("200 OK", "HERMES-HANDOFF").await;
+        write_briefing_marker(tmp.path());
+        let stdout = run_hermes(
+            &data_dir,
+            hermes_args("user-prompt-submit", &base),
+            hermes_payload("pre_llm_call", tmp.path(), pre_llm_call_extra(false)),
+            RuntimeEnv::default(),
+        )
+        .await;
+        assert_eq!(stdout, b"{\"context\":\"HERMES-HANDOFF\"}\n");
+        let request = first_request(&mut requests).await.unwrap();
+        assert!(request.starts_with("GET /handoff?"), "{request}");
+        assert!(request.contains("session_id=hermes-session"), "{request}");
+        assert!(request.contains("profile_digest=0"), "{request}");
+        assert!(!request.contains("briefing"), "{request}");
+    }
+
+    /// `on_session_start` stdout is ignored, while the turn and session ends
+    /// are not context channels. None may claim a handoff.
+    #[tokio::test]
+    async fn hermes_never_claims_the_handoff_outside_a_primary_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let (base, mut requests) = serve_requests("200 OK", "HERMES-HANDOFF").await;
+        for (event, payload) in [
+            (
+                "session-start",
+                hermes_payload(
+                    "on_session_start",
+                    tmp.path(),
+                    serde_json::json!({"model": "hermes-4", "platform": "cli"}),
+                ),
+            ),
+            (
+                "stop",
+                hermes_payload(
+                    "on_session_end",
+                    tmp.path(),
+                    serde_json::json!({"completed": true, "turn_exit_reason": "done"}),
+                ),
+            ),
+            (
+                "session-end",
+                hermes_payload(
+                    "on_session_finalize",
+                    tmp.path(),
+                    serde_json::json!({"platform": "cli", "reason": "shutdown"}),
+                ),
+            ),
+        ] {
+            let stdout = run_hermes(
+                &data_dir,
+                hermes_args(event, &base),
+                payload,
+                RuntimeEnv::default(),
+            )
+            .await;
+            assert_eq!(stdout, b"{}\n", "{event}");
+        }
+        // The session-start backlog drain may POST spooled events; none of
+        // the requests may touch /handoff.
+        while let Some(request) = first_request(&mut requests).await {
+            assert!(!request.starts_with("GET /handoff"), "{request}");
+        }
+    }
+
+    /// A `delegate_task` child runs as its own Hermes session with an empty
+    /// history, so its first `pre_llm_call` reports `is_first_turn` too. It
+    /// must not claim the handoff, and none of its lifecycle events may be
+    /// stored as a session of its own.
+    #[tokio::test]
+    async fn hermes_delegated_child_lifecycle_is_neither_stored_nor_handed_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let (base, mut requests) = serve_requests("200 OK", "HERMES-HANDOFF").await;
+        let mut first_turn = pre_llm_call_extra(true);
+        first_turn["platform"] = "subagent".into();
+        first_turn["user_message"] = "CHILD_GOAL_SENTINEL".into();
+        let child = serde_json::json!({"model": "hermes-4", "platform": "subagent"});
+        for (event, payload) in [
+            (
+                "user-prompt-submit",
+                hermes_payload("pre_llm_call", tmp.path(), first_turn),
+            ),
+            (
+                "session-start",
+                hermes_payload("on_session_start", tmp.path(), child.clone()),
+            ),
+            (
+                "stop",
+                hermes_payload("on_session_end", tmp.path(), child.clone()),
+            ),
+            (
+                "session-end",
+                hermes_payload("on_session_finalize", tmp.path(), child),
+            ),
+        ] {
+            let stdout = run_hermes(
+                &data_dir,
+                hermes_args(event, &base),
+                payload,
+                RuntimeEnv::default(),
+            )
+            .await;
+            assert_eq!(stdout, b"{}\n", "{event}");
+        }
+        assert!(spooled_entries(&data_dir).is_empty());
+        while let Some(request) = first_request(&mut requests).await {
+            assert!(!request.starts_with("GET /handoff"), "{request}");
+            assert!(!request.contains("CHILD_GOAL_SENTINEL"), "{request}");
+        }
+    }
+
+    /// `on_session_finalize` after a gateway `/new` names both sessions; only
+    /// the ending one may be closed.
+    #[tokio::test]
+    async fn hermes_finalize_spools_the_ending_session_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let payload = serde_json::json!({
+            "hook_event_name": "on_session_finalize",
+            "tool_name": null,
+            "tool_input": null,
+            "session_id": "old-session",
+            "cwd": tmp.path(),
+            "profile": "default",
+            "extra": {
+                "platform": "telegram",
+                "reason": "new_session",
+                "old_session_id": "old-session",
+                "new_session_id": "new-session"
+            }
+        })
+        .to_string();
+        let stdout = run_hermes(
+            &data_dir,
+            hermes_args("session-end", &dead_server_url()),
+            payload,
+            RuntimeEnv::default(),
+        )
+        .await;
+        assert_eq!(stdout, b"{}\n");
+        let entries = spooled_entries(&data_dir);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].url.contains("event=session-end&agent=hermes"));
+        let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+        assert_eq!(body["session_id"], "old-session");
+        assert_eq!(body["reason"], "new_session");
+        assert!(
+            !entries[0].body.contains("new-session"),
+            "{}",
+            entries[0].body
+        );
+    }
+
+    #[test]
+    fn hermes_terminal_cwd_takes_only_an_existing_absolute_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let env = |value: &str| RuntimeEnv::with_process_env_for_tests(&[("TERMINAL_CWD", value)]);
+        let cwd = |env: &RuntimeEnv| hermes_terminal_cwd(env, Some("work"));
+        assert_eq!(cwd(&env(dir)).as_deref(), Some(dir));
+        assert_eq!(cwd(&env("relative/dir")), None);
+        assert_eq!(
+            cwd(&env(&tmp.path().join("missing").to_string_lossy())),
+            None
+        );
+        assert_eq!(cwd(&env(&file.to_string_lossy())), None);
+        assert_eq!(cwd(&RuntimeEnv::default()), None);
+        // Outside a gateway one process serves one profile, so its variable
+        // holds whatever profile fired, named or not.
+        assert_eq!(hermes_terminal_cwd(&env(dir), None).as_deref(), Some(dir));
+    }
+
+    /// A multiplexing gateway exports the default profile's `terminal.cwd`
+    /// to every hook, whichever profile fired it. Only the default profile's
+    /// events may use it there.
+    #[test]
+    fn hermes_gateway_terminal_cwd_belongs_to_the_default_profile_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let gateway = RuntimeEnv::with_process_env_for_tests(&[
+            ("TERMINAL_CWD", dir),
+            ("_HERMES_GATEWAY", "1"),
+        ]);
+        assert_eq!(
+            hermes_terminal_cwd(&gateway, Some("default")).as_deref(),
+            Some(dir)
+        );
+        assert_eq!(hermes_terminal_cwd(&gateway, Some("work")), None);
+        assert_eq!(hermes_terminal_cwd(&gateway, Some("custom")), None);
+        assert_eq!(hermes_terminal_cwd(&gateway, None), None);
+        let other_marker = RuntimeEnv::with_process_env_for_tests(&[
+            ("TERMINAL_CWD", dir),
+            ("_HERMES_GATEWAY", "0"),
+        ]);
+        assert_eq!(
+            hermes_terminal_cwd(&other_marker, Some("work")).as_deref(),
+            Some(dir)
+        );
+    }
+
+    /// A gateway reports its own process cwd (here an unmarked home); the
+    /// session's project arrives as `TERMINAL_CWD`. Under allowlist mode the
+    /// prompt is captured only because that variable selected the marked
+    /// repository, and the body's cwd says so.
+    #[tokio::test]
+    async fn hermes_terminal_cwd_routes_lifecycle_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let repo = repo_with_marker(
+            tmp.path(),
+            "some-repo",
+            "workspace = \"w\"\nproject = \"some-repo\"\n",
+        );
+        let repo_str = repo.to_str().unwrap();
+        let args = || {
+            let mut args = hermes_args("user-prompt-submit", &dead_server_url());
+            args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+            args
+        };
+
+        let data_dir = tmp.path().join("data-routed");
+        run_hermes(
+            &data_dir,
+            args(),
+            hermes_payload("pre_llm_call", &home, pre_llm_call_extra(false)),
+            RuntimeEnv::with_process_env_for_tests(&[("TERMINAL_CWD", repo_str)]),
+        )
+        .await;
+        let entries = spooled_entries(&data_dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(query_param(&entries[0].url, "project"), Some("some-repo"));
+        let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+        assert_eq!(body["cwd"], repo_str);
+
+        // Controls: no variable, or one that names nothing usable, leaves the
+        // unmarked process cwd in charge, which allowlist mode drops.
+        for (name, env) in [
+            ("unset", RuntimeEnv::default()),
+            (
+                "relative",
+                RuntimeEnv::with_process_env_for_tests(&[("TERMINAL_CWD", "some-repo")]),
+            ),
+            (
+                "missing",
+                RuntimeEnv::with_process_env_for_tests(&[(
+                    "TERMINAL_CWD",
+                    &tmp.path().join("gone").to_string_lossy(),
+                )]),
+            ),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{name}"));
+            run_hermes(
+                &data_dir,
+                args(),
+                hermes_payload("pre_llm_call", &home, pre_llm_call_extra(false)),
+                env,
+            )
+            .await;
+            assert!(spooled_entries(&data_dir).is_empty(), "{name}");
+        }
+    }
+
+    /// In a multiplexing gateway the variable is the default profile's, so an
+    /// event another profile fired keeps the gateway's own cwd, which
+    /// allowlist mode drops, while the default profile's event is routed.
+    #[tokio::test]
+    async fn hermes_gateway_terminal_cwd_routes_only_the_default_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let repo = repo_with_marker(tmp.path(), "default-repo", "project = \"default-repo\"\n");
+        let gateway = RuntimeEnv::with_process_env_for_tests(&[
+            ("TERMINAL_CWD", repo.to_str().unwrap()),
+            ("_HERMES_GATEWAY", "1"),
+        ]);
+        let payload = |profile: &str| {
+            let mut payload: serde_json::Value = serde_json::from_str(&hermes_payload(
+                "pre_llm_call",
+                &home,
+                pre_llm_call_extra(false),
+            ))
+            .unwrap();
+            payload["profile"] = profile.into();
+            payload.to_string()
+        };
+        let args = || {
+            let mut args = hermes_args("user-prompt-submit", &dead_server_url());
+            args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+            args
+        };
+        for (profile, spooled) in [("default", 1), ("work", 0)] {
+            let data_dir = tmp.path().join(format!("data-{profile}"));
+            run_hermes(&data_dir, args(), payload(profile), gateway.clone()).await;
+            let entries = spooled_entries(&data_dir);
+            assert_eq!(entries.len(), spooled, "{profile}");
+            if let Some(entry) = entries.first() {
+                assert_eq!(query_param(&entry.url, "project"), Some("default-repo"));
+            }
+        }
+    }
+
+    /// A Hermes home with one named profile carrying its own marker.
+    fn hermes_root_with_profile_marker(parent: &Path, profile: &str, marker: &str) -> PathBuf {
+        let root = parent.join("hermes-root");
+        repo_with_marker(&root.join("profiles"), profile, marker);
+        root
+    }
+
+    #[test]
+    fn hermes_profile_marker_cwd_takes_only_a_marked_named_profile_in_a_gateway() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hermes_root_with_profile_marker(tmp.path(), "sc-seo", "project = \"p\"\n");
+        std::fs::create_dir_all(root.join("profiles").join("unmarked")).unwrap();
+        let profile_dir = root.join("profiles").join("sc-seo");
+        let root_str = root.to_str().unwrap();
+        let gateway = RuntimeEnv::with_process_env_for_tests(&[
+            ("HERMES_HOME", root_str),
+            ("_HERMES_GATEWAY", "1"),
+        ]);
+        assert_eq!(
+            hermes_profile_marker_cwd(&gateway, Some("sc-seo")).as_deref(),
+            profile_dir.to_str()
+        );
+        assert_eq!(hermes_profile_marker_cwd(&gateway, Some("unmarked")), None);
+        assert_eq!(hermes_profile_marker_cwd(&gateway, Some("missing")), None);
+        assert_eq!(hermes_profile_marker_cwd(&gateway, None), None);
+        // The default profile's directory is the root; its route is `TERMINAL_CWD`.
+        std::fs::write(root.join(".ai-memory.toml"), "project = \"root\"\n").unwrap();
+        assert_eq!(hermes_profile_marker_cwd(&gateway, Some("default")), None);
+        // Outside a gateway the process cwd and `TERMINAL_CWD` are the session's own.
+        let standalone_cli = RuntimeEnv::with_process_env_for_tests(&[("HERMES_HOME", root_str)]);
+        assert_eq!(
+            hermes_profile_marker_cwd(&standalone_cli, Some("sc-seo")),
+            None
+        );
+        // A standalone gateway of the profile runs with its directory as HERMES_HOME.
+        let own_gateway = RuntimeEnv::with_process_env_for_tests(&[
+            ("HERMES_HOME", profile_dir.to_str().unwrap()),
+            ("_HERMES_GATEWAY", "1"),
+        ]);
+        assert_eq!(
+            hermes_profile_marker_cwd(&own_gateway, Some("sc-seo")).as_deref(),
+            profile_dir.to_str()
+        );
+    }
+
+    /// Adversarial: the profile name arrives in the payload, so a name that is
+    /// not a Hermes profile id never becomes a path, even when a marker waits
+    /// where it would lead.
+    #[test]
+    fn hermes_profile_marker_cwd_refuses_a_name_that_is_not_a_profile_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hermes_root_with_profile_marker(tmp.path(), "sc-seo", "project = \"p\"\n");
+        repo_with_marker(&root, "escape", "project = \"escape\"\n");
+        repo_with_marker(&root.join("profiles"), "Upper", "project = \"upper\"\n");
+        let gateway = RuntimeEnv::with_process_env_for_tests(&[
+            ("HERMES_HOME", root.to_str().unwrap()),
+            ("_HERMES_GATEWAY", "1"),
+        ]);
+        for name in ["../escape", "sc-seo/..", "Upper", "", "-lead", "a/b"] {
+            assert_eq!(
+                hermes_profile_marker_cwd(&gateway, Some(name)),
+                None,
+                "{name}"
+            );
+        }
+        assert!(crate::commands::path_util::is_hermes_profile_id(
+            &"a".repeat(64)
+        ));
+        assert!(!crate::commands::path_util::is_hermes_profile_id(
+            &"a".repeat(65)
+        ));
+        // Control: the valid id still routes.
+        assert!(hermes_profile_marker_cwd(&gateway, Some("sc-seo")).is_some());
+    }
+
+    /// A multiplexing gateway reports its own cwd (here an unmarked home) for
+    /// every profile. A named profile whose Hermes home carries a marker is
+    /// routed there under allowlist mode; an unmarked profile keeps the
+    /// gateway cwd, which allowlist mode drops.
+    #[tokio::test]
+    async fn hermes_gateway_profile_routes_by_its_own_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let root = hermes_root_with_profile_marker(
+            tmp.path(),
+            "sc-seo",
+            "workspace = \"w\"\nproject = \"smart-compost\"\n",
+        );
+        std::fs::create_dir_all(root.join("profiles").join("sc-unmarked")).unwrap();
+        let gateway = RuntimeEnv::with_process_env_for_tests(&[
+            ("HERMES_HOME", root.to_str().unwrap()),
+            ("_HERMES_GATEWAY", "1"),
+        ]);
+        let payload = |profile: &str| {
+            let mut payload: serde_json::Value = serde_json::from_str(&hermes_payload(
+                "pre_llm_call",
+                &home,
+                pre_llm_call_extra(false),
+            ))
+            .unwrap();
+            payload["profile"] = profile.into();
+            payload.to_string()
+        };
+        let args = || {
+            let mut args = hermes_args("user-prompt-submit", &dead_server_url());
+            args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+            args
+        };
+        for (profile, spooled) in [("sc-seo", 1), ("sc-unmarked", 0)] {
+            let data_dir = tmp.path().join(format!("data-{profile}"));
+            run_hermes(&data_dir, args(), payload(profile), gateway.clone()).await;
+            let entries = spooled_entries(&data_dir);
+            assert_eq!(entries.len(), spooled, "{profile}");
+            if let Some(entry) = entries.first() {
+                assert_eq!(query_param(&entry.url, "project"), Some("smart-compost"));
+                let body: serde_json::Value = serde_json::from_str(&entry.body).unwrap();
+                assert_eq!(
+                    body["cwd"],
+                    root.join("profiles").join(profile).to_str().unwrap()
+                );
+            }
+        }
+    }
+
+    /// Adversarial: a profile marker selects where the event lands, so its
+    /// exclusions and server profile govern it, as a checkout's do. An
+    /// excluded relative read is never spooled and an unregistered server
+    /// profile drops the event; a public read is the control.
+    #[tokio::test]
+    async fn hermes_gateway_profile_marker_applies_its_capture_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let root = hermes_root_with_profile_marker(
+            tmp.path(),
+            "guarded",
+            "project = \"guarded\"\n[capture]\nignore_paths = [\"secret/**\"]\n",
+        );
+        repo_with_marker(&root.join("profiles"), "routed", "server = \"nobody\"\n");
+        let gateway = RuntimeEnv::with_process_env_for_tests(&[
+            ("HERMES_HOME", root.to_str().unwrap()),
+            ("_HERMES_GATEWAY", "1"),
+        ]);
+        let read = |profile: &str, path: &str| {
+            serde_json::json!({
+                "hook_event_name": "post_tool_call",
+                "tool_name": "read_file",
+                "tool_input": {"path": path},
+                "session_id": "hermes-session",
+                "cwd": home,
+                "profile": profile,
+                "extra": {"tool_call_id": "call-1", "status": "ok", "result": "SENTINEL_CONTENT"}
+            })
+            .to_string()
+        };
+        for (name, profile, path, spooled) in [
+            ("excluded read", "guarded", "secret/token.txt", 0),
+            ("public read", "guarded", "README.md", 1),
+            ("refused profile", "routed", "README.md", 0),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            run_hermes(
+                &data_dir,
+                hermes_args("post-tool-use", &dead_server_url()),
+                read(profile, path),
+                gateway.clone(),
+            )
+            .await;
+            let entries = spooled_entries(&data_dir);
+            assert_eq!(entries.len(), spooled, "{name}");
+            assert!(
+                entries.iter().all(|e| !e.body.contains("secret/token")),
+                "{name}"
+            );
+        }
+    }
+
+    /// Adversarial: `TERMINAL_CWD` selects a checkout, so that checkout's
+    /// exclusions and server profile apply to what lands there. A relative
+    /// read of an excluded path is dropped before the spool, a public read is
+    /// kept, and a marker naming an unregistered server profile drops the
+    /// event instead of delivering it to the install default.
+    #[tokio::test]
+    async fn hermes_terminal_cwd_applies_the_selected_checkout_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let guarded = repo_with_marker(
+            tmp.path(),
+            "guarded",
+            "project = \"guarded\"\n[capture]\nignore_paths = [\"secret/**\"]\n",
+        );
+        let routed_away = repo_with_marker(tmp.path(), "routed", "server = \"nobody\"\n");
+        let read = |path: &str| {
+            serde_json::json!({
+                "hook_event_name": "post_tool_call",
+                "tool_name": "read_file",
+                "tool_input": {"path": path},
+                "session_id": "hermes-session",
+                "cwd": home,
+                "extra": {"tool_call_id": "call-1", "status": "ok", "result": "SENTINEL_CONTENT"}
+            })
+            .to_string()
+        };
+        let env = |dir: &Path| {
+            RuntimeEnv::with_process_env_for_tests(&[("TERMINAL_CWD", dir.to_str().unwrap())])
+        };
+        for (name, dir, path, spooled) in [
+            ("excluded read", &guarded, "secret/token.txt", 0),
+            ("public read", &guarded, "README.md", 1),
+            ("refused profile", &routed_away, "README.md", 0),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            run_hermes(
+                &data_dir,
+                hermes_args("post-tool-use", &dead_server_url()),
+                read(path),
+                env(dir),
+            )
+            .await;
+            let entries = spooled_entries(&data_dir);
+            assert_eq!(entries.len(), spooled, "{name}");
+            assert!(
+                entries.iter().all(|e| !e.body.contains("secret/token")),
+                "{name}"
+            );
+        }
+    }
+
+    /// Tool events fall back to `TERMINAL_CWD` when their own locations prove
+    /// nothing, and an absolute location in another checkout still wins
+    /// (#1199).
+    #[tokio::test]
+    async fn hermes_tool_events_prefer_their_locations_then_terminal_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let session_repo =
+            repo_with_marker(tmp.path(), "session-repo", "project = \"session-repo\"\n");
+        let other_repo = repo_with_marker(tmp.path(), "other-repo", "project = \"other-repo\"\n");
+        let env = RuntimeEnv::with_process_env_for_tests(&[(
+            "TERMINAL_CWD",
+            session_repo.to_str().unwrap(),
+        )]);
+        let tool = |input: serde_json::Value| {
+            serde_json::json!({
+                "hook_event_name": "post_tool_call",
+                "tool_name": "terminal",
+                "tool_input": input,
+                "session_id": "hermes-session",
+                "cwd": home,
+                "extra": {"tool_call_id": "call-1", "status": "ok", "result": "ok"}
+            })
+            .to_string()
+        };
+        let args = || {
+            let mut args = hermes_args("post-tool-use", &dead_server_url());
+            args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+            args
+        };
+
+        for (name, input, project) in [
+            (
+                "no location",
+                serde_json::json!({"command": "ls"}),
+                "session-repo",
+            ),
+            (
+                "other workdir",
+                serde_json::json!({"command": "ls", "workdir": other_repo}),
+                "other-repo",
+            ),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{}", name.replace(' ', "-")));
+            run_hermes(&data_dir, args(), tool(input), env.clone()).await;
+            let entries = spooled_entries(&data_dir);
+            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(
+                query_param(&entries[0].url, "project"),
+                Some(project),
+                "{name}"
+            );
+        }
+    }
+
     fn write_briefing_marker(dir: &Path) {
         std::fs::write(
             dir.join(".ai-memory.toml"),
@@ -3719,6 +11534,10 @@ mod tests {
         let data_dir = tmp.path().join("data");
         let cwd = tmp.path().join("repo");
         std::fs::create_dir(&cwd).unwrap();
+        // The repo's own marker, with no `[briefing]`. Without one, the
+        // developer's `~/.ai-memory.toml` applies to every cwd and can opt
+        // this repo into the brief.
+        std::fs::write(cwd.join(".ai-memory.toml"), "project = \"repo\"\n").unwrap();
         let (base, mut requests) = serve_requests("404 Not Found", "").await;
 
         let mut stdout = Vec::new();
@@ -3740,7 +11559,42 @@ mod tests {
         let request = first_request(&mut requests).await.unwrap();
         assert!(request.starts_with("GET /handoff?"), "{request}");
         assert!(!request.contains("briefing"), "{request}");
-        assert!(!data_dir.join("briefed").exists());
+        // Only the profile digest's own gate is written; no brief marker.
+        let markers: Vec<String> = std::fs::read_dir(data_dir.join("briefed"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(markers, vec!["profile-session_abc".to_owned()]);
+    }
+
+    /// Kimi re-fetches on every prompt, so the profile digest rides the first
+    /// prompt only: later prompts of the session send `profile_digest=0`.
+    #[tokio::test]
+    async fn kimi_delivers_the_profile_digest_on_the_first_prompt_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir(&cwd).unwrap();
+        let (base, mut requests) = serve_requests("404 Not Found", "").await;
+        let prompt = || {
+            serde_json::json!({ "session_id": "session_k", "cwd": cwd, "prompt": "hi" }).to_string()
+        };
+        for _ in 0..2 {
+            let mut stdout = Vec::new();
+            run_with_payload(
+                Some(data_dir.clone()),
+                kimi_hook_args("user-prompt-submit", &base),
+                prompt(),
+                &mut stdout,
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
+        }
+        let first = first_request(&mut requests).await.unwrap();
+        let second = first_request(&mut requests).await.unwrap();
+        assert!(!first.contains("profile_digest"), "{first}");
+        assert!(second.contains("&profile_digest=0"), "{second}");
     }
 
     #[tokio::test]
@@ -3995,6 +11849,758 @@ mod tests {
             marker_dir
                 .join(format!("session-{:04}", count - 1))
                 .is_file()
+        );
+    }
+    #[test]
+    fn inbox_notice_state_is_per_session_and_deduplicates_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first =
+            inbox_notice_state_path(tmp.path(), "claude-code", Some("session-a"), Some("/repo"));
+        let same =
+            inbox_notice_state_path(tmp.path(), "claude-code", Some("session-a"), Some("/repo"));
+        let second =
+            inbox_notice_state_path(tmp.path(), "claude-code", Some("session-b"), Some("/repo"));
+        assert_eq!(first, same);
+        assert_ne!(first, second);
+
+        assert!(!inbox_notice_already_shown(&first, "1 message"));
+        mark_inbox_notice_shown(&first, "1 message");
+        assert!(inbox_notice_already_shown(&first, "1 message"));
+        assert!(!inbox_notice_already_shown(&first, "2 messages"));
+        mark_inbox_notice_shown(&first, "2 messages");
+        assert!(inbox_notice_already_shown(&first, "2 messages"));
+    }
+
+    fn codex_args(event: &str, server_url: &str) -> HookArgs {
+        let mut args = claude_args(event, server_url);
+        args.agent = "codex".into();
+        args
+    }
+
+    async fn run_hook(data_dir: &Path, args: HookArgs, payload: serde_json::Value) -> Vec<u8> {
+        let mut stdout = Vec::new();
+        run_with_payload(
+            Some(data_dir.to_path_buf()),
+            args,
+            payload.to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        stdout
+    }
+
+    /// Every request the stub saw, waiting briefly for each.
+    async fn all_requests(
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Some(request) = first_request(requests).await {
+            seen.push(request);
+        }
+        seen
+    }
+
+    fn recap_requests(seen: &[String]) -> Vec<&String> {
+        seen.iter()
+            .filter(|r| r.starts_with("GET /recap"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn claude_reload_prompt_prints_the_recap_envelope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            claude_args("user-prompt-submit", &base),
+            serde_json::json!({
+                "session_id": "claude-session",
+                "cwd": tmp.path(),
+                "prompt": "reload context after last compaction, then go"
+            }),
+        )
+        .await;
+        let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        assert_eq!(
+            envelope["hookSpecificOutput"]["hookEventName"],
+            "UserPromptSubmit"
+        );
+        assert_eq!(
+            envelope["hookSpecificOutput"]["additionalContext"],
+            "RECAP-BODY"
+        );
+        let seen = all_requests(&mut requests).await;
+        let recap = recap_requests(&seen);
+        assert_eq!(recap.len(), 1, "{seen:?}");
+        assert!(
+            recap[0].contains("session_id=claude-session"),
+            "{}",
+            recap[0]
+        );
+        assert!(recap[0].contains("agent=claude-code"), "{}", recap[0]);
+        assert!(!recap[0].contains("budget="), "{}", recap[0]);
+    }
+
+    #[tokio::test]
+    async fn codex_reload_prompt_asks_for_a_smaller_recap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            codex_args("user-prompt-submit", &base),
+            serde_json::json!({
+                "session_id": "codex-session",
+                "cwd": tmp.path(),
+                "prompt": "Reload context"
+            }),
+        )
+        .await;
+        let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        assert_eq!(
+            envelope["hookSpecificOutput"]["additionalContext"],
+            "RECAP-BODY"
+        );
+        let seen = all_requests(&mut requests).await;
+        let recap = recap_requests(&seen);
+        assert_eq!(recap.len(), 1, "{seen:?}");
+        assert!(recap[0].contains("budget=6000"), "{}", recap[0]);
+    }
+
+    #[tokio::test]
+    async fn ordinary_prompt_does_not_fetch_a_recap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            claude_args("user-prompt-submit", &base),
+            serde_json::json!({
+                "session_id": "claude-session",
+                "cwd": tmp.path(),
+                "prompt": "can you reload context later?"
+            }),
+        )
+        .await;
+        assert_eq!(stdout, b"{}\n");
+        let seen = all_requests(&mut requests).await;
+        assert!(recap_requests(&seen).is_empty(), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn qwen_ignores_unsubmitted_prompt_for_reload_detection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
+        let mut args = claude_args("user-prompt-submit", &base);
+        args.agent = "qwen-code".into();
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            args,
+            serde_json::json!({
+                "session_id": "qwen-session",
+                "cwd": tmp.path(),
+                "prompt": "reload context",
+                "submitted_prompt": "keep working"
+            }),
+        )
+        .await;
+        assert!(stdout.is_empty());
+        let seen = all_requests(&mut requests).await;
+        assert!(recap_requests(&seen).is_empty(), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn qwen_submitted_reload_prompt_fetches_a_recap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
+        let mut args = claude_args("user-prompt-submit", &base);
+        args.agent = "qwen-code".into();
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            args,
+            serde_json::json!({
+                "session_id": "qwen-session",
+                "cwd": tmp.path(),
+                "prompt": "automated continuation",
+                "submitted_prompt": "reload context"
+            }),
+        )
+        .await;
+        let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        assert_eq!(
+            envelope["hookSpecificOutput"]["additionalContext"],
+            "RECAP-BODY"
+        );
+        let seen = all_requests(&mut requests).await;
+        assert_eq!(recap_requests(&seen).len(), 1, "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn cursor_running_claude_settings_does_not_fetch_a_recap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            claude_args("user-prompt-submit", &base),
+            serde_json::json!({
+                "session_id": "cursor-session",
+                "cwd": tmp.path(),
+                "cursor_version": "2.0.0",
+                "prompt": "reload context"
+            }),
+        )
+        .await;
+        assert!(!String::from_utf8_lossy(&stdout).contains("RECAP-BODY"));
+        let seen = all_requests(&mut requests).await;
+        assert!(recap_requests(&seen).is_empty(), "{seen:?}");
+    }
+
+    /// The client only re-asks for a mid-session project brief when the marker
+    /// routing changed, and never records an oversized routing (#2103).
+    #[test]
+    fn project_brief_state_tracks_the_last_marker_routing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = project_brief_state_path(tmp.path(), "claude-code", Some("s1"), Some("/w/api"));
+        let api = "&project=api&project_src=marker";
+        // Nothing recorded yet, so the first marker-routed prompt asks.
+        assert!(!project_brief_state_matches(&path, api));
+        record_project_brief_state(&path, api);
+        // The same routing on the next prompt matches: the client stays quiet.
+        assert!(project_brief_state_matches(&path, api));
+        // A move into another project changes the routing, so the client re-asks.
+        assert!(!project_brief_state_matches(
+            &path,
+            "&project=web&project_src=marker"
+        ));
+        // An oversized routing is refused, so the file keeps the old value and a
+        // hostile server cannot park unbounded text here.
+        let huge = "x".repeat(PROJECT_BRIEF_STATE_MAX_BYTES + 1);
+        record_project_brief_state(&path, &huge);
+        assert!(!project_brief_state_matches(&path, &huge));
+        assert!(project_brief_state_matches(&path, api));
+    }
+
+    /// A Claude Code prompt whose marker routes to a declared project asks for
+    /// that project's brief; a Cursor payload running the same Claude hook
+    /// settings asks nothing (#2103).
+    #[tokio::test]
+    async fn project_change_brief_skips_a_cursor_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join(".ai-memory.toml"), "project = \"other\"\n").unwrap();
+
+        // Claude Code: the marker routing triggers one project-change brief.
+        let (base, mut requests) = serve_requests("200 OK", "BRIEF-BODY").await;
+        let stdout = run_hook(
+            &tmp.path().join("data-claude"),
+            claude_args("user-prompt-submit", &base),
+            serde_json::json!({
+                "session_id": "claude-session",
+                "cwd": cwd,
+                "prompt": "hello"
+            }),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&stdout).contains("BRIEF-BODY"));
+        let seen = all_requests(&mut requests).await;
+        assert!(
+            seen.iter().any(|r| r.contains("project_change=1")),
+            "claude prompt must ask for the project brief: {seen:?}"
+        );
+
+        // Cursor runs the same Claude hook settings: it must not ask.
+        let (base2, mut requests2) = serve_requests("200 OK", "BRIEF-BODY").await;
+        let _ = run_hook(
+            &tmp.path().join("data-cursor"),
+            claude_args("user-prompt-submit", &base2),
+            serde_json::json!({
+                "session_id": "cursor-session",
+                "cwd": cwd,
+                "cursor_version": "2.0.0",
+                "prompt": "hello"
+            }),
+        )
+        .await;
+        let seen2 = all_requests(&mut requests2).await;
+        assert!(
+            !seen2.iter().any(|r| r.contains("project_change=1")),
+            "a Cursor payload must not ask for the project brief: {seen2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recap_server_down_leaves_the_prompt_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            claude_args("user-prompt-submit", &dead_server_url()),
+            serde_json::json!({
+                "session_id": "claude-session",
+                "cwd": tmp.path(),
+                "prompt": "reload context"
+            }),
+        )
+        .await;
+        assert_eq!(stdout, b"{}\n");
+    }
+
+    #[tokio::test]
+    async fn grok_reload_prompt_marks_and_never_fetches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
+        let stdout = run_hook(
+            &data_dir,
+            grok_hook_args("user-prompt", &base),
+            serde_json::json!({
+                "session_id": "grok-session",
+                "cwd": tmp.path(),
+                "prompt": "reload context, then continue"
+            }),
+        )
+        .await;
+        assert_eq!(stdout, b"{}\n");
+        let seen = all_requests(&mut requests).await;
+        assert!(recap_requests(&seen).is_empty(), "{seen:?}");
+        assert!(
+            data_dir
+                .join("recap-pending")
+                .join("grok-session")
+                .is_file(),
+            "recap marker missing"
+        );
+    }
+
+    fn grok_tool_payload(cwd: &Path) -> serde_json::Value {
+        serde_json::json!({
+            "session_id": "grok-session",
+            "cwd": cwd,
+            "tool_name": "read_file"
+        })
+    }
+
+    /// The handoff was already shown, so only the recap can be fetched.
+    fn mark_handoff_shown(data_dir: &Path) {
+        let shown = data_dir.join("handoff-shown");
+        std::fs::create_dir_all(&shown).unwrap();
+        std::fs::write(shown.join("grok-session"), b"").unwrap();
+    }
+
+    fn write_recap_marker(data_dir: &Path, age: Duration) {
+        let dir = data_dir.join("recap-pending");
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .saturating_sub(age)
+            .as_secs();
+        std::fs::write(dir.join("grok-session"), at.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_post_tool_delivers_the_recap_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        mark_handoff_shown(&data_dir);
+        write_recap_marker(&data_dir, Duration::from_secs(5));
+        let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
+
+        let stdout = run_hook(
+            &data_dir,
+            grok_hook_args("post-tool-use", &base),
+            grok_tool_payload(tmp.path()),
+        )
+        .await;
+        let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        assert_eq!(
+            envelope["hookSpecificOutput"]["hookEventName"],
+            "PostToolUse"
+        );
+        assert_eq!(
+            envelope["hookSpecificOutput"]["additionalContext"],
+            "RECAP-BODY"
+        );
+        assert!(!data_dir.join("recap-pending").join("grok-session").exists());
+        let seen = all_requests(&mut requests).await;
+        let recap = recap_requests(&seen);
+        assert_eq!(recap.len(), 1, "{seen:?}");
+        assert!(recap[0].contains("agent=grok"), "{}", recap[0]);
+
+        let stdout = run_hook(
+            &data_dir,
+            grok_hook_args("post-tool-use", &base),
+            grok_tool_payload(tmp.path()),
+        )
+        .await;
+        assert!(!String::from_utf8_lossy(&stdout).contains("RECAP-BODY"));
+        let seen = all_requests(&mut requests).await;
+        assert!(recap_requests(&seen).is_empty(), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn grok_recap_sharing_a_handoff_asks_for_the_room_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        write_recap_marker(&data_dir, Duration::from_secs(5));
+        // The fake server answers both GETs with this 3,000-char body.
+        let body: &'static str = Box::leak("H".repeat(3_000).into_boxed_str());
+        let (base, mut requests) = serve_requests("200 OK", body).await;
+        let stdout = run_hook(
+            &data_dir,
+            grok_hook_args("post-tool-use", &base),
+            grok_tool_payload(tmp.path()),
+        )
+        .await;
+        let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        let context = envelope["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert_eq!(context.chars().count(), 3_000 + 2 + 3_000);
+        let seen = all_requests(&mut requests).await;
+        let recap = recap_requests(&seen);
+        assert_eq!(recap.len(), 1, "{seen:?}");
+        // 10,000 minus the handoff and the blank line joining them.
+        assert!(recap[0].contains("budget=6998"), "{}", recap[0]);
+    }
+
+    #[tokio::test]
+    async fn grok_recap_waits_for_the_next_tool_when_a_handoff_leaves_no_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        write_recap_marker(&data_dir, Duration::from_secs(5));
+        let body: &'static str = Box::leak("H".repeat(9_000).into_boxed_str());
+        let (base, mut requests) = serve_requests("200 OK", body).await;
+        let stdout = run_hook(
+            &data_dir,
+            grok_hook_args("post-tool-use", &base),
+            grok_tool_payload(tmp.path()),
+        )
+        .await;
+        let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        assert_eq!(
+            envelope["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            9_000,
+            "only the handoff"
+        );
+        let seen = all_requests(&mut requests).await;
+        assert!(recap_requests(&seen).is_empty(), "{seen:?}");
+        assert!(
+            data_dir
+                .join("recap-pending")
+                .join("grok-session")
+                .is_file(),
+            "the recap must stay pending"
+        );
+
+        // The next tool result has the whole context to itself.
+        let stdout = run_hook(
+            &data_dir,
+            grok_hook_args("post-tool-use", &base),
+            grok_tool_payload(tmp.path()),
+        )
+        .await;
+        assert!(!stdout.is_empty());
+        let seen = all_requests(&mut requests).await;
+        let recap = recap_requests(&seen);
+        assert_eq!(recap.len(), 1, "{seen:?}");
+        assert!(!recap[0].contains("budget="), "{}", recap[0]);
+        assert!(!data_dir.join("recap-pending").join("grok-session").exists());
+    }
+
+    #[tokio::test]
+    async fn grok_stale_recap_marker_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        mark_handoff_shown(&data_dir);
+        write_recap_marker(&data_dir, Duration::from_secs(31 * 60));
+        let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
+        let stdout = run_hook(
+            &data_dir,
+            grok_hook_args("post-tool-use", &base),
+            grok_tool_payload(tmp.path()),
+        )
+        .await;
+        assert!(!String::from_utf8_lossy(&stdout).contains("RECAP-BODY"));
+        let seen = all_requests(&mut requests).await;
+        assert!(recap_requests(&seen).is_empty(), "{seen:?}");
+        assert!(!data_dir.join("recap-pending").join("grok-session").exists());
+    }
+
+    #[tokio::test]
+    async fn grok_session_end_removes_the_recap_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        write_recap_marker(&data_dir, Duration::from_secs(5));
+        run_hook(
+            &data_dir,
+            grok_hook_args("session-end", &dead_server_url()),
+            serde_json::json!({ "session_id": "grok-session", "cwd": tmp.path() }),
+        )
+        .await;
+        assert!(!data_dir.join("recap-pending").join("grok-session").exists());
+    }
+
+    fn droid_args(event: &str, server_url: &str) -> HookArgs {
+        let mut args = claude_args(event, server_url);
+        args.agent = "droid".into();
+        args
+    }
+
+    fn session_start_payload(cwd: &Path, session_id: &str, source: &str) -> serde_json::Value {
+        serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": session_id,
+            "cwd": cwd,
+            "source": source,
+        })
+    }
+
+    #[tokio::test]
+    async fn compact_session_start_injects_the_anchor_and_never_claims_a_handoff() {
+        type Args = fn(&str, &str) -> HookArgs;
+        let agents: [(&str, Args); 3] = [
+            ("claude-code", claude_args),
+            ("codex", codex_args),
+            ("droid", droid_args),
+        ];
+        for (agent, args) in agents {
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, mut requests) = serve_requests("200 OK", ANCHOR_SAMPLE).await;
+            let stdout = run_hook(
+                &tmp.path().join("data"),
+                args("session-start", &base),
+                session_start_payload(tmp.path(), "compacted-session", "compact"),
+            )
+            .await;
+            let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+            assert_eq!(
+                envelope,
+                serde_json::json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "SessionStart",
+                        "additionalContext": ANCHOR_SAMPLE,
+                    }
+                }),
+                "{agent}"
+            );
+            let seen = all_requests(&mut requests).await;
+            assert!(
+                !seen.iter().any(|r| r.starts_with("GET /handoff")),
+                "{agent}: a compaction must not claim a handoff: {seen:?}"
+            );
+            let recap = recap_requests(&seen);
+            assert_eq!(recap.len(), 1, "{agent}: {seen:?}");
+            for part in [
+                "mode=anchor",
+                "budget=2000",
+                "session_id=compacted-session",
+                &format!("agent={agent}"),
+            ] {
+                assert!(recap[0].contains(part), "{agent}: {part}: {}", recap[0]);
+            }
+            // The session-start drain still runs first, so the compaction's
+            // own boundary reaches the server before the anchor reads it.
+            let drain = seen.iter().position(|r| r.starts_with("POST /hook"));
+            let anchor = seen.iter().position(|r| r.starts_with("GET /recap"));
+            assert!(drain.is_some() && drain < anchor, "{agent}: {seen:?}");
+        }
+    }
+
+    const ANCHOR_SAMPLE: &str = "> 🧭 ai-memory: post-compaction anchor for this session (compacted-session)\n> The summary may have lost detail.";
+
+    /// An older server ignores `mode=anchor` and answers with the full recap
+    /// or its "no compaction" notice; an unknown or refused session gets the
+    /// anchor's own notice. None of them is injected.
+    #[tokio::test]
+    async fn compact_session_start_injects_only_a_real_anchor() {
+        for body in [
+            "> 🧭 ai-memory: compaction recap for this session\n<!-- ai-memory:untrusted-history:start -->\nold recap",
+            "> 🧭 ai-memory: no compaction is recorded for this session yet.",
+            ai_memory_core::compaction_recap::NO_ANCHOR_SESSION_NOTICE,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, mut requests) = serve_requests("200 OK", body).await;
+            let stdout = run_hook(
+                &tmp.path().join("data"),
+                claude_args("session-start", &base),
+                session_start_payload(tmp.path(), "compacted-session", "compact"),
+            )
+            .await;
+            assert_eq!(stdout, b"{}\n", "{body}");
+            let seen = all_requests(&mut requests).await;
+            assert_eq!(recap_requests(&seen).len(), 1, "{seen:?}");
+            assert!(
+                !seen.iter().any(|r| r.starts_with("GET /handoff")),
+                "{seen:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_session_start_with_the_server_down_prints_the_empty_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            claude_args("session-start", &dead_server_url()),
+            session_start_payload(tmp.path(), "compacted-session", "compact"),
+        )
+        .await;
+        assert_eq!(stdout, b"{}\n");
+    }
+
+    #[tokio::test]
+    async fn compact_session_start_with_no_anchor_never_falls_back_to_a_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("404 Not Found", "").await;
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            codex_args("session-start", &base),
+            session_start_payload(tmp.path(), "compacted-session", "compact"),
+        )
+        .await;
+        assert_eq!(stdout, b"{}\n");
+        let seen = all_requests(&mut requests).await;
+        assert_eq!(recap_requests(&seen).len(), 1, "{seen:?}");
+        assert!(
+            !seen.iter().any(|r| r.starts_with("GET /handoff")),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_session_start_sources_still_fetch_the_handoff() {
+        for source in ["startup", "resume", "clear"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, mut requests) = serve_requests("200 OK", "HANDOFF-BODY").await;
+            let stdout = run_hook(
+                &tmp.path().join("data"),
+                claude_args("session-start", &base),
+                session_start_payload(tmp.path(), "fresh-session", source),
+            )
+            .await;
+            let envelope: serde_json::Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+            assert_eq!(
+                envelope["hookSpecificOutput"]["additionalContext"], "HANDOFF-BODY",
+                "{source}"
+            );
+            let seen = all_requests(&mut requests).await;
+            assert!(
+                seen.iter().any(|r| r.starts_with("GET /handoff?")),
+                "{source}: {seen:?}"
+            );
+            assert!(recap_requests(&seen).is_empty(), "{source}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_documented_agents_inject_a_compaction_anchor() {
+        let compact = serde_json::json!({ "source": "compact" });
+        for agent in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Droid] {
+            assert!(injects_compaction_anchor(agent, &compact), "{agent:?}");
+            assert!(!injects_compaction_anchor(
+                agent,
+                &serde_json::json!({ "source": "resume" })
+            ));
+        }
+        // Muse reports a `compact` source but publishes no output contract
+        // for it; Cursor running Claude Code's settings is unverified. Both
+        // still count as a compaction, so neither claims the startup packet.
+        let cursor = serde_json::json!({ "source": "compact", "cursor_version": "2.0.0" });
+        assert!(!injects_compaction_anchor(AgentKind::Muse, &compact));
+        assert!(!injects_compaction_anchor(AgentKind::ClaudeCode, &cursor));
+        assert!(is_compaction_session_start(&compact));
+        assert!(is_compaction_session_start(&cursor));
+        assert!(!is_compaction_session_start(
+            &serde_json::json!({ "source": "startup" })
+        ));
+    }
+
+    /// Claude Code 2.1.323 sends `agent_id` on a subagent's compaction, and
+    /// the session anchor is the parent's, so no agent injects it there. A
+    /// main session started with `--agent` carries `agent_type` alone and
+    /// keeps its anchor; a blank `agent_id` marks nothing.
+    #[test]
+    fn a_subagent_compaction_gets_no_anchor() {
+        let subagent = serde_json::json!({
+            "source": "compact",
+            "agent_id": "a7",
+            "agent_type": "Explore",
+        });
+        let main_with_agent = serde_json::json!({ "source": "compact", "agent_type": "reviewer" });
+        let blank_id = serde_json::json!({ "source": "compact", "agent_id": " " });
+        for agent in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Droid] {
+            assert!(!injects_compaction_anchor(agent, &subagent), "{agent:?}");
+            assert!(
+                injects_compaction_anchor(agent, &main_with_agent),
+                "{agent:?}"
+            );
+            assert!(injects_compaction_anchor(agent, &blank_id), "{agent:?}");
+        }
+        assert!(is_compaction_session_start(&subagent));
+    }
+
+    /// A compaction `SessionStart` from an agent without a verified anchor
+    /// contract (Muse, or Cursor running Claude Code's settings) is still
+    /// mid-session: it must not claim a pending handoff, recovery snapshot or
+    /// brief, and gets no anchor either.
+    #[tokio::test]
+    async fn unverified_compact_session_start_claims_nothing_and_gets_no_anchor() {
+        for (name, agent, cursor) in [("muse", "muse", false), ("cursor", "claude-code", true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, mut requests) = serve_requests("200 OK", ANCHOR_SAMPLE).await;
+            let mut args = claude_args("session-start", &base);
+            args.agent = agent.into();
+            let mut payload = session_start_payload(tmp.path(), "compacted-session", "compact");
+            if cursor {
+                payload["cursor_version"] = "2.0.0".into();
+            }
+            let stdout = run_hook(&tmp.path().join("data"), args, payload).await;
+            let stdout = String::from_utf8_lossy(&stdout);
+            assert!(
+                !stdout.contains("post-compaction anchor"),
+                "{name}: {stdout}"
+            );
+            let seen = all_requests(&mut requests).await;
+            assert!(
+                !seen.iter().any(|r| r.starts_with("GET /handoff")),
+                "{name}: a compaction must not claim a handoff: {seen:?}"
+            );
+            assert!(recap_requests(&seen).is_empty(), "{name}: {seen:?}");
+        }
+    }
+
+    /// A subagent's compaction `SessionStart` (Claude Code 2.1.323 adds the
+    /// subagent's `agent_id`) never fetches or prints the parent's anchor and
+    /// claims nothing, while the compaction itself still reaches the server.
+    #[tokio::test]
+    async fn subagent_compact_session_start_fetches_no_anchor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, mut requests) = serve_requests("200 OK", ANCHOR_SAMPLE).await;
+        let mut payload = session_start_payload(tmp.path(), "compacted-session", "compact");
+        payload["agent_id"] = "a7".into();
+        payload["agent_type"] = "Explore".into();
+        let stdout = run_hook(
+            &tmp.path().join("data"),
+            claude_args("session-start", &base),
+            payload,
+        )
+        .await;
+        let stdout = String::from_utf8_lossy(&stdout);
+        assert!(!stdout.contains("post-compaction anchor"), "{stdout}");
+        let seen = all_requests(&mut requests).await;
+        assert!(recap_requests(&seen).is_empty(), "{seen:?}");
+        assert!(
+            !seen.iter().any(|r| r.starts_with("GET /handoff")),
+            "a compaction must not claim a handoff: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|r| r.starts_with("POST /hook")),
+            "the compaction itself is still captured: {seen:?}"
         );
     }
 }

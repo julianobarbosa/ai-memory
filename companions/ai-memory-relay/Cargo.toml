@@ -17,6 +17,7 @@ path = "src/main.rs"
 unsafe_code = "forbid"
 
 [dependencies]
+ai-memory-client = { version = "0.1.0", path = "../ai-memory-client" }
 anyhow = "1"
 # Read the bearer token separately to keep it out of clap's Debug output.
 clap = { version = "4", features = ["derive"] }
@@ -27,7 +28,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls-native-roots",
 ] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 # Default map ordering makes content comparisons independent of input key order.
 serde_json = "1"

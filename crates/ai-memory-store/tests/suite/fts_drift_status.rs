@@ -42,6 +42,7 @@ async fn page_fts_rows_report_index_drift() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -58,8 +59,8 @@ async fn page_fts_rows_report_index_drift() {
     {
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
         conn.execute(
-            "INSERT INTO pages_fts(pages_fts, rowid, title, body, path_search) \
-             SELECT 'delete', rowid, title, body, path_search FROM pages",
+            "INSERT INTO pages_fts(pages_fts, rowid, title, body, path_search, title_parts, body_parts) \
+             SELECT 'delete', rowid, title, body, path_search, title_parts, body_parts FROM pages",
             [],
         )
         .unwrap();
@@ -106,6 +107,7 @@ async fn observation_fts_rows_report_index_drift() {
             agent_kind: AgentKind::Codex,
             cwd: None,
             actor_user: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -123,6 +125,8 @@ async fn observation_fts_rows_report_index_drift() {
                 title: "prompt".into(),
                 body: "bravo zebra".into(),
                 importance: 5,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -139,8 +143,8 @@ async fn observation_fts_rows_report_index_drift() {
     {
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
         conn.execute(
-            "INSERT INTO observations_fts(observations_fts, rowid, title, body) \
-             SELECT 'delete', rowid, title, body FROM observations",
+            "INSERT INTO observations_fts(observations_fts, rowid, title, body, title_parts, body_parts) \
+             SELECT 'delete', rowid, title, body, title_parts, body_parts FROM observations",
             [],
         )
         .unwrap();

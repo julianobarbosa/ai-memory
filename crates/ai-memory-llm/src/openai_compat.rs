@@ -15,35 +15,83 @@ use secrecy::SecretString;
 use tracing::debug;
 
 use crate::error::{LlmError, LlmResult};
-use crate::openai::{OpenAiProvider, RequestDialect, enforce_strict_object_schemas};
+use crate::openai::{
+    OpenAiProvider, RequestDialect, enforce_strict_object_schemas, is_length_truncated,
+};
 use crate::provider::LlmProvider;
 use crate::text::{suffix_within_bytes, truncate_with_ellipsis};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId};
 
-// Compiled once. Matches <think>, <thinking>, <analysis>, <reasoning> blocks
-// (case-insensitive, non-greedy, DOTALL) that reasoning models emit before
-// the JSON payload. These blocks often contain `{` braces that confuse the
-// balanced-brace extractor when unstripped.
-//
-// Each tag is listed explicitly because the `regex` crate does not support
-// backreferences — we cannot write `<(tag)>.*?</\1>`.
-static REASONING_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?is)(?:<think>.*?</think>|<thinking>.*?</thinking>|<analysis>.*?</analysis>|<reasoning>.*?</reasoning>)",
-    )
-    .unwrap()
+// Scan reasoning tags and JSON starts in order.
+// A reasoning block consumes its draft JSON, but a JSON value encountered
+// first must survive intact even when its strings contain reasoning tags.
+static REASONING_OR_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:</?(?:think|thinking|analysis|reasoning)>|[\{\[])").unwrap()
 });
+
+static REASONING_CLOSE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</(?:think|thinking|analysis|reasoning)>").unwrap());
 
 // Matches an outermost ```json ... ``` or ``` ... ``` markdown fence.
 static CODE_FENCE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\A\s*```(?:json)?\s*\n(.*?)\n\s*```\s*\z").unwrap());
 
 /// Remove `<think>`, `<thinking>`, `<analysis>`, and `<reasoning>` blocks
-/// (case-insensitive) from `s`, then unwrap any surrounding markdown code
-/// fence. Returns a freshly allocated `String` so the caller can choose
-/// between the cleaned and the raw form.
+/// (case-insensitive) outside JSON values in `s`, then unwrap any surrounding
+/// markdown code fence. JSON string contents are copied verbatim.
 pub(crate) fn strip_reasoning_blocks(s: &str) -> String {
-    let stripped = REASONING_BLOCK_RE.replace_all(s, "");
+    let mut stripped = String::with_capacity(s.len());
+    let mut cursor = 0;
+    let mut saw_unopened_close = false;
+    let mut no_closing_tag: Vec<&str> = Vec::new();
+    while let Some(token) = REASONING_OR_JSON_RE.find_at(s, cursor) {
+        stripped.push_str(&s[cursor..token.start()]);
+        cursor = token.end();
+        if matches!(token.as_str(), "{" | "[") {
+            // JSON strings may contain these literal tags (RFC 8259 §7):
+            // https://www.rfc-editor.org/rfc/rfc8259#section-7
+            // Let serde locate the end, honoring escapes and nested values,
+            // rather than matching a tag inside the answer as a wrapper.
+            let mut json = serde_json::Deserializer::from_str(&s[token.start()..])
+                .into_iter::<serde_json::Value>();
+            if matches!(json.next(), Some(Ok(_))) {
+                cursor = token.start() + json.byte_offset();
+                stripped.push_str(&s[token.start()..cursor]);
+            } else {
+                stripped.push_str(token.as_str());
+            }
+        } else if token.as_str().starts_with("</") {
+            // Some chat templates supply the opening tag themselves. Keep
+            // the existing first-close rule, unless the prefix already looks
+            // like the answer. Closing tags inside JSON never reach this arm.
+            if !saw_unopened_close && !stripped.trim_start().starts_with(['{', '[', '`']) {
+                stripped.clear();
+            } else {
+                stripped.push_str(token.as_str());
+            }
+            saw_unopened_close = true;
+        } else {
+            let tag = &token.as_str()[1..token.len() - 1];
+            if !no_closing_tag
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(tag))
+            {
+                let close = REASONING_CLOSE_RE
+                    .find_iter(&s[cursor..])
+                    .find(|close| close.as_str()[2..close.len() - 1].eq_ignore_ascii_case(tag));
+                if let Some(close) = close {
+                    cursor += close.end();
+                    continue;
+                }
+                // The cursor only moves forward. Cache each of the four
+                // missing closes so repeated unfinished tags cannot rescan
+                // the remaining response once per opening tag.
+                no_closing_tag.push(tag);
+            }
+            stripped.push_str(token.as_str());
+        }
+    }
+    stripped.push_str(&s[cursor..]);
     // If the entire remaining payload is wrapped in a code fence, unwrap it
     // so `serde_json::from_str` can see the bare JSON directly.
     if let Some(caps) = CODE_FENCE_RE.captures(stripped.as_ref()) {
@@ -99,6 +147,21 @@ impl OpenAiCompatProvider {
         self
     }
 
+    /// Send `chat_template_kwargs: {"enable_thinking": false}` with every
+    /// request, for thinking-capable local engines (vLLM / SGLang serving
+    /// Qwen3-class models): the engine otherwise spends the output budget
+    /// on a reasoning pass before the structured payload and can truncate
+    /// it. The factory calls this with
+    /// `ProviderConfig::compat_disable_thinking`; `new` defaults it off so
+    /// existing vLLM / Ollama / LM Studio setups are unchanged. Forwarded
+    /// to the inner Chat Completions client, where the `Compat` dialect
+    /// gate keeps it off the wire for every other dialect.
+    #[must_use]
+    pub fn with_disable_thinking(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.with_disable_thinking(enabled);
+        self
+    }
+
     /// Repoint the wrapped [`OpenAiProvider`] at another base URL.
     ///
     /// For a wrapper that constructs with a product default and lets the
@@ -120,11 +183,36 @@ impl OpenAiCompatProvider {
         self
     }
 
+    /// Omit `stream` or explicitly request a non-streaming JSON response.
+    ///
+    /// # Errors
+    /// Returns [`LlmError::NotConfigured`] for `Some(true)` because this
+    /// Chat Completions transport cannot decode SSE responses.
+    pub fn with_stream(mut self, stream: Option<bool>) -> LlmResult<Self> {
+        if stream == Some(true) {
+            return Err(LlmError::NotConfigured(
+                "AI_MEMORY_LLM_COMPAT_STREAM (llm_compat_stream) must be false or unset: \
+                 openai-compat Chat Completions does not support SSE responses"
+                    .into(),
+            ));
+        }
+        self.inner = self.inner.with_stream(stream);
+        Ok(self)
+    }
+
     /// Forward reasoning effort to the inner Chat Completions client.
     /// OpenRouter and xAI hosts use their native request shapes.
     #[must_use]
     pub fn with_reasoning_effort(mut self, effort: Option<crate::ReasoningEffort>) -> Self {
         self.inner = self.inner.with_reasoning_effort(effort);
+        self
+    }
+
+    /// Read the API key from `path` (`llm_api_key_file`) instead of the key
+    /// given to [`Self::new`].
+    #[must_use]
+    pub(crate) fn with_api_key_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.inner = self.inner.with_api_key_file(path);
         self
     }
 
@@ -146,6 +234,34 @@ impl OpenAiCompatProvider {
         operation_id: &'static str,
     ) -> Self {
         self.inner = self.inner.with_client_headers(user_agent, operation_id);
+        self
+    }
+
+    /// Send `X-Request-Id` with the logical operation id on every chat
+    /// attempt, for gateways that record it (for example as `req=<id>`) and
+    /// forward it to the engine. The id is shared by every attempt of one
+    /// operation — the strict-to-tolerant fallback reuses it, so one
+    /// operation is correlatable end to end. Enabled by the factory only
+    /// for the configured `openai-compat` provider;
+    /// [`crate::OpenCodeProvider`] keeps its own `x-opencode-session`
+    /// contract and does not set it. A static `AI_MEMORY_LLM_HEADERS` entry
+    /// for this name is refused at startup on that path.
+    #[must_use]
+    pub(crate) fn with_request_id_header(mut self) -> Self {
+        self.inner = self.inner.with_request_id_header();
+        self
+    }
+
+    /// Send the `x-ai-memory-*` request metadata headers (workload, and the
+    /// workspace, project and user the operation names) on every chat
+    /// attempt, next to `X-Request-Id` and from the same operation id, so
+    /// the strict-to-tolerant fallback repeats them. The factory calls this
+    /// with `ProviderConfig::request_metadata_headers` for the configured
+    /// `openai-compat` provider only; [`crate::OpenCodeProvider`] never
+    /// does.
+    #[must_use]
+    pub(crate) fn with_request_metadata_headers(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.with_request_metadata_headers(enabled);
         self
     }
     /// Endpoint the inner client will call. Test-visible so
@@ -242,7 +358,7 @@ impl OpenAiCompatProvider {
                 .complete_structured_raw_with_operation_id(
                     request.clone(),
                     strict_schema,
-                    operation_id,
+                    operation_id.clone(),
                 )
                 .await;
             match strict_result {
@@ -265,12 +381,29 @@ impl OpenAiCompatProvider {
             }
         }
         // Default (and strict fallback): most older local engines don't
-        // honour `response_format`. Ask for JSON and extract the first
-        // balanced `{…}` object from the text.
-        let res = self
+        // honour `response_format`. Put the schema in the prompt before
+        // extracting the first balanced `{…}` object from the response.
+        let request = with_tolerant_schema_prompt(request, &schema)?;
+        let (res, finish_reason) = self
             .inner
-            .complete_with_operation_id(request, operation_id)
+            .complete_with_operation_id_and_finish_reason(request, operation_id)
             .await?;
+        // A `length` stop means the engine hit its output budget before
+        // the JSON could finish (the Qwen3-with-thinking-on case this
+        // guard exists for). Terminal and content-free: a tolerant retry
+        // would just re-truncate and double the token spend, and the old
+        // `unexpected-shape` / `serde` classes pointed at the wrong cause.
+        if is_length_truncated(finish_reason.as_deref()) {
+            return Err(LlmError::TruncatedResponse {
+                model: res.model,
+                completion_tokens: res.usage.as_ref().map(|u| u.output_tokens),
+            });
+        }
+        // No content at all (missing, empty, or whitespace-only) is a
+        // distinct terminal failure: nothing was produced to parse.
+        if res.text.trim().is_empty() {
+            return Err(LlmError::EmptyContent { model: res.model });
+        }
         // Reasoning models (DeepSeek, Qwen, MiniMax M2.7, …) prepend
         // `<think>…</think>` before the JSON. Strip those blocks (and any
         // surrounding markdown fences) before trying to parse — otherwise
@@ -303,6 +436,20 @@ impl OpenAiCompatProvider {
     }
 }
 
+fn with_tolerant_schema_prompt(
+    mut request: ChatRequest,
+    schema: &serde_json::Value,
+) -> LlmResult<ChatRequest> {
+    let schema = serde_json::to_string(schema)?;
+    let instruction =
+        format!("Return ONE JSON object matching this JSON Schema exactly:\n\n{schema}");
+    request.system = Some(match request.system.take() {
+        Some(system) if !system.trim().is_empty() => format!("{system}\n\n{instruction}"),
+        _ => instruction,
+    });
+    Ok(request)
+}
+
 /// True for errors where a *retry without structured-output coercion*
 /// has a real chance of succeeding — i.e. the upstream returned a
 /// response, but it wasn't in the shape we wanted. Transport / HTTP /
@@ -312,13 +459,15 @@ fn is_parse_shape_error(err: &LlmError) -> bool {
 }
 
 /// True only when a compatibility endpoint rejected structured-output syntax
-/// before generation. Generic 4xx errors are deliberately excluded so auth,
-/// quota, model, and malformed-request failures retain their original cause.
+/// before generation. 400/422 are the usual rejection; 501 Not Implemented is
+/// an engine declaring the capability missing (`structured output is
+/// unavailable`). Generic errors are deliberately excluded so auth, quota,
+/// model, and malformed-request failures retain their original cause.
 fn is_response_format_rejection(err: &LlmError) -> bool {
-    let LlmError::Provider { status, body } = err else {
+    let LlmError::Provider { status, body, .. } = err else {
         return false;
     };
-    if !matches!(status, 400 | 422) {
+    if !matches!(status, 400 | 422 | 501) {
         return false;
     }
     let body = body.to_ascii_lowercase();
@@ -338,8 +487,33 @@ fn is_response_format_rejection(err: &LlmError) -> bool {
 /// either truncates the object early or never closes it. This
 /// version tracks whether we're inside a `"..."` literal and
 /// honours backslash escapes the JSON spec defines.
-fn first_json_object(s: &str) -> Option<&str> {
+///
+/// A balanced span that does not parse as a JSON object is braced prose (a
+/// `{title}` placeholder before the answer), so the search moves past it to
+/// the next one. When none parses, the first balanced span is returned as
+/// before, so a malformed answer still surfaces its own parse error.
+pub(crate) fn first_json_object(s: &str) -> Option<&str> {
     let start = s.find('{')?;
+    let first = &s[start..=balanced_end(s, start)?];
+    let mut span = first;
+    let mut end = start + first.len();
+    loop {
+        if serde_json::from_str::<serde_json::Value>(span).is_ok_and(|v| v.is_object()) {
+            return Some(span);
+        }
+        let Some(next) = s[end..].find('{').map(|i| end + i) else {
+            return Some(first);
+        };
+        let Some(close) = balanced_end(s, next) else {
+            return Some(first);
+        };
+        span = &s[next..=close];
+        end = close + 1;
+    }
+}
+
+/// Byte index of the `}` closing the `{` at `start`, string-aware.
+fn balanced_end(s: &str, start: usize) -> Option<usize> {
     let mut depth = 0_i32;
     let mut in_string = false;
     let mut escape = false;
@@ -361,7 +535,7 @@ fn first_json_object(s: &str) -> Option<&str> {
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(&s[start..=start + i]);
+                    return Some(start + i);
                 }
             }
             _ => {}
@@ -373,6 +547,475 @@ fn first_json_object(s: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use secrecy::SecretString;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn chat_response_with_content(content: &str) -> serde_json::Value {
+        json!({
+            "model": "model-x",
+            "choices": [{
+                "message": { "content": content },
+            }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1 },
+        })
+    }
+
+    fn request_id_of(request: &wiremock::Request) -> Option<String> {
+        request
+            .headers
+            .get(crate::openai::REQUEST_ID_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    fn request_body(request: &wiremock::Request) -> serde_json::Value {
+        serde_json::from_slice(&request.body).expect("request body is JSON")
+    }
+
+    fn system_prompt(body: &serde_json::Value) -> &str {
+        body["messages"][0]["content"]
+            .as_str()
+            .expect("system message content")
+    }
+
+    /// Acceptance (a): the header is present on the wire in the accepted
+    /// format — a 36-character `[A-Za-z0-9._:-]` value (UUID v7 display
+    /// string) well inside the 64-character header contract — and it carries
+    /// exactly the operation's id, as a single value.
+    #[tokio::test]
+    async fn the_request_id_header_carries_the_operation_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(chat_response_with_content("ok")),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiCompatProvider::new(server.uri(), None, "model-x")
+            .expect("provider builds")
+            .with_request_id_header();
+        let operation_id = LlmOperationId::new();
+        provider
+            .complete_with_operation_id(ChatRequest::user_prompt("hi"), operation_id.clone())
+            .await
+            .expect("completion succeeds");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1);
+        let value = request_id_of(&requests[0]).expect("x-request-id is on the wire");
+        assert_eq!(value, operation_id.to_string());
+        // Exactly one value: `reqwest` appends, so a duplicate would be two.
+        assert_eq!(
+            requests[0]
+                .headers
+                .get_all(crate::openai::REQUEST_ID_HEADER)
+                .into_iter()
+                .count(),
+            1
+        );
+        // Accepted format: 36-char UUID v7, inside the <=64 char contract.
+        assert_eq!(value.len(), 36, "UUID display form is 36 characters");
+        assert!(
+            value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-')),
+            "the gateway accepts [A-Za-z0-9._:-]: {value:?}"
+        );
+        let uuid = uuid::Uuid::parse_str(&value).expect("valid UUID");
+        assert_eq!(uuid.get_version_num(), 7, "time-ordered v7 id");
+    }
+
+    /// Acceptance (b): the strict-to-tolerant fallback is a SECOND HTTP
+    /// call of the same operation — both attempts must carry the same
+    /// `x-request-id`, and only that value.
+    #[tokio::test]
+    async fn the_strict_fallback_reuses_the_request_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).expect("request body is JSON");
+                if body.get("response_format").is_some() {
+                    ResponseTemplate::new(400)
+                        .set_body_string("unsupported parameter: response_format")
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(chat_response_with_content(r#"{"ok":true}"#))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiCompatProvider::new(server.uri(), None, "model-x")
+            .expect("provider builds")
+            .with_strict(true)
+            .with_request_id_header();
+        let operation_id = LlmOperationId::new();
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+        });
+        let value = provider
+            .complete_structured_raw_with_operation_id(
+                ChatRequest::user_prompt("emit JSON"),
+                schema.clone(),
+                operation_id.clone(),
+            )
+            .await
+            .expect("the tolerant fallback parses the JSON");
+
+        assert_eq!(value, json!({ "ok": true }));
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 2, "strict attempt + tolerant fallback");
+        let strict_body = request_body(&requests[0]);
+        let tolerant_body = request_body(&requests[1]);
+        assert!(strict_body.get("response_format").is_some());
+        assert!(tolerant_body.get("response_format").is_none());
+        assert!(
+            system_prompt(&tolerant_body)
+                .contains(&serde_json::to_string(&schema).expect("schema serializes"))
+        );
+        let expected = operation_id.to_string();
+        for request in &requests {
+            assert_eq!(
+                request_id_of(request),
+                Some(expected.clone()),
+                "every attempt of one operation carries the same id"
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get_all(crate::openai::REQUEST_ID_HEADER)
+                    .into_iter()
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tolerant_structured_request_includes_schema_in_system_prompt() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(chat_response_with_content(r#"{"proposals":[]}"#)),
+            )
+            .mount(&server)
+            .await;
+
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "proposals": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "operation": { "type": "string" },
+                            "kind": { "type": "string" },
+                            "evidence": { "type": "array" },
+                            "confidence": { "type": "number" },
+                        },
+                    },
+                },
+            },
+        });
+        let mut request = ChatRequest::user_prompt("review these observations");
+        request.system = Some("Keep the existing review rules.".into());
+        provider
+            .complete_structured_raw(request, schema.clone())
+            .await
+            .expect("tolerant structured completion succeeds");
+
+        let requests = server.received_requests().await.expect("requests");
+        let body = request_body(&requests[0]);
+        assert!(body.get("response_format").is_none());
+        let system = system_prompt(&body);
+        assert!(system.starts_with("Keep the existing review rules."));
+        assert!(system.contains(&serde_json::to_string(&schema).expect("schema serializes")));
+    }
+
+    /// Acceptance (e): `opencode` routes through this wrapper internally but
+    /// keeps its own `x-opencode-session` contract — it must NOT gain the
+    /// `x-request-id` header.
+    #[tokio::test]
+    async fn the_opencode_transport_keeps_its_contract_without_a_request_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(chat_response_with_content("ok")),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = crate::OpenCodeProvider::new(SecretString::from("sk-test"), "model-x")
+            .expect("provider builds")
+            .with_base_url(server.uri());
+        let operation_id = LlmOperationId::new();
+        provider
+            .complete_with_operation_id(ChatRequest::user_prompt("hi"), operation_id.clone())
+            .await
+            .expect("completion succeeds");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]
+                .headers
+                .get(crate::opencode::OPENCODE_SESSION_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(operation_id.to_string().as_str()),
+            "the x-opencode-session contract is preserved"
+        );
+        assert!(
+            requests[0]
+                .headers
+                .get(crate::openai::REQUEST_ID_HEADER)
+                .is_none(),
+            "opencode must not gain the openai-compat x-request-id header"
+        );
+    }
+
+    fn header_values(request: &wiremock::Request, name: &str) -> Vec<String> {
+        request
+            .headers
+            .get_all(name)
+            .into_iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn ok_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(chat_response_with_content("ok")),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn metadata_provider(server: &MockServer, enabled: bool) -> OpenAiCompatProvider {
+        OpenAiCompatProvider::new(server.uri(), None, "model-x")
+            .expect("provider builds")
+            .with_request_id_header()
+            .with_request_metadata_headers(enabled)
+    }
+
+    /// Every workload label reaches the gateway as `x-ai-memory-workload`,
+    /// together with the scope and user the call site named.
+    #[tokio::test]
+    async fn the_metadata_headers_carry_the_workload_and_subject() {
+        for workload in [
+            crate::LlmWorkload::Consolidation,
+            crate::LlmWorkload::Profile,
+            crate::LlmWorkload::Dream,
+            crate::LlmWorkload::Lint,
+            crate::LlmWorkload::Unspecified,
+        ] {
+            let server = ok_server().await;
+            let operation_id =
+                LlmOperationId::for_workload(workload).with_subject(crate::LlmSubject {
+                    workspace: Some("acme".into()),
+                    project: Some("billing-api".into()),
+                    user: Some("alice".into()),
+                });
+            metadata_provider(&server, true)
+                .complete_with_operation_id(ChatRequest::user_prompt("hi"), operation_id)
+                .await
+                .expect("completion succeeds");
+
+            let requests = server.received_requests().await.expect("requests");
+            assert_eq!(requests.len(), 1);
+            for (name, expected) in [
+                (crate::openai::WORKLOAD_HEADER, workload.as_str()),
+                (crate::openai::WORKSPACE_HEADER, "acme"),
+                (crate::openai::PROJECT_HEADER, "billing-api"),
+                (crate::openai::USER_HEADER, "alice"),
+            ] {
+                assert_eq!(header_values(&requests[0], name), vec![expected], "{name}");
+            }
+        }
+    }
+
+    /// Off by default: a configured gateway sees no new header.
+    #[tokio::test]
+    async fn the_metadata_headers_stay_off_unless_enabled() {
+        let server = ok_server().await;
+        let operation_id = LlmOperationId::for_workload(crate::LlmWorkload::Dream).with_subject(
+            crate::LlmSubject {
+                workspace: Some("acme".into()),
+                project: Some("billing-api".into()),
+                user: Some("alice".into()),
+            },
+        );
+        metadata_provider(&server, false)
+            .complete_with_operation_id(ChatRequest::user_prompt("hi"), operation_id)
+            .await
+            .expect("completion succeeds");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert!(request_id_of(&requests[0]).is_some());
+        for name in crate::openai::REQUEST_METADATA_HEADERS {
+            assert!(header_values(&requests[0], name).is_empty(), "{name}");
+        }
+    }
+
+    /// An operation without a single scope or user sends only what it
+    /// knows: never a guessed value, and never an empty header. A value
+    /// that cannot be a header (a control character) is left out too.
+    #[tokio::test]
+    async fn the_metadata_headers_omit_what_the_operation_does_not_know() {
+        let server = ok_server().await;
+        let operation_id = LlmOperationId::for_workload(crate::LlmWorkload::Profile).with_subject(
+            crate::LlmSubject {
+                workspace: Some("acme".into()),
+                project: Some("billing\napi".into()),
+                user: None,
+            },
+        );
+        metadata_provider(&server, true)
+            .complete_with_operation_id(ChatRequest::user_prompt("hi"), operation_id)
+            .await
+            .expect("completion succeeds");
+        metadata_provider(&server, true)
+            .complete_with_operation_id(
+                ChatRequest::user_prompt("hi"),
+                LlmOperationId::for_workload(crate::LlmWorkload::QueryAnswer),
+            )
+            .await
+            .expect("completion succeeds");
+        metadata_provider(&server, true)
+            .complete(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("completion succeeds");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            header_values(&requests[0], crate::openai::WORKLOAD_HEADER),
+            vec!["profile"]
+        );
+        assert_eq!(
+            header_values(&requests[0], crate::openai::WORKSPACE_HEADER),
+            vec!["acme"]
+        );
+        assert!(header_values(&requests[0], crate::openai::PROJECT_HEADER).is_empty());
+        assert!(header_values(&requests[0], crate::openai::USER_HEADER).is_empty());
+        assert_eq!(
+            header_values(&requests[1], crate::openai::WORKLOAD_HEADER),
+            vec!["query-answer"]
+        );
+        assert_eq!(
+            header_values(&requests[2], crate::openai::WORKLOAD_HEADER),
+            vec!["unspecified"]
+        );
+        for request in &requests[1..] {
+            for name in [
+                crate::openai::WORKSPACE_HEADER,
+                crate::openai::PROJECT_HEADER,
+                crate::openai::USER_HEADER,
+            ] {
+                assert!(header_values(request, name).is_empty(), "{name}");
+            }
+        }
+    }
+
+    /// The strict-to-tolerant fallback is a second attempt of the same
+    /// operation: it repeats every metadata header, once per name.
+    #[tokio::test]
+    async fn the_strict_fallback_repeats_the_metadata_headers_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).expect("request body is JSON");
+                if body.get("response_format").is_some() {
+                    ResponseTemplate::new(400)
+                        .set_body_string("unsupported parameter: response_format")
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(chat_response_with_content(r#"{"ok":true}"#))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let provider = metadata_provider(&server, true).with_strict(true);
+        let operation_id = LlmOperationId::for_workload(crate::LlmWorkload::Consolidation)
+            .with_subject(crate::LlmSubject {
+                workspace: Some("acme".into()),
+                project: Some("billing-api".into()),
+                user: Some("alice".into()),
+            });
+        provider
+            .complete_structured_raw_with_operation_id(
+                ChatRequest::user_prompt("emit JSON"),
+                json!({
+                    "type": "object",
+                    "properties": { "ok": { "type": "boolean" } },
+                    "required": ["ok"],
+                }),
+                operation_id,
+            )
+            .await
+            .expect("the tolerant fallback parses the JSON");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 2, "strict attempt + tolerant fallback");
+        for request in &requests {
+            for (name, expected) in [
+                (crate::openai::WORKLOAD_HEADER, "consolidation"),
+                (crate::openai::WORKSPACE_HEADER, "acme"),
+                (crate::openai::PROJECT_HEADER, "billing-api"),
+                (crate::openai::USER_HEADER, "alice"),
+            ] {
+                assert_eq!(header_values(request, name), vec![expected], "{name}");
+            }
+        }
+    }
+
+    /// `opencode` routes through this wrapper but never opts in: its
+    /// requests carry no `x-ai-memory-*` metadata.
+    #[tokio::test]
+    async fn the_opencode_transport_never_sends_the_metadata_headers() {
+        let server = ok_server().await;
+        let provider = crate::OpenCodeProvider::new(SecretString::from("sk-test"), "model-x")
+            .expect("provider builds")
+            .with_base_url(server.uri());
+        let operation_id = LlmOperationId::for_workload(crate::LlmWorkload::Dream).with_subject(
+            crate::LlmSubject {
+                workspace: Some("acme".into()),
+                project: Some("billing-api".into()),
+                user: Some("alice".into()),
+            },
+        );
+        provider
+            .complete_with_operation_id(ChatRequest::user_prompt("hi"), operation_id)
+            .await
+            .expect("completion succeeds");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1);
+        for name in crate::openai::REQUEST_METADATA_HEADERS {
+            assert!(header_values(&requests[0], name).is_empty(), "{name}");
+        }
+    }
 
     /// The low-level constructor stays tolerant so wrappers can choose their
     /// own compatibility policy; runtime configuration supplies the default.
@@ -383,6 +1026,29 @@ mod tests {
         assert!(!p.strict);
         let p = p.with_strict(true);
         assert!(p.strict);
+    }
+
+    /// The thinking switch is opt-in at the wrapper too: `new` leaves it
+    /// off (existing vLLM / Ollama / LM Studio setups are unchanged) and
+    /// `with_disable_thinking` forwards it to the inner client.
+    #[test]
+    fn disable_thinking_defaults_off_and_reaches_the_inner_provider() {
+        let p = OpenAiCompatProvider::new("http://localhost:11434/v1", None, "qwen3.8-27b")
+            .expect("provider builds");
+        assert!(!p.inner.disable_thinking());
+        let p = p.with_disable_thinking(true);
+        assert!(p.inner.disable_thinking());
+    }
+
+    #[test]
+    fn compat_stream_builder_rejects_sse() {
+        let provider = OpenAiCompatProvider::new("http://localhost:11434/v1", None, "model-x")
+            .expect("provider builds");
+        let error = provider
+            .with_stream(Some(true))
+            .err()
+            .expect("SSE must be refused before any request");
+        assert!(matches!(error, LlmError::NotConfigured(_)));
     }
 
     #[test]
@@ -401,18 +1067,33 @@ mod tests {
         assert!(is_response_format_rejection(&LlmError::Provider {
             status: 400,
             body: "unsupported parameter: response_format".into(),
+            retry_after: None,
         }));
         assert!(is_response_format_rejection(&LlmError::Provider {
             status: 422,
             body: "json_schema is not supported".into(),
+            retry_after: None,
+        }));
+        // Production shape: an engine without structured output answers 501.
+        assert!(is_response_format_rejection(&LlmError::Provider {
+            status: 501,
+            body: r#"{"error":{"message":"structured output is unavailable","type":"api_error","param":null,"code":null}}"#.into(),
+            retry_after: None,
+        }));
+        assert!(!is_response_format_rejection(&LlmError::Provider {
+            status: 501,
+            body: "not implemented".into(),
+            retry_after: None,
         }));
         assert!(!is_response_format_rejection(&LlmError::Provider {
             status: 400,
             body: "unknown model".into(),
+            retry_after: None,
         }));
         assert!(!is_response_format_rejection(&LlmError::Provider {
             status: 401,
             body: "response_format requires authentication".into(),
+            retry_after: None,
         }));
     }
 
@@ -430,15 +1111,18 @@ mod tests {
         // Transport / HTTP / auth → propagate.
         assert!(!is_parse_shape_error(&LlmError::Provider {
             status: 500,
-            body: "engine boom".into()
+            body: "engine boom".into(),
+            retry_after: None,
         }));
         assert!(!is_parse_shape_error(&LlmError::Provider {
             status: 401,
-            body: "unauthorized".into()
+            body: "unauthorized".into(),
+            retry_after: None,
         }));
         assert!(!is_parse_shape_error(&LlmError::Provider {
             status: 429,
-            body: "rate limited".into()
+            body: "rate limited".into(),
+            retry_after: None,
         }));
     }
 
@@ -450,6 +1134,19 @@ mod tests {
             Some("{\"a\":{\"b\":2}}"),
         );
         assert_eq!(first_json_object("no json here"), None);
+    }
+
+    /// Prose before the answer can carry its own braces (a `{title}`
+    /// placeholder, a `{…}` aside). Those are balanced but not JSON, so the
+    /// answer object after them must still be found.
+    #[test]
+    fn first_json_object_skips_braced_prose_before_the_answer() {
+        assert_eq!(
+            first_json_object("Fill the {title} field.\n{\"findings\":[]}"),
+            Some("{\"findings\":[]}"),
+        );
+        // A truncated answer still finds nothing rather than an inner object.
+        assert_eq!(first_json_object("{\"findings\":[{\"k\":1}"), None);
     }
 
     // ── strip_reasoning_blocks ───────────────────────────────────────────
@@ -464,6 +1161,69 @@ mod tests {
             serde_json::from_str(&cleaned).expect("should parse to the real JSON object");
         assert!(v.is_object());
         assert_eq!(v["findings"], serde_json::json!([]));
+    }
+
+    /// A chat template that opens the reasoning block itself leaves the
+    /// completion with reasoning text and a bare `</think>`. Without the
+    /// opening tag the paired-block regex never matched, and the brace
+    /// extractor took a draft object out of the reasoning instead of the
+    /// answer.
+    #[test]
+    fn strip_reasoning_without_its_opening_tag() {
+        let input = "Okay, the schema wants {\"findings\":[\"draft\"]} roughly.\n</think>\n\n{\"findings\":[]}";
+        let cleaned = strip_reasoning_blocks(input);
+        let v: serde_json::Value = serde_json::from_str(&cleaned).expect("the real answer");
+        assert_eq!(v["findings"], serde_json::json!([]));
+
+        let upper = strip_reasoning_blocks("Let me think.</THINKING>```json\n{\"a\":1}\n```");
+        assert_eq!(upper, "{\"a\":1}");
+    }
+
+    /// A JSON answer that merely mentions a closing tag in a string value is
+    /// not reasoning and must come through intact.
+    #[test]
+    fn closing_tag_inside_the_json_answer_is_kept() {
+        let input = "{\"body\":\"models end reasoning with </think>\"}";
+        assert_eq!(strip_reasoning_blocks(input), input);
+        let fenced = "```json\n{\"body\":\"a </think> tag\"}\n```";
+        assert_eq!(
+            strip_reasoning_blocks(fenced),
+            "{\"body\":\"a </think> tag\"}"
+        );
+    }
+
+    #[test]
+    fn reasoning_tags_in_json_members_and_nested_values_are_kept() {
+        let input = r#"{"<think>key</think>":[{"body":"<analysis>nested</analysis>"}]}"#;
+        assert_eq!(strip_reasoning_blocks(input), input);
+    }
+
+    /// An unmatched draft brace in reasoning must not hide the template's
+    /// closing tag or prevent the following answer from being protected.
+    #[test]
+    fn malformed_reasoning_draft_still_reaches_the_answer() {
+        let answer = r#"{"body":"<think>literal</think>"}"#;
+        for prefix in [
+            "Rough draft {not JSON</think>\n",
+            "<analysis>Rough draft {not JSON</analysis>\n",
+        ] {
+            assert_eq!(strip_reasoning_blocks(&format!("{prefix}{answer}")), answer);
+        }
+    }
+
+    #[test]
+    fn a_literal_opening_tag_does_not_consume_a_later_reasoning_block() {
+        let answer = r#"{"body":"an opening <think> tag"}"#;
+        assert_eq!(
+            strip_reasoning_blocks(&format!("{answer}<think>actual reasoning</think>")),
+            answer
+        );
+    }
+
+    #[test]
+    fn many_unclosed_reasoning_tags_preserve_prose() {
+        let input = "<think>{<thinking>[<analysis>{<REASONING>[".repeat(2048);
+        assert_eq!(strip_reasoning_blocks(&input), input);
     }
 
     /// `<analysis>` prefix is also stripped.

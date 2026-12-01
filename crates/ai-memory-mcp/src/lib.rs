@@ -10,19 +10,28 @@
 
 pub mod actor;
 pub mod admin;
+pub mod admin_profile;
 pub mod auth;
 pub mod human_auth;
+pub mod identity;
+pub mod launch_scope;
+pub mod messages;
+pub mod metrics;
+mod page_patch;
+pub mod self_service_keys;
 mod server;
+pub mod session_management;
 
 pub use actor::actor_from_headers;
 pub use admin::{
-    AdminState, ScopeInvalidation, ScopeInvalidator, admin_router, admin_router_with_decay_breadth,
-    admin_router_with_sweep_tuning,
+    AdminState, BootstrapGate, ScopeInvalidation, ScopeInvalidator, admin_router,
+    admin_router_with_decay_breadth, admin_router_with_sweep_tuning,
 };
 pub use human_auth::{
     HumanAuthRuntime, expire_legacy_cookie_mw, internal_auth_router, public_auth_router,
     require_dual_auth, session_auth_router,
 };
+pub use metrics::McpMetrics;
 pub use server::{AiMemoryServer, MEMORY_INSTRUCTIONS};
 
 // Integration tests compile into this crate's test harness instead of a

@@ -38,10 +38,14 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None,
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
         auto_improve_require_approval: false,
         auto_improve_review_config: Default::default(),
         embedder: None,
@@ -53,7 +57,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
         db_path,
         bind: "127.0.0.1:0".to_string(),
         home_dir: None,
-        bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
         token_pepper: None,
         active_project: ai_memory_core::ActiveProject::new(),
         scope_invalidator: None,
@@ -325,6 +329,7 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
             agent_kind: AgentKind::ClaudeCode,
             cwd: Some(std::path::PathBuf::from("/home/user/alpha-repo")),
             actor_user: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -342,6 +347,8 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
                 title: "alpha prompt".into(),
                 body: "".into(),
                 importance: 5,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -359,6 +366,7 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
             agent_kind: AgentKind::ClaudeCode,
             cwd: Some(std::path::PathBuf::from("/home/user/beta-repo")),
             actor_user: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -376,6 +384,8 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
                 title: "beta prompt".into(),
                 body: "".into(),
                 importance: 5,
+                file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -416,6 +426,61 @@ async fn reorg_dry_run_returns_plan_entries() {
     // dry-run → summary counters must be zero.
     assert_eq!(body["summary"]["sessions_moved"].as_u64().unwrap(), 0);
     assert!(body["dry_run"].as_bool().unwrap());
+}
+
+/// A cwd named like a reserved scope stays where it is: the reorg neither
+/// moves sessions into `_global` / a profile project nor creates one.
+#[tokio::test]
+async fn reorg_never_targets_a_reserved_scope() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let scratch = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    for dir in [
+        "/home/user/_global",
+        "/home/user/_profile",
+        "/home/user/gamma-repo",
+    ] {
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: SessionId::new(),
+                workspace_id: ws,
+                project_id: scratch,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: Some(std::path::PathBuf::from(dir)),
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let resp = post(state, "/admin/reorg", json!({ "dry_run": false })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(
+        body["summary"]["sessions_moved"].as_u64().unwrap(),
+        1,
+        "only the ordinary cwd moves: {body}"
+    );
+    let scopes = store.reader.list_all_scopes().await.unwrap();
+    assert!(
+        scopes
+            .iter()
+            .all(|s| s.project_name != "_profile" && s.project_name != "_global"),
+        "reorg must not create a reserved project: {scopes:?}"
+    );
+    assert!(scopes.iter().any(|s| s.project_name == "gamma-repo"));
 }
 
 #[tokio::test]
@@ -487,6 +552,7 @@ async fn reorg_live_graveyards_only_default_workspace_pages() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -517,6 +583,7 @@ async fn reorg_live_graveyards_only_default_workspace_pages() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -598,6 +665,7 @@ async fn lint_dry_run_returns_lint_report_shape() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -768,6 +836,7 @@ async fn embed_all_projects_rebuilds_workspace_projects() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -786,6 +855,7 @@ async fn embed_all_projects_rebuilds_workspace_projects() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -879,6 +949,7 @@ async fn commit_with_new_page_returns_committed_true_and_40char_oid() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -930,12 +1001,13 @@ async fn checkpoints_list_and_restore_page_round_trip() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
     let old_oid = state.wiki.commit_all("old checkpoint").unwrap().unwrap();
 
-    state
+    let new_page_id = state
         .wiki
         .write_page(WritePageRequest {
             workspace_id: ws,
@@ -950,6 +1022,7 @@ async fn checkpoints_list_and_restore_page_round_trip() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -990,4 +1063,438 @@ async fn checkpoints_list_and_restore_page_round_trip() {
         .unwrap()
         .expect("restored page should be indexed");
     assert_eq!(stored.body, "old body");
+
+    let resp = post(
+        state.clone(),
+        "/admin/restore-page",
+        json!({
+            "workspace": "default",
+            "project": "scratch",
+            "path": "notes/recover.md",
+            "page_id": new_page_id.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        state.wiki.read_page(ws, proj, &path).unwrap().body,
+        "new body"
+    );
+    assert_eq!(
+        store
+            .reader
+            .page_body_by_ids(ws, proj, path.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        "new body"
+    );
+}
+
+async fn check_restore_source_is_pinned_before_the_backup(source: &str) {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let path = PagePath::new("notes/recover.md").unwrap();
+    let mut first_oid = None;
+    for (index, body) in [
+        "first checkpoint",
+        "second checkpoint",
+        "uncommitted content",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state
+            .wiki
+            .write_page(WritePageRequest {
+                workspace_id: ws,
+                project_id: proj,
+                path: path.clone(),
+                frontmatter: json!({"title": "Recover", "tier": "semantic"}),
+                body: body.into(),
+                tier: Tier::Semantic,
+                pinned: false,
+                title: Some("Recover".into()),
+                admission_ctx: None,
+                author_id: None,
+                actor: ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+        if index < 2 {
+            let oid = state.wiki.commit_all(body).unwrap().unwrap();
+            if index == 0 {
+                first_oid = Some(oid.to_string());
+            }
+        }
+    }
+    let rev = if source == "oid" {
+        first_oid.as_deref().unwrap()
+    } else {
+        source
+    };
+    let expected = if source == "HEAD" {
+        "second checkpoint"
+    } else {
+        "first checkpoint"
+    };
+    let response = post(
+        state.clone(),
+        "/admin/restore-page",
+        json!({
+            "workspace": "default", "project": "scratch", "path": path.as_str(), "rev": rev,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = body_json(response).await;
+    assert_eq!(response["restored_from"], rev);
+    assert_eq!(
+        state.wiki.read_page(ws, proj, &path).unwrap().body,
+        expected,
+        "the pre-restore checkpoint must not change what {rev} restores"
+    );
+    assert_eq!(
+        store
+            .reader
+            .page_body_by_ids(ws, proj, path.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        expected
+    );
+    let backup = response["pre_checkpoint"]
+        .as_str()
+        .expect("dirty tree is backed up");
+    assert_eq!(
+        state
+            .wiki
+            .page_at_checkpoint(ws, proj, &path, backup)
+            .await
+            .unwrap()
+            .body,
+        "uncommitted content"
+    );
+    assert!(
+        response["checkpoint"].as_str().is_some(),
+        "restored content is checkpointed"
+    );
+}
+
+#[tokio::test]
+async fn restore_page_pins_head_before_the_pre_restore_checkpoint() {
+    check_restore_source_is_pinned_before_the_backup("HEAD").await;
+}
+
+#[tokio::test]
+async fn restore_page_pins_relative_rev_before_the_pre_restore_checkpoint() {
+    check_restore_source_is_pinned_before_the_backup("HEAD~1").await;
+}
+
+#[tokio::test]
+async fn restore_page_full_oid_keeps_the_requested_checkpoint() {
+    check_restore_source_is_pinned_before_the_backup("oid").await;
+}
+
+#[tokio::test]
+async fn restore_page_from_an_unknown_rev_is_404_and_writes_no_checkpoint() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let write = |path: &str, body: &str| WritePageRequest {
+        workspace_id: ws,
+        project_id: proj,
+        path: PagePath::new(path).unwrap(),
+        frontmatter: serde_json::json!({"title": "Recover", "tier": "semantic"}),
+        body: body.into(),
+        tier: Tier::Semantic,
+        pinned: false,
+        title: Some("Recover".into()),
+        admission_ctx: None,
+        author_id: None,
+        actor: ai_memory_core::ActorContext::anonymous(),
+        evidence: Vec::new(),
+        trust_class: None,
+    };
+    state
+        .wiki
+        .write_page(write("notes/recover.md", "old body"))
+        .await
+        .unwrap();
+    let old_oid = state.wiki.commit_all("old checkpoint").unwrap().unwrap();
+    state
+        .wiki
+        .write_page(write("notes/other.md", "uncommitted"))
+        .await
+        .unwrap();
+    let commits = state.wiki.git().commit_count();
+
+    for (path, rev) in [
+        ("notes/recover.md", "0000000".to_owned()),
+        ("notes/missing.md", old_oid.to_string()),
+        ("notes/recover.md", "HEAD^{tree}".to_owned()),
+        (
+            "notes/recover.md",
+            format!("HEAD:{ws}/{proj}/notes/recover.md"),
+        ),
+    ] {
+        let resp = post(
+            state.clone(),
+            "/admin/restore-page",
+            json!({"workspace": "default", "project": "scratch", "path": path, "rev": rev}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} at {rev}");
+    }
+    assert_eq!(
+        state.wiki.git().commit_count(),
+        commits,
+        "a refused restore must not write its pre-restore checkpoint"
+    );
+
+    let resp = post(
+        state.clone(),
+        "/admin/restore-page",
+        json!({
+            "workspace": "default",
+            "project": "scratch",
+            "path": "notes/recover.md",
+            "rev": format!(" {old_oid} "),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["restored_from"], old_oid.to_string());
+}
+
+#[derive(Clone, Copy)]
+enum SessionRestoreCase {
+    PurgedSummary,
+    PurgedLegacySummary,
+    SurvivingManual,
+    UnpurgedSummary,
+}
+
+async fn check_session_restore(source: &str, case: SessionRestoreCase) {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let sid = SessionId::new();
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: sid,
+            workspace_id: ws,
+            project_id: proj,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    let path = PagePath::new(format!("sessions/{sid}.md")).unwrap();
+    let mut historical = WritePageRequest {
+        workspace_id: ws,
+        project_id: proj,
+        path: path.clone(),
+        frontmatter: json!({"title": "Historical page"}),
+        body: "historical body".into(),
+        tier: Tier::Episodic,
+        pinned: false,
+        title: None,
+        admission_ctx: None,
+        author_id: None,
+        actor: ActorContext::anonymous(),
+        evidence: Vec::new(),
+        trust_class: None,
+    };
+    if matches!(
+        case,
+        SessionRestoreCase::PurgedSummary | SessionRestoreCase::UnpurgedSummary
+    ) {
+        historical.frontmatter["session_id"] = json!(sid.to_string());
+    }
+    let mut version = state.wiki.write_page(historical.clone()).await.unwrap();
+    let rev = state.wiki.commit_all("historical page").unwrap().unwrap();
+    let mut summary = historical.clone();
+    summary.frontmatter["session_id"] = json!(sid.to_string());
+    summary.body = "current summary".into();
+    let summary_id = state.wiki.write_page(summary).await.unwrap();
+    store
+        .writer
+        .end_session(sid, Some(summary_id))
+        .await
+        .unwrap();
+    if matches!(case, SessionRestoreCase::SurvivingManual) {
+        let live_manual = state
+            .wiki
+            .write_page(WritePageRequest {
+                body: "current manual replacement".into(),
+                ..historical.clone()
+            })
+            .await
+            .unwrap();
+        if source == "page_id" {
+            version = live_manual;
+        }
+    }
+    let purged = !matches!(case, SessionRestoreCase::UnpurgedSummary);
+    if purged {
+        state
+            .wiki
+            .purge_session(ws, proj, sid, None, ai_memory_store::Compaction::Skip)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .wiki
+                .purged_sessions(ws, proj)
+                .await
+                .unwrap()
+                .contains(&sid)
+        );
+        assert!(
+            store
+                .reader
+                .find_session_scope(sid)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let refused = matches!(
+        case,
+        SessionRestoreCase::PurgedSummary | SessionRestoreCase::PurgedLegacySummary
+    );
+    let abs = state.wiki.project_root(ws, proj).join(path.as_str());
+    assert_eq!(abs.exists(), !refused);
+    let before = store
+        .reader
+        .page_versions(ws, proj, path.to_string(), 10, 0)
+        .await
+        .unwrap()
+        .total;
+    if refused {
+        // Legacy versions lack session_id and can survive as history (#701),
+        // but there is no live manual replacement authorizing this restore.
+        assert_eq!(
+            before,
+            u64::from(matches!(case, SessionRestoreCase::PurgedLegacySummary))
+        );
+    }
+    let mut payload = json!({"workspace": "default", "project": "scratch", "path": path.as_str()});
+    payload[source] = if source == "rev" {
+        json!(rev.to_string())
+    } else {
+        json!(version.to_string())
+    };
+    let resp = post(state.clone(), "/admin/restore-page", payload).await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    let after = store
+        .reader
+        .page_versions(ws, proj, path.to_string(), 10, 0)
+        .await
+        .unwrap()
+        .total;
+    let latest = store
+        .reader
+        .page_body_by_ids(ws, proj, path.as_str())
+        .await
+        .unwrap();
+    if refused {
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{source}: {body}; rows before={before}, after={after}, file exists={}",
+            abs.exists()
+        );
+        assert_eq!(after, before, "a refused restore must not insert a version");
+        assert!(
+            latest.is_none(),
+            "a refused restore must not revive the index"
+        );
+        assert!(
+            !abs.exists(),
+            "a refused restore must roll back the installed file"
+        );
+    } else {
+        assert_eq!(status, StatusCode::OK, "{source}: {body}");
+        let expected_body =
+            if source == "page_id" && matches!(case, SessionRestoreCase::SurvivingManual) {
+                "current manual replacement"
+            } else {
+                "historical body"
+            };
+        assert_eq!(latest.unwrap().body, expected_body);
+        assert_eq!(
+            state.wiki.read_page(ws, proj, &path).unwrap().body,
+            expected_body
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_purged_session_checkpoint_returns_conflict() {
+    check_session_restore("rev", SessionRestoreCase::PurgedSummary).await;
+}
+
+#[tokio::test]
+async fn restore_purged_legacy_session_checkpoint_returns_conflict() {
+    check_session_restore("rev", SessionRestoreCase::PurgedLegacySummary).await;
+}
+
+#[tokio::test]
+async fn restore_purged_legacy_or_older_manual_session_version_returns_conflict() {
+    // A retained older manual version has the same unlinked frontmatter as
+    // a legacy summary. Neither authorizes a restore without a live manual.
+    check_session_restore("page_id", SessionRestoreCase::PurgedLegacySummary).await;
+}
+
+#[tokio::test]
+async fn restore_surviving_manual_session_page_remains_allowed() {
+    for source in ["rev", "page_id"] {
+        check_session_restore(source, SessionRestoreCase::SurvivingManual).await;
+    }
+}
+
+#[tokio::test]
+async fn restore_unpurged_session_page_remains_allowed() {
+    for source in ["rev", "page_id"] {
+        check_session_restore(source, SessionRestoreCase::UnpurgedSummary).await;
+    }
 }

@@ -3,8 +3,9 @@
 use std::str::FromStr as _;
 
 use ai_memory_core::{
-    AgentKind, ManagedRunId, NewWorkstreamEvent, ProjectId, WorkspaceId, WorkstreamEvent,
-    WorkstreamEventKind, WorkstreamId,
+    AgentKind, ManagedNativeSessionReference, ManagedRunId, NativeSessionIdentity,
+    NewWorkstreamEvent, ProjectId, Sanitizer, WorkspaceId, WorkstreamEvent, WorkstreamEventKind,
+    WorkstreamId, scrub_workstream_provenance,
 };
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
@@ -30,6 +31,138 @@ pub enum WorkstreamSelection {
     New(String),
 }
 
+impl WorkstreamSelection {
+    /// Validate caller-controlled selection data before any scope mutation.
+    pub fn validate(&self) -> StoreResult<()> {
+        match self {
+            Self::Current => Ok(()),
+            Self::Named(name) | Self::New(name) => validate_workstream_name(name),
+        }
+    }
+}
+
+/// Authenticated authority for a managed-run mutation: finish (its preflight
+/// and its import transaction), cancel, heartbeat, native-session link and
+/// context acceptance.
+///
+/// Construct only from middleware extensions, never transcript metadata. Owner
+/// filters are derived here so this boundary cannot request `OwnerFilter::Any`.
+#[derive(Debug, Clone)]
+pub struct ManagedRunAuthority {
+    principal: crate::ProjectPrincipal,
+    owner: ai_memory_core::OwnerFilter,
+    distinguishes_operators: bool,
+    project_policy: RunProjectPolicy,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RunProjectPolicy {
+    Grants,
+    TrustedProxyLegacy,
+}
+
+impl ManagedRunAuthority {
+    /// Reduce the actual HTTP auth extensions to one immutable finish authority.
+    /// A DB user's attribution id remains authoritative without a viewer marker.
+    #[must_use]
+    pub fn from_auth(
+        level: ai_memory_core::AuthLevel,
+        viewer: Option<ai_memory_core::AuthorizedViewer>,
+        user_id: Option<ai_memory_core::UserId>,
+        actor: &ai_memory_core::ActorContext,
+        trusted_proxy_identity: bool,
+    ) -> Self {
+        use ai_memory_core::AuthLevel;
+        let user = viewer
+            .map(ai_memory_core::AuthorizedViewer::user)
+            .or(user_id);
+        let principal = match level {
+            AuthLevel::Root => crate::ProjectPrincipal::root(),
+            AuthLevel::User => user.map_or_else(
+                crate::ProjectPrincipal::anonymous,
+                crate::ProjectPrincipal::user,
+            ),
+            AuthLevel::Anonymous => crate::ProjectPrincipal::anonymous(),
+        };
+        let owner = if level == AuthLevel::Anonymous {
+            ai_memory_core::OwnerFilter::Unattributed
+        } else {
+            ai_memory_core::OwnerFilter::for_actor_context(actor)
+        };
+        // The real proxy middleware has an identity and User capability, but
+        // no DB principal. Preserve its viewer-less project policy only when
+        // this server actually enables trusted proxy authentication.
+        let project_policy = match (level, user, actor.identity_key(), trusted_proxy_identity) {
+            (AuthLevel::User, None, Some(_), true) => RunProjectPolicy::TrustedProxyLegacy,
+            _ => RunProjectPolicy::Grants,
+        };
+        Self {
+            principal,
+            owner,
+            distinguishes_operators: trusted_proxy_identity || level == AuthLevel::User,
+            project_policy,
+        }
+    }
+}
+
+/// Resolve only the real run scope and owner, without creating a scope or
+/// changing the active-project pointer. Both callers supply a SQL snapshot.
+pub(crate) fn authorize_run_mutation(
+    conn: &Connection,
+    run_id: ManagedRunId,
+    authority: &ManagedRunAuthority,
+) -> StoreResult<()> {
+    let (owner, workspace, project) = conn
+        .query_row(
+            "SELECT r.owner_user, w.workspace_id, w.project_id FROM managed_runs r \
+             LEFT JOIN workstreams w ON w.id = r.workstream_id WHERE r.id = ?1",
+            params![run_id.as_bytes()],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound("managed run not found".into()))?;
+    if !authority.owner.admits(owner.as_deref()) {
+        return Err(StoreError::Forbidden(
+            "managed run belongs to another operator",
+        ));
+    }
+    let workspace = WorkspaceId::from_slice(&workspace)?;
+    let project = ProjectId::from_slice(&project)?;
+    let project_authz = crate::project_authz::resolve_project_authz_strict(
+        conn,
+        workspace,
+        project,
+        &authority.principal,
+        authority.distinguishes_operators,
+    )?;
+    match authority.project_policy {
+        RunProjectPolicy::TrustedProxyLegacy
+            if !project_authz.reserved_global && !project_authz.private_profile =>
+        {
+            Ok(())
+        }
+        RunProjectPolicy::TrustedProxyLegacy | RunProjectPolicy::Grants => project_authz
+            .authorize(crate::ProjectAccess::Write)
+            .map_err(|failure| StoreError::Forbidden(failure.message())),
+    }
+}
+
+/// Legacy remote-seeded checkout fingerprints to migrate onto canonical
+/// fingerprints before selecting, listing, or renaming workstreams (#2423).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyWorkstreamFingerprints {
+    /// Legacy repository fingerprint (`git-remotes\n{origin}`).
+    pub repo_fingerprint: String,
+    /// Legacy worktree fingerprint derived from `repo_fingerprint`.
+    pub worktree_fingerprint: String,
+}
+
 /// Store-level input for opening a managed run.
 #[derive(Debug, Clone)]
 pub struct PrepareWorkstreamRun {
@@ -37,6 +170,8 @@ pub struct PrepareWorkstreamRun {
     pub workspace_id: WorkspaceId,
     /// Resolved project.
     pub project_id: ProjectId,
+    /// Pin managed hook routing after an explicit, authorized ID selection.
+    pub scope_by_id: bool,
     /// Repository identity hash.
     pub repo_fingerprint: String,
     /// Worktree identity hash.
@@ -70,6 +205,9 @@ pub struct PreparedWorkstreamRun {
     pub native_session_id: Option<String>,
     /// Last adapter cursor for that native session.
     pub source_cursor: Option<String>,
+    /// Newest current session when this launch switches away from another
+    /// harness.
+    pub previous_native_session: Option<ManagedNativeSessionReference>,
     /// Last sequence already delivered to that native session.
     pub sync_after: i64,
     /// Workstream high-water mark assigned to the launch.
@@ -113,9 +251,140 @@ pub struct LinkOrAdoptManagedRunSession {
     pub owner_user: Option<String>,
 }
 
+/// Scope a later hook event of a managed run resolved to.
+///
+/// The SessionStart binding goes through [`LinkOrAdoptManagedRunSession`];
+/// every later event carrying the run id goes through this, and both enforce
+/// the same run boundary.
+#[derive(Debug, Clone)]
+pub struct LinkManagedRunSessionInScope {
+    /// Run id the hook event carried.
+    pub run_id: ManagedRunId,
+    /// Workspace the event was admitted to.
+    pub workspace_id: WorkspaceId,
+    /// Project the event was admitted to.
+    pub project_id: ProjectId,
+    /// Harness reporting the native session.
+    pub agent: AgentKind,
+    /// Harness-native session id to bind.
+    pub native_session_id: String,
+    /// Topology-aware qualified operator identity, or shared `None`.
+    pub owner_user: Option<String>,
+}
+
+/// Native hook identity checked before an ID-selected run may supply scope.
+pub struct ManagedRunHookIdentity {
+    /// Invocation named by the hook.
+    pub run_id: ManagedRunId,
+    /// Harness sending the hook.
+    pub agent: AgentKind,
+    /// Client checkout; required for startup and the first session binding.
+    pub cwd: Option<String>,
+    /// Original, privacy-validated native session identifier.
+    pub native_session_id: String,
+    /// Operator derived from authenticated middleware.
+    pub owner_user: Option<String>,
+    /// Startup always checks the checkout, even for an already linked session.
+    pub session_start: bool,
+    /// The documented SessionStart boundary this hook reports (Claude Code or Codex).
+    pub session_boundary: ManagedSessionBoundary,
+}
+
+/// A SessionStart `source` that may repoint an ID-selected run already linked
+/// to another native session. Claude Code documents `clear` and `resume`
+/// separately from `startup` and `compact`
+/// (<https://code.claude.com/docs/en/hooks#sessionstart-input>); Codex emits
+/// `startup` / `clear` for a fresh thread and `resume` when switching to or
+/// resuming an existing thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedSessionBoundary {
+    /// Any other event or source: the linked session must match exactly.
+    Other,
+    /// Fresh conversation (`/clear`, or Codex `startup` / `clear`) with a
+    /// never-seen native id.
+    Clear,
+    /// Resumed conversation (`/resume`, or Codex `resume`).
+    Resume,
+}
+
+impl ManagedSessionBoundary {
+    /// The boundary a hook's agent, event and `source` describe.
+    #[must_use]
+    pub fn from_session_start(agent: AgentKind, session_start: bool, source: Option<&str>) -> Self {
+        if !session_start {
+            return Self::Other;
+        }
+        match (agent, source) {
+            (AgentKind::ClaudeCode, Some("clear")) => Self::Clear,
+            (AgentKind::ClaudeCode, Some("resume")) => Self::Resume,
+            (AgentKind::Codex, Some("clear" | "startup")) => Self::Clear,
+            (AgentKind::Codex, Some("resume")) => Self::Resume,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Read the opt-in scope without turning an arbitrary run ID into authority.
+/// The caller must still authorize this scope and atomically link the native
+/// session before using it; that link closes races between initial hooks.
+pub(crate) fn pinned_hook_scope(
+    conn: &Connection,
+    input: &ManagedRunHookIdentity,
+) -> StoreResult<Option<(WorkspaceId, ProjectId)>> {
+    let tx = conn.unchecked_transaction()?;
+    let pin: Option<(bool, bool, bool, i64)> = tx.query_row(
+        "SELECT scope_by_id, native_session_linked_at IS NOT NULL, context_delivered, lease_expires_at \
+         FROM managed_runs WHERE id = ?1",
+        params![input.run_id.as_bytes()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    let Some((true, linked, delivered, expires)) = pin else {
+        return Ok(None);
+    };
+    let refused = || StoreError::ManagedRunBoundaryRefused;
+    let run = ManagedRunBoundaryRow::read(&tx, input.run_id)?.ok_or_else(refused)?;
+    let native = NativeSessionIdentity::parse(&input.native_session_id, &Sanitizer::builtin())
+        .map_err(|_| refused())?;
+    if run.state != "active" {
+        // A shared Codex daemon can carry a terminal run id into the next
+        // managed launch. Let Codex SessionStart fall through to
+        // `link_or_adopt_native_session`, which enforces exact scope, cwd,
+        // owner, agent, live lease, undelivered, never-linked, and
+        // single-candidate uniqueness; keep non-Codex and non-SessionStart
+        // terminal pins refused.
+        if input.agent == AgentKind::Codex
+            && input.session_start
+            && run.agent == AgentKind::Codex.as_str()
+        {
+            return Ok(None);
+        }
+        return Err(refused());
+    }
+    if run.agent != input.agent.as_str()
+        || run.owner_user != input.owner_user
+        || ((linked || delivered)
+            && run.native_session.as_deref() != Some(native.as_str())
+            && !(input.session_boundary != ManagedSessionBoundary::Other
+                && input.session_start
+                && matches!(input.agent, AgentKind::ClaudeCode | AgentKind::Codex)))
+        || ((input.session_start || !linked) && input.cwd.as_deref() != Some(run.cwd.as_str()))
+    {
+        return Err(refused());
+    }
+    if expires <= Timestamp::now().as_microsecond() {
+        return Err(StoreError::ManagedRunLeaseLapsed);
+    }
+    Ok(Some((
+        WorkspaceId::from_slice(&run.workspace)?,
+        ProjectId::from_slice(&run.project)?,
+    )))
+}
+
 /// Store-level finish input after the raw segment has been made durable.
 #[derive(Debug, Clone)]
 pub struct FinishWorkstreamRun {
+    /// Configured, reusable privacy strip for the provenance storage boundary.
+    pub sanitizer: Sanitizer,
     /// Managed invocation.
     pub run_id: ManagedRunId,
     /// Actual native session, when observed.
@@ -154,6 +423,9 @@ pub struct ManagedRunContext {
     pub agent: AgentKind,
     /// Linked native session when SessionStart has already reported it.
     pub native_session_id: Option<String>,
+    /// Newest current session from another harness when this run represents a
+    /// harness switch.
+    pub previous_native_session: Option<ManagedNativeSessionReference>,
     /// Lower delivery cursor.
     pub sync_after: i64,
     /// Assigned high-water mark.
@@ -184,6 +456,33 @@ pub struct StoredManagedRunStatus {
     pub state: String,
 }
 
+/// The project that already holds the native session a managed run asked to
+/// link, when it is not the run's own project (#1993).
+///
+/// Only reported for a session with the run's harness and owner: the caller
+/// owns that session, so naming its project discloses nothing new.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSessionHolder {
+    /// Workspace holding the session.
+    pub workspace: String,
+    /// Project holding the session.
+    pub project: String,
+    /// That project's id.
+    pub project_id: ProjectId,
+    /// Project the managed run was prepared in.
+    pub run_project: String,
+    /// The run project's id.
+    pub run_project_id: ProjectId,
+    /// Workspace of the run project.
+    pub run_workspace: String,
+    /// The run project's legacy folder-name key, if it has one.
+    pub run_legacy_name: Option<String>,
+    /// Sessions already recorded in the run project.
+    pub run_sessions: u64,
+    /// Pages (every version) already written in the run project.
+    pub run_pages: u64,
+}
+
 /// Checkout-local workstream metadata used by read-only discovery surfaces.
 #[derive(Debug, Clone)]
 pub struct StoredWorkstreamSummary {
@@ -199,6 +498,92 @@ pub struct StoredWorkstreamSummary {
     pub current: bool,
     /// Harnesses with a current native session, newest link first.
     pub linked_harnesses: Vec<AgentKind>,
+}
+
+/// Trusted lifecycle state shown by the operator workstream overview.
+///
+/// This deliberately does not infer intent from transcript text. In
+/// particular, "waiting for input" cannot be distinguished reliably from an
+/// assistant narrating a future step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkstreamOperationalStatus {
+    /// The newest managed run holds an unexpired lease.
+    Active,
+    /// The newest run expired, exited unsuccessfully, or ended by signal.
+    Interrupted,
+    /// The newest run completed successfully and portable evidence exists.
+    Completed,
+    /// No portable evidence has been imported yet.
+    Empty,
+}
+
+impl WorkstreamOperationalStatus {
+    /// Stable display/filter name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Interrupted => "interrupted",
+            Self::Completed => "completed",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+/// One bounded row in the root/operator managed-workstream overview.
+///
+/// Native session ids, checkout paths, repository fingerprints and lease
+/// owner strings are intentionally absent: operators need lifecycle state,
+/// not host-local or harness-local identifiers.
+#[derive(Debug, Clone)]
+pub struct OperationalWorkstreamSummary {
+    /// Stable workstream identifier.
+    pub workstream_id: WorkstreamId,
+    /// Workspace display name.
+    pub workspace_name: String,
+    /// Project display name.
+    pub project_name: String,
+    /// Human-readable workstream name.
+    pub name: String,
+    /// Derived only from trusted run columns and event count.
+    pub status: WorkstreamOperationalStatus,
+    /// Newest run identifier, when the workstream has been launched.
+    pub latest_run_id: Option<ManagedRunId>,
+    /// Harness used by the newest run.
+    pub latest_agent: Option<AgentKind>,
+    /// Portable events imported across every run.
+    pub event_count: u64,
+    /// Harnesses with a current native-session link, newest first.
+    pub linked_harnesses: Vec<AgentKind>,
+    /// Last selection or import timestamp in microseconds.
+    pub last_active_at: i64,
+    /// Newest run start timestamp in microseconds.
+    pub latest_started_at: Option<i64>,
+    /// Newest run end timestamp in microseconds.
+    pub latest_ended_at: Option<i64>,
+}
+
+fn operational_status(
+    run_state: Option<&str>,
+    lease_expires_at: Option<i64>,
+    exit_code: Option<i32>,
+    event_count: u64,
+    now_us: i64,
+) -> WorkstreamOperationalStatus {
+    if run_state == Some("active") && lease_expires_at.is_some_and(|lease| lease > now_us) {
+        return WorkstreamOperationalStatus::Active;
+    }
+    if run_state == Some("expired")
+        || (run_state == Some("active") && lease_expires_at.is_none_or(|lease| lease <= now_us))
+        || (run_state == Some("finished") && exit_code != Some(0))
+    {
+        return WorkstreamOperationalStatus::Interrupted;
+    }
+    if event_count == 0 {
+        WorkstreamOperationalStatus::Empty
+    } else {
+        WorkstreamOperationalStatus::Completed
+    }
 }
 
 /// How a rename addresses the workstream it retitles.
@@ -251,6 +636,7 @@ struct FinishRunRow {
     sync_after: i64,
     sync_through: i64,
     context_delivered: bool,
+    exit_code: Option<i32>,
 }
 
 struct LinkRunRow {
@@ -260,6 +646,7 @@ struct LinkRunRow {
     native_session_linked: bool,
     sync_through: i64,
     context_delivered: bool,
+    scope_by_id: bool,
 }
 
 struct ManagedRunBoundaryRow {
@@ -269,14 +656,71 @@ struct ManagedRunBoundaryRow {
     cwd: String,
     agent: String,
     owner_user: Option<String>,
+    native_session: Option<String>,
+}
+
+impl ManagedRunBoundaryRow {
+    const SELECT: &str = "SELECT mr.state, w.workspace_id, w.project_id, w.cwd, mr.agent_kind, \
+                mr.owner_user, mr.native_session_id \
+         FROM managed_runs mr JOIN workstreams w ON w.id = mr.workstream_id \
+         WHERE mr.id = ?1";
+
+    fn read(tx: &Transaction<'_>, run_id: ManagedRunId) -> StoreResult<Option<Self>> {
+        Ok(tx
+            .query_row(Self::SELECT, params![run_id.as_bytes()], |row| {
+                Ok(Self {
+                    state: row.get(0)?,
+                    workspace: row.get(1)?,
+                    project: row.get(2)?,
+                    cwd: row.get(3)?,
+                    agent: row.get(4)?,
+                    owner_user: row.get(5)?,
+                    native_session: row.get(6)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// The scope and operator a native session may join this run from: the
+    /// run's own project and its launching operator (a shared run admits only
+    /// shared callers). SessionStart also pins the checkout `cwd`; a later
+    /// event's `cwd` follows the agent around the checkout, so it is not
+    /// compared there.
+    fn admits(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cwd: Option<&str>,
+        owner_user: Option<&str>,
+    ) -> bool {
+        self.workspace.as_slice() == workspace_id.as_bytes()
+            && self.project.as_slice() == project_id.as_bytes()
+            && cwd.is_none_or(|cwd| self.cwd == cwd)
+            && self.owner_user.as_deref() == owner_user
+    }
 }
 
 /// Atomically select a workstream, expire stale leases, and open one run.
+#[cfg(test)]
 pub(crate) fn prepare_run(
     conn: &mut Connection,
     input: &PrepareWorkstreamRun,
     owner_user: Option<&str>,
     force_unlock: bool,
+    fresh: bool,
+) -> StoreResult<PreparedWorkstreamRun> {
+    prepare_run_with_legacy(conn, input, None, owner_user, force_unlock, fresh)
+}
+
+/// Atomically migrate any legacy remote-seeded workstreams, select a
+/// workstream, expire stale leases, and open one run.
+pub(crate) fn prepare_run_with_legacy(
+    conn: &mut Connection,
+    input: &PrepareWorkstreamRun,
+    legacy: Option<&LegacyWorkstreamFingerprints>,
+    owner_user: Option<&str>,
+    force_unlock: bool,
+    fresh: bool,
 ) -> StoreResult<PreparedWorkstreamRun> {
     if owner_user
         .is_some_and(|owner| ai_memory_core::IdentityKey::from_storage_key(owner).is_none())
@@ -293,7 +737,7 @@ pub(crate) fn prepare_run(
         params![now],
     )?;
 
-    let (workstream_id, workstream_name) = select_workstream(&tx, input, now)?;
+    let (workstream_id, workstream_name) = select_workstream(&tx, input, legacy, now)?;
     let busy: Option<(Vec<u8>, String, i64, Option<String>)> = tx
         .query_row(
             "SELECT id, lease_owner, lease_expires_at, owner_user FROM managed_runs \
@@ -329,18 +773,37 @@ pub(crate) fn prepare_run(
     } else {
         input.agent
     };
-    let native: Option<(String, Option<String>, i64)> = tx
-        .query_row(
+    let native: Option<(String, Option<String>, i64)> = if fresh {
+        None
+    } else {
+        tx.query_row(
             "SELECT native_session_id, source_cursor, delivery_cursor \
              FROM workstream_native_sessions \
              WHERE workstream_id = ?1 AND agent_kind = ?2 AND is_current = 1",
             params![workstream_id.as_bytes(), agent.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?;
+        .optional()?
+    };
     let (native_session_id, source_cursor, sync_after) = native
         .map_or((None, None, 0), |(session, cursor, delivery)| {
             (Some(session), cursor, delivery)
+        });
+    let previous_native_session = tx
+        .query_row(
+            "SELECT agent_kind, native_session_id FROM workstream_native_sessions \
+             WHERE workstream_id = ?1 AND is_current = 1 \
+             ORDER BY updated_at DESC, agent_kind ASC LIMIT 1",
+            params![workstream_id.as_bytes()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .and_then(|(previous_agent, previous_session)| {
+            let previous_agent = AgentKind::from_wire(&previous_agent);
+            (previous_agent != agent).then_some(ManagedNativeSessionReference {
+                agent: previous_agent,
+                native_session_id: previous_session,
+            })
         });
     let established: i64 = tx.query_row(
         "SELECT CASE WHEN \
@@ -357,8 +820,9 @@ pub(crate) fn prepare_run(
     tx.execute(
         "INSERT INTO managed_runs( \
              id, workstream_id, agent_kind, lease_owner, native_session_id, owner_user, state, \
-             sync_after, sync_through, context_delivered, lease_expires_at, started_at \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, 0, ?9, ?10)",
+             sync_after, sync_through, context_delivered, lease_expires_at, started_at, \
+             previous_agent_kind, previous_native_session_id, scope_by_id \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, 0, ?9, ?10, ?11, ?12, ?13)",
         params![
             run_id.as_bytes(),
             workstream_id.as_bytes(),
@@ -370,6 +834,13 @@ pub(crate) fn prepare_run(
             latest_sequence,
             now + LEASE_MICROS,
             now,
+            previous_native_session
+                .as_ref()
+                .map(|source| source.agent.as_str()),
+            previous_native_session
+                .as_ref()
+                .map(|source| source.native_session_id.as_str()),
+            input.scope_by_id,
         ],
     )?;
     tx.execute(
@@ -385,6 +856,7 @@ pub(crate) fn prepare_run(
         agent,
         native_session_id,
         source_cursor,
+        previous_native_session,
         sync_after,
         sync_through: latest_sequence,
         may_adopt_existing_session: established == 0,
@@ -412,11 +884,83 @@ fn newest_available_agent(
     Ok(None)
 }
 
+/// Re-key legacy remote-seeded workstreams in `(workspace_id, project_id)` to
+/// canonical `(repo_fingerprint, worktree_fingerprint)` inside an active
+/// transaction (#2423).
+///
+/// Any `UNIQUE(workspace_id, project_id, repo_fingerprint, worktree_fingerprint, name)`
+/// collision with an already-canonical workstream is preserved by giving only
+/// the legacy row a deterministic disambiguator before the coordinate update
+/// (matching `merge_project`).
+fn rekey_legacy_workstreams(
+    tx: &Transaction<'_>,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    repo_fingerprint: &str,
+    worktree_fingerprint: &str,
+    legacy: Option<&LegacyWorkstreamFingerprints>,
+) -> StoreResult<u64> {
+    let Some(legacy) = legacy else {
+        return Ok(0);
+    };
+    if legacy.repo_fingerprint.trim().is_empty()
+        || legacy.worktree_fingerprint.trim().is_empty()
+        || (legacy.repo_fingerprint == repo_fingerprint
+            && legacy.worktree_fingerprint == worktree_fingerprint)
+    {
+        return Ok(0);
+    }
+    tx.execute(
+        "UPDATE workstreams \
+         SET name = name || '-legacy-' || lower(hex(id)) \
+         WHERE workspace_id = ?1 AND project_id = ?2 \
+           AND repo_fingerprint = ?3 AND worktree_fingerprint = ?4 \
+           AND EXISTS ( \
+               SELECT 1 FROM workstreams d \
+               WHERE d.workspace_id = ?1 AND d.project_id = ?2 \
+                 AND d.repo_fingerprint = ?5 AND d.worktree_fingerprint = ?6 \
+                 AND d.name = workstreams.name \
+           )",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            legacy.repo_fingerprint,
+            legacy.worktree_fingerprint,
+            repo_fingerprint,
+            worktree_fingerprint,
+        ],
+    )?;
+    let moved = tx.execute(
+        "UPDATE workstreams \
+         SET repo_fingerprint = ?5, worktree_fingerprint = ?6 \
+         WHERE workspace_id = ?1 AND project_id = ?2 \
+           AND repo_fingerprint = ?3 AND worktree_fingerprint = ?4",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            legacy.repo_fingerprint,
+            legacy.worktree_fingerprint,
+            repo_fingerprint,
+            worktree_fingerprint,
+        ],
+    )?;
+    Ok(moved as u64)
+}
+
 fn select_workstream(
     tx: &Transaction<'_>,
     input: &PrepareWorkstreamRun,
+    legacy: Option<&LegacyWorkstreamFingerprints>,
     now: i64,
 ) -> StoreResult<(WorkstreamId, String)> {
+    rekey_legacy_workstreams(
+        tx,
+        input.workspace_id,
+        input.project_id,
+        &input.repo_fingerprint,
+        &input.worktree_fingerprint,
+        legacy,
+    )?;
     match &input.selection {
         WorkstreamSelection::New(name) => {
             validate_workstream_name(name)?;
@@ -570,12 +1114,21 @@ pub(crate) fn link_native_session(
     agent: AgentKind,
     native_session_id: &str,
 ) -> StoreResult<bool> {
-    if native_session_id.trim().is_empty() {
-        return Ok(false);
-    }
+    let native_identity =
+        match NativeSessionIdentity::parse(native_session_id, &Sanitizer::builtin()) {
+            Ok(id) => id,
+            Err(_) => return Ok(false),
+        };
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    let linked = link_native_session_in_transaction(&tx, run_id, agent, native_session_id, now)?;
+    let linked = link_native_session_in_transaction(
+        &tx,
+        run_id,
+        agent,
+        &native_identity,
+        now,
+        ManagedSessionBoundary::Other,
+    )?;
     tx.commit()?;
     Ok(linked)
 }
@@ -584,13 +1137,15 @@ fn link_native_session_in_transaction(
     tx: &Transaction<'_>,
     run_id: ManagedRunId,
     agent: AgentKind,
-    native_session_id: &str,
+    native_session_id: &NativeSessionIdentity,
     now: i64,
+    boundary: ManagedSessionBoundary,
 ) -> StoreResult<bool> {
+    let native_session_id = native_session_id.as_str();
     let run: Option<LinkRunRow> = tx
         .query_row(
             "SELECT workstream_id, agent_kind, native_session_id, \
-                    native_session_linked_at IS NOT NULL, sync_through, context_delivered \
+                    native_session_linked_at IS NOT NULL, sync_through, context_delivered, scope_by_id \
              FROM managed_runs WHERE id = ?1 AND state = 'active'",
             params![run_id.as_bytes()],
             |row| {
@@ -601,6 +1156,7 @@ fn link_native_session_in_transaction(
                     native_session_linked: row.get(3)?,
                     sync_through: row.get(4)?,
                     context_delivered: row.get(5)?,
+                    scope_by_id: row.get(6)?,
                 })
             },
         )
@@ -611,13 +1167,95 @@ fn link_native_session_in_transaction(
     if run.agent != agent.as_str() {
         return Ok(false);
     }
+    if run.scope_by_id {
+        // A native session already captured in another scope or by another
+        // operator cannot be adopted just because it lives in the same cwd.
+        let foreign: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s \
+             JOIN managed_runs mr ON mr.id = ?1 JOIN workstreams w ON w.id = mr.workstream_id \
+             WHERE s.id = ?2 AND (s.workspace_id <> w.workspace_id OR s.project_id <> w.project_id \
+               OR s.agent_kind <> mr.agent_kind OR s.actor_user IS NOT mr.owner_user))",
+            params![
+                run_id.as_bytes(),
+                ai_memory_core::SessionId::from_native(native_session_id).as_bytes()
+            ],
+            |row| row.get(0),
+        )?;
+        if foreign {
+            return Ok(false);
+        }
+    }
     if (run.context_delivered || run.native_session_linked)
         && run
             .native_session
             .as_deref()
             .is_some_and(|linked| linked != native_session_id)
     {
-        return Ok(false);
+        if boundary == ManagedSessionBoundary::Other
+            || !run.scope_by_id
+            || !matches!(agent, AgentKind::ClaudeCode | AgentKind::Codex)
+        {
+            return Ok(false);
+        }
+        let admitted = if boundary == ManagedSessionBoundary::Clear {
+            // A clear/startup starts a fresh conversation. Refuse an old binding
+            // (including another workstream's) so a delayed spool replay of a
+            // clear cannot rewind the run.
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workstream_native_sessions \
+                 WHERE agent_kind = ?1 AND native_session_id = ?2)",
+                params![agent.as_str(), native_session_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else if agent == AgentKind::ClaudeCode {
+            // A Claude resume returns to an earlier conversation, so only one this
+            // workstream already held qualifies, and never one another live
+            // run currently holds: a parallel harness keeps its own session.
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workstream_native_sessions \
+                     WHERE workstream_id = ?1 AND agent_kind = ?2 AND native_session_id = ?3) \
+                 AND NOT EXISTS(SELECT 1 FROM managed_runs \
+                     WHERE id <> ?4 AND agent_kind = ?2 AND native_session_id = ?3 \
+                       AND state = 'active')",
+                params![
+                    run.workstream,
+                    agent.as_str(),
+                    native_session_id,
+                    run_id.as_bytes()
+                ],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            // A Codex resume may switch to any thread in the same scope and
+            // operator bucket that is not currently held by another active run,
+            // not bound to a foreign workstream scope, and not previously held
+            // by another operator's managed run. (The `sessions` table foreign
+            // check already ran above for `run.scope_by_id`.)
+            tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM managed_runs \
+                     WHERE id <> ?1 AND agent_kind = ?2 AND native_session_id = ?3 \
+                       AND state = 'active') \
+                 AND NOT EXISTS(SELECT 1 FROM workstream_native_sessions wns \
+                     JOIN workstreams w ON w.id = wns.workstream_id \
+                     JOIN workstreams cur ON cur.id = ?4 \
+                     WHERE wns.agent_kind = ?2 AND wns.native_session_id = ?3 \
+                       AND (w.workspace_id <> cur.workspace_id OR w.project_id <> cur.project_id)) \
+                 AND NOT EXISTS(SELECT 1 FROM managed_runs mr \
+                     JOIN managed_runs cur ON cur.id = ?1 \
+                     WHERE mr.id <> cur.id AND mr.agent_kind = ?2 AND mr.native_session_id = ?3 \
+                       AND mr.owner_user IS NOT cur.owner_user)",
+                params![
+                    run_id.as_bytes(),
+                    agent.as_str(),
+                    native_session_id,
+                    run.workstream,
+                ],
+                |row| row.get::<_, bool>(0),
+            )?
+        };
+        if !admitted {
+            return Ok(false);
+        }
     }
     let workstream = run.workstream;
     let sync_through = run.sync_through;
@@ -670,6 +1308,7 @@ fn link_native_session_in_transaction(
 pub(crate) fn link_or_adopt_native_session(
     conn: &mut Connection,
     input: &LinkOrAdoptManagedRunSession,
+    boundary: ManagedSessionBoundary,
 ) -> StoreResult<ManagedRunSessionLink> {
     if input.native_session_id.trim().is_empty()
         || input.cwd.trim().is_empty()
@@ -681,34 +1320,35 @@ pub(crate) fn link_or_adopt_native_session(
         return Ok(ManagedRunSessionLink::Refused);
     }
 
+    let native_identity =
+        match NativeSessionIdentity::parse(&input.native_session_id, &Sanitizer::builtin()) {
+            Ok(id) => id,
+            Err(_) => return Ok(ManagedRunSessionLink::Refused),
+        };
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    let supplied: Option<ManagedRunBoundaryRow> = tx
-        .query_row(
-            "SELECT mr.state, w.workspace_id, w.project_id, w.cwd, mr.agent_kind, mr.owner_user \
-             FROM managed_runs mr JOIN workstreams w ON w.id = mr.workstream_id \
-             WHERE mr.id = ?1",
-            params![input.supplied_run_id.as_bytes()],
-            |row| {
-                Ok(ManagedRunBoundaryRow {
-                    state: row.get(0)?,
-                    workspace: row.get(1)?,
-                    project: row.get(2)?,
-                    cwd: row.get(3)?,
-                    agent: row.get(4)?,
-                    owner_user: row.get(5)?,
-                })
-            },
-        )
-        .optional()?;
+    let supplied = ManagedRunBoundaryRow::read(&tx, input.supplied_run_id)?;
+
+    if boundary != ManagedSessionBoundary::Other {
+        let live_pin: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_runs WHERE id = ?1 \
+             AND state = 'active' AND scope_by_id = 1 AND lease_expires_at > ?2)",
+            params![input.supplied_run_id.as_bytes(), now],
+            |row| row.get(0),
+        )?;
+        if !matches!(input.agent, AgentKind::ClaudeCode | AgentKind::Codex) || !live_pin {
+            return Ok(ManagedRunSessionLink::Refused);
+        }
+    }
 
     let selected = match supplied {
         Some(run) if run.state == "active" => {
-            let boundary_matches = run.workspace.as_slice() == input.workspace_id.as_bytes()
-                && run.project.as_slice() == input.project_id.as_bytes()
-                && run.cwd == input.cwd
-                && run.agent == input.agent.as_str()
-                && run.owner_user == input.owner_user;
+            let boundary_matches = run.admits(
+                input.workspace_id,
+                input.project_id,
+                Some(&input.cwd),
+                input.owner_user.as_deref(),
+            ) && run.agent == input.agent.as_str();
             if !boundary_matches {
                 tx.commit()?;
                 return Ok(ManagedRunSessionLink::Refused);
@@ -760,8 +1400,9 @@ pub(crate) fn link_or_adopt_native_session(
         &tx,
         selected.0,
         input.agent,
-        &input.native_session_id,
+        &native_identity,
         now,
+        boundary,
     )? {
         tx.commit()?;
         return Ok(ManagedRunSessionLink::Refused);
@@ -771,6 +1412,68 @@ pub(crate) fn link_or_adopt_native_session(
         ManagedRunSessionLink::Adopted(selected.0)
     } else {
         ManagedRunSessionLink::Exact(selected.0)
+    })
+}
+
+/// Bind the native session a later hook event of a managed run reported.
+///
+/// The event's admitted scope and operator must match the run's boundary, as
+/// at SessionStart: a run id alone, obtained out of band, must not let another
+/// operator or another project repoint the run's current session. A boundary
+/// mismatch that would change nothing (the run already holds this session) is
+/// a quiet no-op rather than a refusal.
+pub(crate) fn link_native_session_in_scope(
+    conn: &mut Connection,
+    input: &LinkManagedRunSessionInScope,
+) -> StoreResult<ManagedRunSessionLink> {
+    if input
+        .owner_user
+        .as_deref()
+        .is_some_and(|owner| ai_memory_core::IdentityKey::from_storage_key(owner).is_none())
+    {
+        return Ok(ManagedRunSessionLink::Refused);
+    }
+    let native_identity =
+        match NativeSessionIdentity::parse(&input.native_session_id, &Sanitizer::builtin()) {
+            Ok(id) => id,
+            Err(_) => return Ok(ManagedRunSessionLink::NoMatch),
+        };
+    let now = Timestamp::now().as_microsecond();
+    let tx = conn.transaction()?;
+    let Some(run) =
+        ManagedRunBoundaryRow::read(&tx, input.run_id)?.filter(|run| run.state == "active")
+    else {
+        tx.commit()?;
+        return Ok(ManagedRunSessionLink::NoMatch);
+    };
+    if !run.admits(
+        input.workspace_id,
+        input.project_id,
+        None,
+        input.owner_user.as_deref(),
+    ) {
+        tx.commit()?;
+        return Ok(
+            if run.native_session.as_deref() == Some(native_identity.as_str()) {
+                ManagedRunSessionLink::NoMatch
+            } else {
+                ManagedRunSessionLink::Refused
+            },
+        );
+    }
+    let linked = link_native_session_in_transaction(
+        &tx,
+        input.run_id,
+        input.agent,
+        &native_identity,
+        now,
+        ManagedSessionBoundary::Other,
+    )?;
+    tx.commit()?;
+    Ok(if linked {
+        ManagedRunSessionLink::Exact(input.run_id)
+    } else {
+        ManagedRunSessionLink::NoMatch
     })
 }
 
@@ -826,14 +1529,33 @@ fn accept_context_in_transaction(
 /// Index one immutable source segment and close the run atomically.
 pub(crate) fn finish_run(
     conn: &mut Connection,
+    authority: &ManagedRunAuthority,
     input: &FinishWorkstreamRun,
+) -> StoreResult<FinishedWorkstreamRun> {
+    finish_run_inner(conn, authority, input, false)
+}
+
+pub(crate) fn recover_run(
+    conn: &mut Connection,
+    authority: &ManagedRunAuthority,
+    input: &FinishWorkstreamRun,
+) -> StoreResult<FinishedWorkstreamRun> {
+    finish_run_inner(conn, authority, input, true)
+}
+
+fn finish_run_inner(
+    conn: &mut Connection,
+    authority: &ManagedRunAuthority,
+    input: &FinishWorkstreamRun,
+    recover_expired: bool,
 ) -> StoreResult<FinishedWorkstreamRun> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    authorize_run_mutation(&tx, input.run_id, authority)?;
     let run: Option<FinishRunRow> = tx
         .query_row(
             "SELECT workstream_id, agent_kind, native_session_id, state, \
-                    sync_after, sync_through, context_delivered \
+                    sync_after, sync_through, context_delivered, exit_code \
              FROM managed_runs WHERE id = ?1",
             params![input.run_id.as_bytes()],
             |row| {
@@ -845,6 +1567,7 @@ pub(crate) fn finish_run(
                     sync_after: row.get(4)?,
                     sync_through: row.get(5)?,
                     context_delivered: row.get(6)?,
+                    exit_code: row.get(7)?,
                 })
             },
         )
@@ -863,6 +1586,7 @@ pub(crate) fn finish_run(
         sync_after,
         sync_through,
         context_delivered,
+        exit_code,
     } = run;
     let latest_before: i64 = tx.query_row(
         "SELECT COALESCE(MAX(sequence), 0) FROM workstream_events WHERE workstream_id = ?1",
@@ -870,12 +1594,44 @@ pub(crate) fn finish_run(
         |row| row.get(0),
     )?;
     if state == "finished" {
+        if recover_expired {
+            validate_finished_recovery(
+                &tx,
+                &workstream,
+                &agent_wire,
+                linked_session.as_deref(),
+                exit_code,
+                input,
+            )?;
+        }
+        tx.commit()?;
         return Ok(FinishedWorkstreamRun {
             imported_events: 0,
             latest_sequence: latest_before,
         });
     }
-    if state != "active" {
+    if state == "expired" && recover_expired {
+        let superseded: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_runs newer \
+             JOIN managed_runs current ON current.id = ?2 \
+             WHERE newer.workstream_id = ?1 AND \
+               (newer.started_at > current.started_at OR \
+                (newer.started_at = current.started_at AND newer.rowid > current.rowid)))",
+            params![workstream, input.run_id.as_bytes()],
+            |row| row.get(0),
+        )?;
+        if superseded {
+            return Err(StoreError::InvalidState(format!(
+                "managed run {} was superseded and cannot be recovered",
+                input.run_id
+            )));
+        }
+        tx.execute(
+            "UPDATE managed_runs SET state = 'active', ended_at = NULL, lease_expires_at = ?1 \
+             WHERE id = ?2 AND state = 'expired'",
+            params![now + LEASE_MICROS, input.run_id.as_bytes()],
+        )?;
+    } else if state != "active" {
         return Err(StoreError::InvalidState(format!(
             "managed run {} is {state}",
             input.run_id
@@ -887,9 +1643,24 @@ pub(crate) fn finish_run(
         .as_deref()
         .or(linked_session.as_deref());
 
+    let sanitizer = Sanitizer::builtin();
+    let validate = |id: &str| {
+        NativeSessionIdentity::parse(id, &sanitizer).map_err(|_| {
+            StoreError::InvalidState(
+                "native session identity is UNKNOWN; refusing managed binding".into(),
+            )
+        })
+    };
+    let native_identity = native_session.map(validate).transpose()?;
+    let native_session = native_identity.as_ref().map(NativeSessionIdentity::as_str);
+    let event_identities = input
+        .events
+        .iter()
+        .map(|event| validate(&event.native_session_id))
+        .collect::<StoreResult<Vec<_>>>()?;
     let mut latest = latest_before;
     let mut imported = 0_usize;
-    for event in &input.events {
+    for (event, event_identity) in input.events.iter().zip(event_identities) {
         if event.agent != agent {
             return Err(StoreError::InvalidState(format!(
                 "event {} belongs to {}, managed run expects {}",
@@ -906,25 +1677,44 @@ pub(crate) fn finish_run(
                 event.event_id, event.native_session_id
             )));
         }
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workstream_events \
-             WHERE workstream_id = ?1 AND event_id = ?2)",
-            params![workstream, event.event_id],
-            |row| row.get(0),
-        )?;
-        if exists {
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT agent_kind, native_session_id, kind FROM workstream_events \
+             WHERE workstream_id = ?1 AND event_id = ?2",
+                params![workstream, event.event_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            // Privacy patterns and bounds can change between uploads. Replay
+            // keeps the first indexed data and compares only stable identity.
+            if existing.0 != event.agent.as_str()
+                || existing.1 != event.native_session_id
+                || existing.2 != event.kind.as_str()
+            {
+                return Err(StoreError::InvalidState(
+                    "workstream event id reused with different identity".into(),
+                ));
+            }
             continue;
         }
-        latest += 1;
+        let (source_record_id, metadata) = scrub_workstream_provenance(
+            &input.sanitizer,
+            event.source_record_id.as_deref(),
+            &event.metadata,
+        );
+        let metadata_json = serde_json::to_string(&metadata)?;
         // Store-boundary bound (defense in depth): the hook layer already
-        // scrubs and normalizes event content, but the store is the last gate
-        // before durable persistence — bound the free-text `content` so a
-        // caller that ever forgets cannot write unbounded prose to the DB.
-        // `metadata_json` is left intact: it is structured JSON and
-        // truncating the serialized form would corrupt it; its size is
-        // bounded by the event schema, not free text.
-        let content =
-            ai_memory_core::truncate_utf8_bytes(&event.content, WORKSTREAM_CONTENT_MAX_BYTES);
+        // scrubs and caps event content, but the store is the last gate
+        // before durable persistence — scrub with the caller's sanitizer and
+        // then bound the free-text `content`, so a caller that ever forgets
+        // cannot write unbounded prose (or a secret straddling the cap, cut
+        // into an unmatched prefix, #1113) to the DB.
+        let content = ai_memory_core::truncate_utf8_bytes(
+            &input.sanitizer.scrub(&event.content),
+            WORKSTREAM_CONTENT_MAX_BYTES,
+        );
+        latest += 1;
         tx.execute(
             "INSERT INTO workstream_events( \
                  workstream_id, sequence, event_id, agent_kind, native_session_id, \
@@ -936,13 +1726,13 @@ pub(crate) fn finish_run(
                 latest,
                 event.event_id,
                 event.agent.as_str(),
-                event.native_session_id,
-                event.source_record_id,
+                event_identity.as_str(),
+                source_record_id,
                 event.kind.as_str(),
                 event.role,
                 content,
                 event.occurred_at,
-                serde_json::to_string(&event.metadata)?,
+                metadata_json,
                 input.segment_path,
                 now,
             ],
@@ -1015,7 +1805,172 @@ pub(crate) fn finish_run(
     })
 }
 
+fn validate_finished_recovery(
+    tx: &Transaction<'_>,
+    workstream: &[u8],
+    agent_wire: &str,
+    linked_session: Option<&str>,
+    exit_code: Option<i32>,
+    input: &FinishWorkstreamRun,
+) -> StoreResult<()> {
+    if input.native_session_id.as_deref() != linked_session
+        || (input.complete && input.exit_code != exit_code)
+        || (!input.complete && (input.source_cursor.is_some() || input.exit_code.is_some()))
+    {
+        return Err(StoreError::InvalidState(
+            "finished managed run recovery is not an exact replay".into(),
+        ));
+    }
+    for event in &input.events {
+        type StoredEvent = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+        );
+        let stored: Option<StoredEvent> = tx
+            .query_row(
+                "SELECT agent_kind, native_session_id, kind, source_record_id, role, content, \
+                        occurred_at, metadata_json FROM workstream_events \
+                 WHERE workstream_id = ?1 AND event_id = ?2",
+                params![workstream, event.event_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (source_record_id, metadata) = scrub_workstream_provenance(
+            &input.sanitizer,
+            event.source_record_id.as_deref(),
+            &event.metadata,
+        );
+        let expected = (
+            event.agent.as_str(),
+            event.native_session_id.as_str(),
+            event.kind.as_str(),
+            source_record_id.as_deref(),
+            event.role.as_deref(),
+            ai_memory_core::truncate_utf8_bytes(&event.content, WORKSTREAM_CONTENT_MAX_BYTES),
+            event.occurred_at.as_deref(),
+            serde_json::to_string(&metadata)?,
+        );
+        let exact = stored.as_ref().is_some_and(|stored| {
+            stored.0 == expected.0
+                && stored.1 == expected.1
+                && stored.2 == expected.2
+                && stored.3.as_deref() == expected.3
+                && stored.4.as_deref() == expected.4
+                && stored.5 == expected.5
+                && stored.6.as_deref() == expected.6
+                && stored.7 == expected.7
+        });
+        if !exact || event.agent.as_str() != agent_wire {
+            return Err(StoreError::InvalidState(
+                "finished managed run recovery contains uncommitted or changed events".into(),
+            ));
+        }
+    }
+    let stored_cursor = if let Some(native_session) = linked_session {
+        tx.query_row(
+            "SELECT source_cursor FROM workstream_native_sessions \
+             WHERE workstream_id = ?1 AND agent_kind = ?2 AND native_session_id = ?3",
+            params![workstream, agent_wire, native_session],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StoreError::InvalidState(
+                "finished managed run recovery has no durable native session".into(),
+            )
+        })?
+    } else {
+        None
+    };
+    if input.complete && stored_cursor != input.source_cursor {
+        return Err(StoreError::InvalidState(
+            "finished managed run recovery cannot advance its source cursor".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Reader-side managed-run status.
+/// The other project holding `native_session_id` for this run's harness and
+/// owner, if any (see [`NativeSessionHolder`]).
+pub(crate) fn native_session_holder(
+    conn: &Connection,
+    run_id: ManagedRunId,
+    native_session_id: &str,
+) -> StoreResult<Option<NativeSessionHolder>> {
+    let session_id = ai_memory_core::SessionId::from_native(native_session_id);
+    conn.query_row(
+        "SELECT ws.name, p.name, p.id, rp.name, rp.id, rws.name, NULLIF(rp.legacy_name, ''), \
+                (SELECT COUNT(*) FROM sessions WHERE project_id = rp.id), \
+                (SELECT COUNT(*) FROM pages WHERE project_id = rp.id) \
+         FROM managed_runs mr \
+         JOIN workstreams w ON w.id = mr.workstream_id \
+         JOIN projects rp ON rp.id = w.project_id \
+         JOIN workspaces rws ON rws.id = w.workspace_id \
+         JOIN sessions s ON s.id = ?2 \
+         JOIN projects p ON p.id = s.project_id \
+         JOIN workspaces ws ON ws.id = s.workspace_id \
+         WHERE mr.id = ?1 AND s.agent_kind = mr.agent_kind \
+           AND s.actor_user IS mr.owner_user \
+           AND (s.workspace_id <> w.workspace_id OR s.project_id <> w.project_id)",
+        params![run_id.as_bytes(), session_id.as_bytes()],
+        |row| {
+            Ok((
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ),
+                (
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ),
+                (row.get::<_, i64>(7)?, row.get::<_, i64>(8)?),
+            ))
+        },
+    )
+    .optional()?
+    .map(
+        |(
+            (workspace, project, project_id),
+            (run_project, run_project_id, run_workspace, run_legacy_name),
+            (run_sessions, run_pages),
+        )| {
+            Ok(NativeSessionHolder {
+                workspace,
+                project,
+                project_id: ProjectId::from_slice(&project_id)?,
+                run_project,
+                run_project_id: ProjectId::from_slice(&run_project_id)?,
+                run_workspace,
+                run_legacy_name,
+                run_sessions: u64::try_from(run_sessions).unwrap_or(0),
+                run_pages: u64::try_from(run_pages).unwrap_or(0),
+            })
+        },
+    )
+    .transpose()
+}
+
 pub(crate) fn run_status(
     conn: &Connection,
     run_id: ManagedRunId,
@@ -1069,8 +2024,10 @@ pub(crate) fn list_recent(
     repo_fingerprint: &str,
     worktree_fingerprint: &str,
     limit: usize,
+    offset: usize,
 ) -> StoreResult<Vec<StoredWorkstreamSummary>> {
     let limit = i64::try_from(limit.clamp(1, 100)).unwrap_or(100);
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
     let mut statement = conn.prepare(
         "WITH scoped AS ( \
              SELECT id, name, created_at, selected_at, updated_at \
@@ -1084,7 +2041,7 @@ pub(crate) fn list_recent(
                     EXISTS(SELECT 1 FROM current_workstream \
                            WHERE current_workstream.id = scoped.id) AS is_current \
              FROM scoped \
-              ORDER BY is_current DESC, scoped.updated_at DESC, scoped.id DESC LIMIT ?5 \
+              ORDER BY is_current DESC, scoped.updated_at DESC, scoped.id DESC LIMIT ?5 OFFSET ?6 \
          ) \
          SELECT recent.id, recent.name, recent.created_at, recent.updated_at, \
                 recent.is_current, native.agent_kind \
@@ -1101,6 +2058,7 @@ pub(crate) fn list_recent(
             repo_fingerprint,
             worktree_fingerprint,
             limit,
+            offset,
         ],
         |row| {
             Ok((
@@ -1140,6 +2098,177 @@ pub(crate) fn list_recent(
     Ok(summaries)
 }
 
+/// Migrate any legacy remote-seeded workstreams to canonical fingerprints and
+/// list recent workstreams for that checkout inside one transaction (#2423).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn list_recent_migrating(
+    conn: &mut Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    repo_fingerprint: &str,
+    worktree_fingerprint: &str,
+    legacy: Option<&LegacyWorkstreamFingerprints>,
+    limit: usize,
+    offset: usize,
+) -> StoreResult<Vec<StoredWorkstreamSummary>> {
+    let tx = conn.transaction()?;
+    rekey_legacy_workstreams(
+        &tx,
+        workspace_id,
+        project_id,
+        repo_fingerprint,
+        worktree_fingerprint,
+        legacy,
+    )?;
+    let summaries = list_recent(
+        &tx,
+        workspace_id,
+        project_id,
+        repo_fingerprint,
+        worktree_fingerprint,
+        limit,
+        offset,
+    )?;
+    tx.commit()?;
+    Ok(summaries)
+}
+
+/// List managed workstreams across every scope for the root/operator console.
+///
+/// The page is selected before current harness links are joined, so a
+/// workstream with several linked harnesses still consumes exactly one slot.
+/// Status ordering puts live and interrupted work ahead of completed and empty
+/// ledgers. The caller supplies `now_us` so stale-lease classification is
+/// deterministic in tests and does not mutate persisted run state.
+pub(crate) fn list_operational(
+    conn: &Connection,
+    limit: usize,
+    offset: usize,
+    now_us: i64,
+) -> StoreResult<Vec<OperationalWorkstreamSummary>> {
+    let limit = i64::try_from(limit.clamp(1, 101)).unwrap_or(101);
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare(
+        "WITH latest_runs AS ( \
+             SELECT id, workstream_id, agent_kind, state, lease_expires_at, \
+                    started_at, ended_at, exit_code, \
+                    ROW_NUMBER() OVER ( \
+                        PARTITION BY workstream_id ORDER BY started_at DESC, id DESC \
+                    ) AS row_num \
+             FROM managed_runs \
+         ), event_totals AS ( \
+             SELECT workstream_id, COUNT(*) AS event_count \
+             FROM workstream_events GROUP BY workstream_id \
+         ), selected AS ( \
+             SELECT w.id, ws.name AS workspace_name, p.name AS project_name, \
+                    w.name, w.updated_at, lr.id AS run_id, \
+                    lr.agent_kind, lr.state, lr.lease_expires_at, \
+                    lr.started_at, lr.ended_at, lr.exit_code, \
+                    COALESCE(events.event_count, 0) AS event_count, \
+                    CASE \
+                      WHEN lr.state = 'active' AND lr.lease_expires_at > ?1 THEN 0 \
+                      WHEN lr.state = 'expired' \
+                        OR (lr.state = 'active' AND lr.lease_expires_at <= ?1) \
+                        OR (lr.state = 'finished' AND lr.exit_code IS NOT 0) THEN 1 \
+                      WHEN COALESCE(events.event_count, 0) > 0 THEN 2 \
+                      ELSE 3 \
+                    END AS attention \
+             FROM workstreams w \
+             JOIN workspaces ws ON ws.id = w.workspace_id \
+             JOIN projects p ON p.id = w.project_id \
+             LEFT JOIN latest_runs lr \
+               ON lr.workstream_id = w.id AND lr.row_num = 1 \
+             LEFT JOIN event_totals events ON events.workstream_id = w.id \
+             ORDER BY attention ASC, w.updated_at DESC, w.id DESC \
+             LIMIT ?2 OFFSET ?3 \
+         ) \
+         SELECT selected.id, selected.workspace_name, selected.project_name, \
+                selected.name, selected.updated_at, selected.run_id, \
+                selected.agent_kind, selected.state, selected.lease_expires_at, \
+                selected.started_at, selected.ended_at, selected.exit_code, \
+                selected.event_count, native.agent_kind \
+         FROM selected \
+         LEFT JOIN workstream_native_sessions native \
+           ON native.workstream_id = selected.id AND native.is_current = 1 \
+         ORDER BY selected.attention ASC, selected.updated_at DESC, selected.id DESC, \
+                  native.updated_at DESC, native.agent_kind ASC",
+    )?;
+    let rows = statement.query_map(params![now_us, limit, offset], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, Option<Vec<u8>>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<i64>>(8)?,
+            row.get::<_, Option<i64>>(9)?,
+            row.get::<_, Option<i64>>(10)?,
+            row.get::<_, Option<i32>>(11)?,
+            row.get::<_, u64>(12)?,
+            row.get::<_, Option<String>>(13)?,
+        ))
+    })?;
+
+    let mut summaries: Vec<OperationalWorkstreamSummary> = Vec::new();
+    for row in rows {
+        let (
+            raw_id,
+            workspace_name,
+            project_name,
+            name,
+            last_active_at,
+            raw_run_id,
+            latest_agent,
+            run_state,
+            lease_expires_at,
+            latest_started_at,
+            latest_ended_at,
+            exit_code,
+            event_count,
+            linked_agent,
+        ) = row?;
+        let workstream_id = WorkstreamId::from_slice(&raw_id)?;
+        if summaries
+            .last()
+            .is_none_or(|summary| summary.workstream_id != workstream_id)
+        {
+            let latest_run_id = raw_run_id
+                .as_deref()
+                .map(ManagedRunId::from_slice)
+                .transpose()?;
+            summaries.push(OperationalWorkstreamSummary {
+                workstream_id,
+                workspace_name,
+                project_name,
+                name,
+                status: operational_status(
+                    run_state.as_deref(),
+                    lease_expires_at,
+                    exit_code,
+                    event_count,
+                    now_us,
+                ),
+                latest_run_id,
+                latest_agent: latest_agent.as_deref().map(AgentKind::from_wire),
+                event_count,
+                linked_harnesses: Vec::new(),
+                last_active_at,
+                latest_started_at,
+                latest_ended_at,
+            });
+        }
+        if let Some(agent) = linked_agent
+            && let Some(summary) = summaries.last_mut()
+        {
+            summary.linked_harnesses.push(AgentKind::from_wire(&agent));
+        }
+    }
+    Ok(summaries)
+}
+
 /// Retitle one checkout-local workstream.
 ///
 /// Names are metadata: `workstream_events`, `managed_runs`, and
@@ -1155,13 +2284,22 @@ pub(crate) fn list_recent(
 /// workstream in the same checkout already holds is refused before the
 /// update, turning the `UNIQUE` constraint into a named error rather than a
 /// bare SQLite failure.
-pub(crate) fn rename(
+pub(crate) fn rename_with_legacy(
     conn: &mut Connection,
     input: &RenameWorkstream,
+    legacy: Option<&LegacyWorkstreamFingerprints>,
 ) -> StoreResult<RenamedWorkstream> {
     validate_workstream_name(&input.new_name)?;
     let new_name = input.new_name.trim();
     let tx = conn.transaction()?;
+    rekey_legacy_workstreams(
+        &tx,
+        input.workspace_id,
+        input.project_id,
+        &input.repo_fingerprint,
+        &input.worktree_fingerprint,
+        legacy,
+    )?;
     let found = match &input.selector {
         WorkstreamSelector::Name(name) => tx
             .query_row(
@@ -1205,6 +2343,7 @@ pub(crate) fn rename(
     })?;
     let workstream_id = WorkstreamId::from_slice(&id_bytes)?;
     if current_name == new_name {
+        tx.commit()?;
         return Ok(RenamedWorkstream {
             workstream_id,
             from: current_name.clone(),
@@ -1250,7 +2389,8 @@ pub(crate) fn run_context(
     let row = conn
         .query_row(
             "SELECT mr.workstream_id, w.name, mr.agent_kind, mr.native_session_id, \
-                    mr.sync_after, mr.sync_through, mr.context_delivered \
+                    mr.sync_after, mr.sync_through, mr.context_delivered, \
+                    mr.previous_agent_kind, mr.previous_native_session_id \
              FROM managed_runs mr JOIN workstreams w ON w.id = mr.workstream_id \
              WHERE mr.id = ?1 AND mr.state = 'active'",
             params![run_id.as_bytes()],
@@ -1263,13 +2403,33 @@ pub(crate) fn run_context(
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, bool>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             },
         )
         .optional()?;
-    let Some((workstream, name, agent, native, after, through, delivered)) = row else {
+    let Some((
+        workstream,
+        name,
+        agent,
+        native,
+        after,
+        through,
+        delivered,
+        previous_agent,
+        previous_native,
+    )) = row
+    else {
         return Ok(None);
     };
+    let previous_native_session =
+        previous_agent
+            .zip(previous_native)
+            .map(|(agent, native_session_id)| ManagedNativeSessionReference {
+                agent: AgentKind::from_wire(&agent),
+                native_session_id,
+            });
     let workstream_id = WorkstreamId::from_slice(&workstream)?;
     let mut stmt = conn.prepare(
         "SELECT sequence, event_id, agent_kind, native_session_id, kind, role, content, occurred_at \
@@ -1305,6 +2465,8 @@ pub(crate) fn run_context(
             event_id,
             agent: AgentKind::from_wire(&agent),
             native_session_id,
+            source_record_id: None,
+            metadata: serde_json::Value::Null,
             kind: WorkstreamEventKind::from_str(&kind)?,
             role,
             content,
@@ -1318,6 +2480,7 @@ pub(crate) fn run_context(
         workstream_name: name,
         agent: AgentKind::from_wire(&agent),
         native_session_id: native,
+        previous_native_session,
         sync_after: after,
         sync_through: through,
         context_delivered: delivered,
@@ -1332,76 +2495,182 @@ pub(crate) fn search_events(
     query: &str,
     limit: usize,
     stopwords: &crate::fts_query::FtsStopwords,
+    sanitizer: &Sanitizer,
 ) -> StoreResult<Vec<WorkstreamEvent>> {
     let limit = i64::try_from(limit.clamp(1, 100)).unwrap_or(100);
-    let free_text = query
-        .replace("title:", "")
-        .replace("body:", "")
-        .replace("content:", "");
+    let free_text = strip_column_prefixes(query);
     let fts_query = crate::prepare_fts5_query(&free_text, stopwords);
     let sql = if fts_query.is_empty() {
-        "SELECT sequence, event_id, agent_kind, native_session_id, kind, role, content, occurred_at \
+        "SELECT sequence, event_id, agent_kind, native_session_id, kind, role, content, occurred_at, \
+                source_record_id, metadata_json \
          FROM workstream_events WHERE workstream_id = ?1 ORDER BY sequence DESC LIMIT ?2"
     } else {
         "SELECT e.sequence, e.event_id, e.agent_kind, e.native_session_id, e.kind, \
-                e.role, e.content, e.occurred_at \
+                e.role, e.content, e.occurred_at, e.source_record_id, e.metadata_json \
          FROM workstream_events_fts f \
          JOIN workstream_events e ON e.rowid = f.rowid \
          WHERE workstream_events_fts MATCH ?2 AND e.workstream_id = ?1 \
          ORDER BY f.rank LIMIT ?3"
     };
     let mut statement = conn.prepare(sql)?;
-    let read_row = |row: &rusqlite::Row<'_>| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, Option<String>>(7)?,
-        ))
-    };
     let mut events = Vec::new();
     if fts_query.is_empty() {
-        let rows = statement.query_map(params![workstream_id.as_bytes(), limit], read_row)?;
+        let rows = statement.query_map(params![workstream_id.as_bytes(), limit], read_event_row)?;
         for row in rows {
-            events.push(stored_event(row?)?);
+            events.push(stored_event(row?, sanitizer)?);
         }
     } else {
         let rows = statement.query_map(
             params![workstream_id.as_bytes(), fts_query, limit],
-            read_row,
+            read_event_row,
         )?;
         for row in rows {
-            events.push(stored_event(row?)?);
+            events.push(stored_event(row?, sanitizer)?);
         }
     }
     Ok(events)
 }
 
-fn stored_event(
-    row: (
-        i64,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-        Option<String>,
-    ),
-) -> StoreResult<WorkstreamEvent> {
-    let (sequence, event_id, agent, native_session_id, kind, role, content, occurred_at) = row;
+/// Drop the `title:` / `body:` / `content:` column prefixes the search
+/// surface accepts: the ledger's FTS table has only a `content` column, so a
+/// kept `title:` would fail with "no such column". Only a prefix that starts
+/// a word is a column filter; `subtitle:` or `somebody:` keeps its text.
+fn strip_column_prefixes(query: &str) -> String {
+    const PREFIXES: [&str; 3] = ["title:", "body:", "content:"];
+    let mut out = String::with_capacity(query.len());
+    let mut rest = query;
+    let mut prev: Option<char> = None;
+    while let Some(c) = rest.chars().next() {
+        let starts_word = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '/'));
+        if starts_word && let Some(prefix) = PREFIXES.iter().find(|p| rest.starts_with(**p)) {
+            rest = &rest[prefix.len()..];
+            prev = Some(':');
+            continue;
+        }
+        out.push(c);
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+type EventRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+fn read_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn stored_event(row: EventRow, sanitizer: &Sanitizer) -> StoreResult<WorkstreamEvent> {
+    let (
+        sequence,
+        event_id,
+        agent,
+        native_session_id,
+        kind,
+        role,
+        content,
+        occurred_at,
+        source,
+        metadata,
+    ) = row;
+    // Oversized or malformed legacy dumps carry no trusted correlation data.
+    let metadata = if metadata.len() <= 16 * 1024 {
+        serde_json::from_str(&metadata).unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
+    let (source_record_id, metadata) =
+        scrub_workstream_provenance(sanitizer, source.as_deref(), &metadata);
     Ok(WorkstreamEvent {
         sequence,
         event_id,
         agent: AgentKind::from_wire(&agent),
-        native_session_id,
+        native_session_id: NativeSessionIdentity::project(&native_session_id, sanitizer),
+        source_record_id,
+        metadata,
         kind: WorkstreamEventKind::from_str(&kind)?,
         role,
         content,
         occurred_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WorkstreamOperationalStatus, operational_status, strip_column_prefixes};
+
+    #[test]
+    fn column_prefixes_are_stripped_only_at_word_starts() {
+        assert_eq!(strip_column_prefixes("title:zebra"), "zebra");
+        assert_eq!(strip_column_prefixes("body:a content:b"), "a b");
+        assert_eq!(strip_column_prefixes("(title:a OR -body:b)"), "(a OR -b)");
+        assert_eq!(
+            strip_column_prefixes("subtitle:rendering"),
+            "subtitle:rendering"
+        );
+        assert_eq!(strip_column_prefixes("somebody: help"), "somebody: help");
+        assert_eq!(
+            strip_column_prefixes("café_title:x a/body:y"),
+            "café_title:x a/body:y"
+        );
+        assert_eq!(strip_column_prefixes("título:x"), "título:x");
+    }
+
+    #[test]
+    fn operational_status_uses_only_trusted_lifecycle_fields() {
+        use WorkstreamOperationalStatus::{Active, Completed, Empty, Interrupted};
+
+        assert_eq!(
+            operational_status(Some("active"), Some(11), None, 0, 10),
+            Active
+        );
+        assert_eq!(
+            operational_status(Some("active"), Some(10), None, 9, 10),
+            Interrupted
+        );
+        assert_eq!(
+            operational_status(Some("expired"), Some(99), Some(0), 9, 10),
+            Interrupted
+        );
+        assert_eq!(
+            operational_status(Some("finished"), Some(0), None, 9, 10),
+            Interrupted
+        );
+        assert_eq!(
+            operational_status(Some("finished"), Some(0), Some(2), 9, 10),
+            Interrupted
+        );
+        assert_eq!(
+            operational_status(Some("finished"), Some(0), Some(0), 9, 10),
+            Completed
+        );
+        assert_eq!(
+            operational_status(Some("finished"), Some(0), Some(0), 0, 10),
+            Empty
+        );
+        assert_eq!(operational_status(None, None, None, 3, 10), Completed);
+        assert_eq!(operational_status(None, None, None, 0, 10), Empty);
+    }
 }

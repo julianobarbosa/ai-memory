@@ -12,27 +12,35 @@ use std::time::Duration;
 
 use crate::commands::path_util::home_dir;
 use crate::marker::{
-    find_marker, find_settings_marker, is_truthy, parse_toml_flag, parse_toml_key,
-    repo_root_project,
+    RoutingSelection, RoutingSource, find_marker, is_truthy, parse_toml_flag, parse_toml_key,
+    repo_root_project, routing_selection,
 };
 use ai_memory_hooks::capture_policy::MAX_MARKER_BYTES;
 use ai_memory_hooks::{
-    CaptureConfig, CapturePolicy, CaptureSource, PolicyState, describe_invalid_capture_config,
+    CLIENT_MARKER_HEADER, CaptureConfig, CapturePolicy, CaptureSource, PolicyState,
+    describe_invalid_capture_config,
 };
 
 /// Resolve the nearest marker's capture policy without changing routing parsing.
 /// Root-level marker keys are intentionally ignored here; only `[capture]` is strict.
 pub fn capture_policy(cwd: &str) -> CapturePolicy {
-    let home = home_dir();
     let Some(marker) = find_marker(cwd) else {
+        let home = home_dir();
         return CapturePolicy::resolve(
             CaptureSource::Absent,
             cwd,
             home.as_deref().and_then(Path::to_str),
         );
     };
+    marker_capture_policy(&marker, cwd)
+}
+
+/// The capture policy one marker file declares; `cwd` stands in for its
+/// directory only when that cannot be read as text.
+pub(crate) fn marker_capture_policy(marker: &Path, cwd: &str) -> CapturePolicy {
+    let home = home_dir();
     let marker_dir = marker.parent().and_then(Path::to_str).unwrap_or(cwd);
-    match read_capture_config(&marker) {
+    match read_capture_config(marker) {
         Ok(config) => CapturePolicy::resolve(
             CaptureSource::Parsed(&config),
             marker_dir,
@@ -151,6 +159,26 @@ pub fn extract_cwd(payload: &serde_json::Value) -> Option<String> {
 /// Fixture-backed canonical routing context shared by native marker routing and
 /// pre-spool capture. Only explicit agent payload shapes are accepted.
 pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option<String>) {
+    canonical_context_with_cursor(payload, false)
+}
+
+/// [`canonical_context`] with knowledge of the declared harness.
+///
+/// When `agent` is [`ai_memory_core::AgentKind::Cursor`] (or the payload carries
+/// a non-empty `cursor_version`), `workspace_roots[0]` takes precedence over
+/// top-level `cwd` so Cursor tool events stay anchored to the workspace root
+/// (#2546).
+pub fn canonical_context_for_agent(
+    agent: ai_memory_core::AgentKind,
+    payload: &serde_json::Value,
+) -> (Option<String>, Option<String>) {
+    canonical_context_with_cursor(payload, agent == ai_memory_core::AgentKind::Cursor)
+}
+
+fn canonical_context_with_cursor(
+    payload: &serde_json::Value,
+    is_cursor_agent: bool,
+) -> (Option<String>, Option<String>) {
     let direct = |keys: &[&str]| {
         keys.iter().find_map(|key| {
             payload
@@ -167,10 +195,11 @@ pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
     };
-    // `workspacePaths` is Antigravity's spelling; `workspace_roots` is
-    // Cursor's. Cursor never sends a usable top-level `cwd` — `sessionStart`
-    // / `sessionEnd` omit it and its tool events send `cwd: ""` — so without
-    // this the whole session resolves to no cwd and lands in `default/scratch`.
+    // `workspacePaths` is Antigravity's spelling, `workspace_roots` is
+    // Cursor's, and `workspaceRoots` is Cline's. Cursor tool events may carry
+    // either `cwd: ""` or a per-command directory alongside `workspace_roots`;
+    // prefer `workspace_roots[0]` for Cursor payloads and fall back to `cwd`
+    // only when `workspace_roots` is missing or empty (#2546).
     let first_array_path = |keys: &[&str]| {
         keys.iter().find_map(|key| {
             payload
@@ -185,27 +214,35 @@ pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option
                 .map(str::to_owned)
         })
     };
-    let cwd = direct(&["cwd", "current_dir", "working_dir", "directory"])
-        .or_else(|| first_array_path(&["workspacePaths", "workspace_roots"]))
-        .or_else(|| {
-            [
-                ["path", "cwd"].as_slice(),
-                ["info", "directory"].as_slice(),
-                ["properties", "info", "directory"].as_slice(),
-                ["event", "properties", "info", "directory"].as_slice(),
-                ["payload", "path", "cwd"].as_slice(),
-                ["payload", "info", "directory"].as_slice(),
-                ["payload", "properties", "info", "directory"].as_slice(),
-            ]
-            .iter()
-            .find_map(|path| nested(path))
-        });
+    let is_cursor = is_cursor_agent || direct(&["cursor_version"]).is_some();
+    let cwd = if is_cursor {
+        first_array_path(&["workspace_roots"])
+            .or_else(|| direct(&["cwd", "current_dir", "working_dir", "directory"]))
+            .or_else(|| first_array_path(&["workspacePaths", "workspaceRoots"]))
+    } else {
+        direct(&["cwd", "current_dir", "working_dir", "directory"])
+            .or_else(|| first_array_path(&["workspacePaths", "workspace_roots", "workspaceRoots"]))
+    }
+    .or_else(|| {
+        [
+            ["path", "cwd"].as_slice(),
+            ["info", "directory"].as_slice(),
+            ["properties", "info", "directory"].as_slice(),
+            ["event", "properties", "info", "directory"].as_slice(),
+            ["payload", "path", "cwd"].as_slice(),
+            ["payload", "info", "directory"].as_slice(),
+            ["payload", "properties", "info", "directory"].as_slice(),
+        ]
+        .iter()
+        .find_map(|path| nested(path))
+    });
     let session = direct(&[
         "session_id",
         "sessionId",
         "sessionID",
         "session",
         "conversationId",
+        "taskId",
     ])
     .or_else(|| {
         [
@@ -281,11 +318,38 @@ pub fn url_encode(s: &str) -> String {
 /// `default_strategy` is the install-time default baked into the native hook
 /// command by `install-hooks --project-strategy` (passed via the `hook
 /// --project-strategy` flag). It fills `project_strategy` only when no marker
-/// pinned one — a marker's explicit `project` / `project_strategy` always win
-/// (§3.3). repo-root is resolved here, host-side, because a containerized
-/// server cannot see this checkout.
+/// pins one. A marker's explicit `project` or `identity` and operator-home
+/// routing win; otherwise a valid remote's canonical path wins, and repo-root
+/// is only the host-side no-valid-remote fallback.
 pub fn marker_query_suffix(cwd: &str, default_strategy: Option<&str>) -> String {
-    marker_query_suffix_impl(cwd, default_strategy, true)
+    marker_query_suffix_impl(cwd, default_strategy, Some(BriefingKey::SessionStart))
+}
+
+/// [`marker_query_suffix`] whose `&briefing` pair carries the
+/// `[briefing] inject_on_subagent_start` opt-in instead: the query a subagent
+/// start sends to `GET /brief`.
+pub fn marker_query_suffix_for_subagent_brief(cwd: &str, default_strategy: Option<&str>) -> String {
+    marker_query_suffix_impl(cwd, default_strategy, Some(BriefingKey::SubagentStart))
+}
+
+/// Which `[briefing]` opt-in a request forwards as its `&briefing` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BriefingKey {
+    /// `inject_on_session_start`: the brief the session-start `/handoff`
+    /// fetch appends.
+    SessionStart,
+    /// `inject_on_subagent_start`: the brief a subagent starts with, from
+    /// `/brief`.
+    SubagentStart,
+}
+
+impl BriefingKey {
+    fn marker_key(self) -> &'static str {
+        match self {
+            Self::SessionStart => "inject_on_session_start",
+            Self::SubagentStart => "inject_on_subagent_start",
+        }
+    }
 }
 
 /// [`marker_query_suffix`] without the `[briefing]` pair
@@ -298,58 +362,345 @@ pub fn marker_query_suffix(cwd: &str, default_strategy: Option<&str>) -> String 
 /// cheap and self-limiting (empty body when nothing is pending) — without the
 /// briefing params, so the server does not recompose the brief per prompt.
 pub fn marker_query_suffix_without_briefing(cwd: &str, default_strategy: Option<&str>) -> String {
-    marker_query_suffix_impl(cwd, default_strategy, false)
+    marker_query_suffix_impl(cwd, default_strategy, None)
 }
 
-/// Whether the nearest settings-declaring marker explicitly enables the
-/// compiled project brief (see [`find_settings_marker`]: a nested
-/// capture-only marker does not shadow an outer marker's `[briefing]`
-/// opt-in, #668).
+/// The fixed `/handoff` flags of a count-only inbox notice fetch (#1942).
+/// `inbox_only=1` makes the server return only the notice and skip every
+/// claim, write and active-project publish; the suppression flags keep a
+/// server that predates `inbox_only` to the same body.
+const INBOX_NOTICE_FLAGS: &str = "&inbox_only=1&handoff=0&recovery=0&profile_digest=0";
+
+/// The query suffix of a count-only inbox notice fetch: the routing pairs of
+/// [`marker_query_suffix_without_briefing`] followed by
+/// [`INBOX_NOTICE_FLAGS`]. The marker's own `&handoff=` / `&recovery=` values
+/// are left out because the fixed flags already carry them: `GET /handoff`
+/// deserializes its query into a struct, and a repeated key is a 400. Both the
+/// Claude Code prompt notice and the `mcp-bridge --channel inbox` poll build
+/// their query here.
+pub fn inbox_notice_query_suffix(cwd: &str, default_strategy: Option<&str>) -> String {
+    match routing_selection(cwd) {
+        Ok(selection) => inbox_notice_query_suffix_from_selection(cwd, default_strategy, selection),
+        // Like `marker_query_suffix_impl`: an unreadable routing marker sends
+        // no routing pairs at all.
+        Err(_) => INBOX_NOTICE_FLAGS.to_owned(),
+    }
+}
+
+fn inbox_notice_query_suffix_from_selection(
+    cwd: &str,
+    default_strategy: Option<&str>,
+    selection: Option<RoutingSelection>,
+) -> String {
+    let mut qs = build_marker_query_suffix(
+        cwd,
+        default_strategy,
+        None,
+        selection,
+        DeliveryForwarding::Omit,
+    );
+    qs.push_str(INBOX_NOTICE_FLAGS);
+    qs
+}
+
+/// Whether the marker that routes `cwd` explicitly enables the compiled
+/// project brief. It is the selection [`marker_query_suffix`] reads its
+/// `&briefing` params from, so the Kimi gate agrees with the query it gates:
+/// the nearest settings-declaring marker (a nested capture-only marker does
+/// not shadow an outer marker's `[briefing]` opt-in, #668), else the
+/// operator-home marker, whether `cwd` is inside `$HOME` or not (#1665).
 ///
 /// Kimi Code uses this before creating its local once-per-session marker so
 /// repositories that did not opt in do not accumulate marker files.
 pub fn marker_requests_briefing(cwd: &str) -> bool {
-    find_settings_marker(cwd)
-        .and_then(|marker| parse_toml_flag(&marker, "inject_on_session_start"))
+    marker_requests_briefing_with_home(cwd, home_dir().as_deref(), BriefingKey::SessionStart)
+}
+
+/// Whether the marker that routes `cwd` explicitly enables the subagent
+/// brief (`[briefing] inject_on_subagent_start`), read from the selection
+/// [`marker_query_suffix_for_subagent_brief`] reads, so a subagent start asks
+/// `/brief` only when its query would carry the opt-in.
+pub fn marker_requests_subagent_briefing(cwd: &str) -> bool {
+    marker_requests_briefing_with_home(cwd, home_dir().as_deref(), BriefingKey::SubagentStart)
+}
+
+/// Whether the marker that routes `cwd` opts this repository into the
+/// mid-session inbox notice (#1942): `[messaging] inbox_notice_on_prompt`.
+/// Same selection rule as [`marker_requests_briefing`] — the nearest
+/// settings-declaring marker, so a nested capture-only marker cannot shadow
+/// an outer opt-in and a marker declaring only this key still counts as a
+/// settings boundary. Truthy-only: absent or falsy leaves the notice off.
+pub fn marker_requests_inbox_notice(cwd: &str) -> bool {
+    marker_requests_inbox_notice_with_home(cwd, home_dir().as_deref())
+}
+
+/// [`marker_requests_inbox_notice`] resolved against `home` instead of the
+/// operator's home directory, so tests are hermetic.
+fn marker_requests_inbox_notice_with_home(cwd: &str, home: Option<&Path>) -> bool {
+    crate::marker::routing_selection_with_home(cwd, cwd, home, false)
+        .ok()
+        .flatten()
+        .and_then(|selection| {
+            crate::marker::parse_toml_section_flag(
+                &selection.path,
+                "messaging",
+                "inbox_notice_on_prompt",
+            )
+        })
         .is_some_and(|value| is_truthy(&value))
 }
 
-fn marker_query_suffix_impl(
+/// [`marker_requests_briefing`] for the opt-in `key`, resolved against `home`
+/// instead of the operator's home directory.
+fn marker_requests_briefing_with_home(cwd: &str, home: Option<&Path>, key: BriefingKey) -> bool {
+    crate::marker::routing_selection_with_home(cwd, cwd, home, false)
+        .ok()
+        .flatten()
+        .and_then(|selection| parse_toml_flag(&selection.path, key.marker_key()))
+        .is_some_and(|value| is_truthy(&value))
+}
+
+/// Host-side routing hints sent with native lifecycle events.
+/// Missing names are left to the server; this inspection creates no scope.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct HookScope {
+    #[serde(serialize_with = "serialize_scope_hint")]
+    workspace: Option<String>,
+    #[serde(serialize_with = "serialize_scope_hint")]
+    project: Option<String>,
+    project_src: Option<&'static str>,
+    #[serde(serialize_with = "serialize_scope_hint")]
+    project_strategy: Option<String>,
+    #[serde(serialize_with = "serialize_scope_hint")]
+    identity: Option<String>,
+    identity_src: Option<&'static str>,
+    identity_style: Option<&'static str>,
+    aliases: Option<String>,
+    server_may_remap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RepositoryCoordinateEvidence {
+    pub(crate) marker_status: &'static str,
+    pub(crate) scope_source: &'static str,
+    pub(crate) identity_source: Option<String>,
+    pub(crate) identity_style: Option<String>,
+    pub(crate) canonical_candidate: Option<String>,
+    pub(crate) legacy_candidate: Option<String>,
+    pub(crate) messages: Vec<String>,
+}
+
+pub(crate) struct RepositoryCoordinateInspection {
+    pub(crate) evidence: RepositoryCoordinateEvidence,
+    pub(crate) repository: Option<ai_memory_core::repository_identity::RepositoryIdentity>,
+}
+
+const MAX_SCOPE_HINT_BYTES: usize = 512;
+
+fn serialize_scope_hint<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(
+        &value
+            .as_deref()
+            .filter(|value| value.len() <= MAX_SCOPE_HINT_BYTES),
+        serializer,
+    )
+}
+
+impl HookScope {
+    /// Whether all routing hints fit the bounded inspection response.
+    #[must_use]
+    pub fn is_inspectable(&self) -> bool {
+        [
+            &self.workspace,
+            &self.project,
+            &self.project_strategy,
+            &self.identity,
+        ]
+        .into_iter()
+        .all(|value| {
+            value
+                .as_ref()
+                .is_none_or(|value| value.len() <= MAX_SCOPE_HINT_BYTES)
+        })
+    }
+
+    /// Whether only one name was explicitly declared in the marker.
+    #[must_use]
+    pub fn is_partial(&self) -> bool {
+        (self.workspace.is_some() || self.project_src == Some("marker")) && !self.is_explicit()
+    }
+
+    /// Whether these hints alone decide the server's project: a project name,
+    /// or an identity the server routes by. Otherwise the server derives the
+    /// project from the event's cwd.
+    pub(crate) const fn names_the_project(&self) -> bool {
+        self.project.is_some() || self.identity.is_some()
+    }
+
+    /// Whether a project the server derives from the cwd follows the
+    /// enclosing repository (`repo-root`) rather than the cwd's own folder,
+    /// the default `basename`.
+    pub(crate) fn derives_from_repo_root(&self) -> bool {
+        matches!(
+            self.project_strategy.as_deref(),
+            Some("repo-root" | "repo_root")
+        )
+    }
+
+    /// Whether both names were resolved on the host.
+    #[must_use]
+    pub fn is_explicit(&self) -> bool {
+        self.workspace
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+            && self
+                .project
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+    }
+}
+
+/// Inspect the same marker, worktree and repository identity as hook routing.
+#[must_use]
+pub fn hook_scope(cwd: &str, default_strategy: Option<&str>) -> HookScope {
+    hook_scope_from_selection(cwd, default_strategy, routing_selection(cwd).ok().flatten())
+}
+
+/// [`hook_scope`] resolved against `home` instead of the operator's home
+/// directory, so tests can keep a developer's `~/.ai-memory.toml` out.
+#[cfg(test)]
+pub(crate) fn hook_scope_with_home(
     cwd: &str,
     default_strategy: Option<&str>,
-    include_briefing: bool,
-) -> String {
-    let mut qs = format!("&cwd={}", url_encode(cwd));
-    let (mut workspace, mut project, mut strategy, mut drop_subagent, mut default_global) =
-        (None, None, None, None, None);
-    let (mut briefing, mut briefing_budget) = (None, None);
-    let mut explicit_identity = None;
-    // The nearest marker that declares more than `[capture]` (#668): a
-    // nested capture-only marker (e.g. one that only sets `ignore_paths`)
-    // must not shadow an outer marker's workspace/project/briefing/etc.
-    if let Some(marker) = find_settings_marker(cwd) {
-        workspace = parse_toml_key(&marker, "workspace");
-        project = parse_toml_key(&marker, "project");
-        explicit_identity = parse_toml_key(&marker, "identity");
-        strategy = parse_toml_key(&marker, "project_strategy");
-        drop_subagent = parse_toml_key(&marker, "drop_subagent_captures");
-        // `[recall] default_global = true` (or top-level; quoted or bare) —
-        // a meta-repo opts every default-scoped read into a global search.
-        default_global = parse_toml_flag(&marker, "default_global");
-        // `[briefing] inject_on_session_start = true` + optional
-        // `max_chars = N` — opt this repo into the compiled project brief
-        // appended to the session-start handoff fetch (#176).
-        briefing = parse_toml_flag(&marker, "inject_on_session_start");
-        briefing_budget = parse_toml_flag(&marker, "max_chars");
+    home: Option<&std::path::Path>,
+) -> HookScope {
+    let selection = crate::marker::routing_selection_with_home(cwd, cwd, home, false);
+    hook_scope_from_selection(cwd, default_strategy, selection.ok().flatten())
+}
+
+pub(crate) fn inspect_repository_coordinate(
+    identity_cwd: &str,
+    marker: &crate::marker::MarkerInspection,
+    explicit_workspace: Option<&str>,
+    explicit_project: Option<&str>,
+) -> RepositoryCoordinateInspection {
+    let declared_project = if explicit_project.is_some_and(|value| !value.is_empty()) {
+        None
+    } else {
+        marker.fields.project.as_deref()
+    };
+    let repository = marker.route_identity.clone().or_else(|| {
+        repository_identity(
+            identity_cwd,
+            marker.fields.identity.as_deref(),
+            declared_project,
+        )
+    });
+    let identity_style = repository.as_ref().and_then(|identity| {
+        (identity.source == ai_memory_core::repository_identity::IdentitySource::GitRemote)
+            .then(|| forwarded_identity_style(marker.fields.identity_style.as_deref()).to_owned())
+    });
+    RepositoryCoordinateInspection {
+        evidence: RepositoryCoordinateEvidence {
+            marker_status: marker.status,
+            scope_source: match (
+                explicit_workspace.is_some_and(|value| !value.is_empty()),
+                explicit_project.is_some_and(|value| !value.is_empty()),
+                marker.scope.is_some(),
+            ) {
+                (true, true, _) => "cli",
+                (true, false, _) | (false, true, _) => "cli_and_marker_or_fallback",
+                (false, false, true) => "marker_or_fallback",
+                _ => "fallback",
+            },
+            identity_source: repository
+                .as_ref()
+                .map(|identity| identity.source.as_str().to_owned()),
+            identity_style,
+            canonical_candidate: repository
+                .as_ref()
+                .and_then(ai_memory_core::repository_identity::path_style_name),
+            legacy_candidate: repository
+                .as_ref()
+                .and_then(ai_memory_core::repository_identity::legacy_basename_name),
+            messages: match marker.status {
+                "invalid_home_routes" => {
+                    vec!["invalid home route map; marker routing was refused".to_owned()]
+                }
+                "invalid" => vec!["invalid marker TOML; marker routing was ignored".to_owned()],
+                "unreadable" => vec!["unreadable marker; marker routing was ignored".to_owned()],
+                "conflicting" => {
+                    vec!["conflicting marker settings; marker routing was ignored".to_owned()]
+                }
+                "ignored" => vec!["marker ignored by configuration".to_owned()],
+                _ => Vec::new(),
+            },
+        },
+        repository,
     }
-    // Provenance of `project`, forwarded as `project_src` so the server can
-    // tell a deliberate marker rescope from a host-derived repo-root name.
-    // Only the latter may yield to session-sticky attribution (#394).
+}
+
+fn hook_scope_from_selection(
+    cwd: &str,
+    default_strategy: Option<&str>,
+    selection: Option<RoutingSelection>,
+) -> HookScope {
+    let workspace = selection
+        .as_ref()
+        .and_then(|selection| selection.fields.workspace.clone());
+    let mut project = selection
+        .as_ref()
+        .and_then(|selection| selection.fields.project.clone());
+    let mut strategy = selection
+        .as_ref()
+        .and_then(|selection| selection.fields.project_strategy.clone());
+    let explicit_identity = selection
+        .as_ref()
+        .and_then(|selection| selection.fields.identity.clone());
+    let style = selection
+        .as_ref()
+        .and_then(|selection| selection.fields.identity_style.clone());
+    let mut aliases =
+        selection
+            .as_ref()
+            .and_then(|selection| match selection.fields.aliases.clone() {
+                Ok(Some(aliases)) if !aliases.is_empty() => serde_json::to_string(&aliases).ok(),
+                Ok(_) => None,
+                Err(_) => Some("invalid".to_owned()),
+            });
+    let canonical_project = project.clone();
+    let routed = selection.as_ref().is_some_and(|selection| {
+        matches!(
+            selection.source,
+            RoutingSource::HomeIdentityRoute | RoutingSource::HomePathRoute
+        )
+    });
     let mut project_src = project.as_ref().map(|_| "marker");
-    // Resolved before repo-root can fill `project` below: a repo-root name is
-    // an inference, while the chain's `manifest` rung means a name somebody
-    // wrote in the marker.
-    let identity = repository_identity(cwd, explicit_identity.as_deref(), project.as_deref());
+    let identity = if routed {
+        selection.and_then(|selection| selection.remote_identity)
+    } else if aliases.is_none() {
+        repository_identity(cwd, explicit_identity.as_deref(), project.as_deref())
+    } else {
+        repository_identity(cwd, None, None).filter(|identity| {
+            identity.source == ai_memory_core::repository_identity::IdentitySource::GitRemote
+        })
+    };
+    if aliases.is_some()
+        && identity.as_ref().is_none_or(|identity| {
+            identity.source != ai_memory_core::repository_identity::IdentitySource::GitRemote
+        })
+    {
+        aliases = if routed {
+            None
+        } else {
+            Some("invalid".to_owned())
+        };
+    } else if aliases.is_some() && canonical_project.is_none() {
+        aliases = Some("invalid".to_owned());
+    }
     if strategy.is_none() {
         strategy = default_strategy.map(str::to_owned);
     }
@@ -357,24 +708,180 @@ fn marker_query_suffix_impl(
         project = repo_root_project(cwd);
         project_src = project.as_ref().map(|_| "repo-root");
     }
-    if let Some(val) = workspace {
+    // Only a remote has a host to drop, so the style travels with a remote
+    // identity and nothing else (#1033).
+    let identity_style = identity.as_ref().and_then(|identity| {
+        (identity.source == ai_memory_core::repository_identity::IdentitySource::GitRemote)
+            .then(|| forwarded_identity_style(style.as_deref()))
+    });
+    let (identity, identity_src) = match identity {
+        Some(identity) => (Some(identity.identity), Some(identity.source.as_str())),
+        None => (None, None),
+    };
+    let server_may_remap = project_src != Some("marker") || identity.is_some();
+    HookScope {
+        workspace,
+        project,
+        project_src,
+        project_strategy: strategy,
+        identity,
+        identity_src,
+        identity_style,
+        aliases,
+        server_may_remap,
+    }
+}
+
+/// The `identity_style` every Phase-5 client sends with a valid git remote.
+/// Explicit marker/home-route values win; omission emits `path`. The server
+/// keeps omitted wire input as legacy `host_path` for old-client compatibility.
+fn forwarded_identity_style(raw: Option<&str>) -> &'static str {
+    use ai_memory_core::repository_identity::IdentityStyle;
+    raw.and_then(IdentityStyle::from_str_opt)
+        .unwrap_or(IdentityStyle::Path)
+        .as_str()
+}
+
+/// A resolved marker's `[profile]` flag as the explicit value the hook
+/// forwards: `0` for a falsy value, `1` for anything else, an absent key
+/// included.
+fn profile_flag_value(raw: Option<String>) -> &'static str {
+    if raw.as_deref().is_some_and(crate::marker::is_falsy) {
+        "0"
+    } else {
+        "1"
+    }
+}
+
+fn marker_query_suffix_impl(
+    cwd: &str,
+    default_strategy: Option<&str>,
+    briefing_key: Option<BriefingKey>,
+) -> String {
+    let selection = match routing_selection(cwd) {
+        Ok(selection) => selection,
+        Err(_) => return String::new(),
+    };
+    marker_query_suffix_impl_from_selection(cwd, default_strategy, briefing_key, selection)
+}
+
+fn marker_query_suffix_impl_from_selection(
+    cwd: &str,
+    default_strategy: Option<&str>,
+    briefing_key: Option<BriefingKey>,
+    selection: Option<RoutingSelection>,
+) -> String {
+    build_marker_query_suffix(
+        cwd,
+        default_strategy,
+        briefing_key,
+        selection,
+        DeliveryForwarding::Forward,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryForwarding {
+    Forward,
+    /// The caller appends both flags itself ([`INBOX_NOTICE_FLAGS`]).
+    Omit,
+}
+
+fn delivery_flag_value(raw: Option<String>) -> Option<&'static str> {
+    raw.map(|value| {
+        if crate::marker::is_falsy(&value) {
+            "0"
+        } else {
+            "1"
+        }
+    })
+}
+
+fn build_marker_query_suffix(
+    cwd: &str,
+    default_strategy: Option<&str>,
+    briefing_key: Option<BriefingKey>,
+    selection: Option<RoutingSelection>,
+    delivery_forwarding: DeliveryForwarding,
+) -> String {
+    let mut qs = format!("&cwd={}", url_encode(cwd));
+    let marker = selection.as_ref().map(|selection| selection.path.clone());
+    let scope = hook_scope_from_selection(cwd, default_strategy, selection);
+    let (mut drop_subagent, mut default_global) = (None, None);
+    let (mut briefing, mut briefing_budget) = (None, None);
+    let (mut profile_contribute, mut profile_consume) = (None, None);
+    let mut default_result_limit = None;
+    let mut min_relevance = None;
+    let mut handoff_delivery = None;
+    let mut recovery_delivery = None;
+    // The nearest marker that declares more than `[capture]` (#668): a
+    // nested capture-only marker (e.g. one that only sets `ignore_paths`)
+    // must not shadow an outer marker's workspace/project/briefing/etc.
+    if let Some(marker) = marker {
+        drop_subagent = parse_toml_key(&marker, "drop_subagent_captures");
+        // `[recall] default_global = true` (or top-level; quoted or bare) —
+        // a meta-repo opts every default-scoped read into a global search.
+        default_global = parse_toml_flag(&marker, "default_global");
+        // `[briefing] inject_on_session_start = true` + optional
+        // `max_chars = N` — opt this repo into the compiled project brief
+        // appended to the session-start handoff fetch (#176); the subagent
+        // brief reads `inject_on_subagent_start` instead.
+        if let Some(key) = briefing_key {
+            briefing = parse_toml_flag(&marker, key.marker_key());
+            briefing_budget = parse_toml_flag(&marker, "max_chars");
+        }
+        // `[profile] contribute` / `consume` (quoted or bare), always sent
+        // explicitly once a marker resolved: a falsy value sends `0`, anything
+        // else (an absent key included) `1`. Removing the key re-enables; no
+        // marker sends nothing, so the server keeps what it stored.
+        profile_contribute = Some(profile_flag_value(parse_toml_flag(&marker, "contribute")));
+        profile_consume = Some(profile_flag_value(parse_toml_flag(&marker, "consume")));
+        // `[retrieval] default_result_limit = N` — this project's default hit
+        // count for `memory_query`. Sent explicitly once a marker resolves (an
+        // absent key sends empty), so removing it clears the stored value back
+        // to the global default. The server validates and clamps the integer.
+        default_result_limit =
+            Some(parse_toml_flag(&marker, "default_result_limit").unwrap_or_default());
+        // `[retrieval] min_relevance = F` — this project's calibrated relevance
+        // floor for `memory_query`. Forwarded with the same resolved-marker
+        // semantics as the limit: an absent key sends empty, clearing the stored
+        // floor. The server validates the `0.0..=1.0` range.
+        min_relevance = Some(parse_toml_flag(&marker, "min_relevance").unwrap_or_default());
+        handoff_delivery = delivery_flag_value(crate::marker::parse_toml_flag_outside_section(
+            &marker,
+            "recovery",
+            "deliver_on_session_start",
+        ));
+        recovery_delivery = delivery_flag_value(crate::marker::parse_toml_section_flag(
+            &marker,
+            "recovery",
+            "deliver_on_session_start",
+        ));
+    }
+    if let Some(val) = scope.workspace {
         qs.push_str(&format!("&workspace={}", url_encode(&val)));
     }
-    if let Some(val) = project {
+    if let Some(val) = scope.project {
         qs.push_str(&format!("&project={}", url_encode(&val)));
     }
-    if let Some(val) = project_src {
+    if let Some(val) = scope.project_src {
         qs.push_str(&format!("&project_src={val}"));
     }
-    if let Some(val) = strategy {
+    if let Some(val) = scope.project_strategy {
         qs.push_str(&format!("&project_strategy={}", url_encode(&val)));
     }
-    if let Some(identity) = identity {
+    if let (Some(identity), Some(source)) = (scope.identity, scope.identity_src) {
         qs.push_str(&format!(
             "&identity={}&identity_src={}",
-            url_encode(&identity.identity),
-            identity.source.as_str()
+            url_encode(&identity),
+            source
         ));
+    }
+    if let Some(style) = scope.identity_style {
+        qs.push_str(&format!("&identity_style={style}"));
+    }
+    if let Some(aliases) = scope.aliases {
+        qs.push_str(&format!("&aliases={}", url_encode(&aliases)));
     }
     // Per-project `drop_subagent_captures` opt-in: forward the marker's value as
     // the `drop_subagent` flag so the server scopes the drop to this project.
@@ -388,19 +895,46 @@ fn marker_query_suffix_impl(
     if let Some(val) = default_global.filter(|v| !v.is_empty()) {
         qs.push_str(&format!("&default_global={}", url_encode(&val)));
     }
-    // Per-repo session-start brief opt-in: forwarded on every request for
-    // simplicity (the capture path ignores it); only the `/handoff` GET at
-    // session start acts on it. Truthiness and the char-budget clamp are
-    // decided server-side. Callers that deliver the brief once per session
-    // (the kimi user-prompt path) pass `include_briefing = false` after the
-    // first delivery so the server stops recomposing the brief per request.
-    if include_briefing {
-        if let Some(val) = briefing.filter(|v| !v.is_empty()) {
-            qs.push_str(&format!("&briefing={}", url_encode(&val)));
+    // Per-project `[profile]` settings: the server records `contribute` on the
+    // project for harvesting, and `consume = false` suppresses the digest and
+    // the profile union for this project.
+    if let Some(val) = profile_contribute {
+        qs.push_str(&format!("&profile_contribute={val}"));
+    }
+    if let Some(val) = profile_consume {
+        qs.push_str(&format!("&profile_consume={val}"));
+    }
+    // Per-project `[retrieval] default_result_limit`: the server records it on
+    // the project so `memory_query` returns it when a call gives no explicit
+    // `limit`. An empty value (marker resolved, key absent) clears it.
+    if let Some(val) = default_result_limit {
+        qs.push_str(&format!("&default_result_limit={}", url_encode(&val)));
+    }
+    // Per-project `[retrieval] min_relevance`: same resolved-marker semantics as
+    // the limit above — an empty value clears the stored floor.
+    if let Some(val) = min_relevance {
+        qs.push_str(&format!("&min_relevance={}", url_encode(&val)));
+    }
+    if delivery_forwarding == DeliveryForwarding::Forward {
+        if let Some(value) = handoff_delivery {
+            qs.push_str(&format!("&handoff={value}"));
         }
-        if let Some(val) = briefing_budget.filter(|v| !v.is_empty()) {
-            qs.push_str(&format!("&briefing_budget={}", url_encode(&val)));
+        if let Some(value) = recovery_delivery {
+            qs.push_str(&format!("&recovery={value}"));
         }
+    }
+    // Per-repo brief opt-in: forwarded on every request for simplicity (the
+    // capture path ignores it); only the `/handoff` GET at session start, or
+    // `/brief` at a subagent start, acts on it. Truthiness and the
+    // char-budget clamp are decided server-side. Callers that deliver the
+    // brief once per session (the kimi user-prompt path) pass no key after
+    // the first delivery so the server stops recomposing the brief per
+    // request.
+    if let Some(val) = briefing.filter(|v| !v.is_empty()) {
+        qs.push_str(&format!("&briefing={}", url_encode(&val)));
+    }
+    if let Some(val) = briefing_budget.filter(|v| !v.is_empty()) {
+        qs.push_str(&format!("&briefing_budget={}", url_encode(&val)));
     }
     qs
 }
@@ -437,16 +971,60 @@ fn repository_identity(
     .filter(|identity| identity.source.routes_by_identity())
 }
 
+/// [`CLIENT_MARKER_HEADER`] value the native hook sends on
+/// every request to the server. Set per request rather than as a client
+/// default because the same client also refreshes OIDC tokens with a third
+/// party, which has no use for it.
+const NATIVE_HOOK_CLIENT_KIND: &str = "hook";
+
+/// Longest a hook request may spend opening the connection before it surfaces
+/// as unreachable (#493). Also the threshold below which an overall request
+/// timeout cannot prove the request reached the server (#2465).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Build a reqwest client for the hook's one-shot requests. `no_proxy`
-/// skips Windows proxy auto-detection (registry / WinINET lookups), which
-/// is pure overhead for a loopback/LAN POST. Built once per invocation and
-/// reused for both the event POST and the handoff GET. Default root certs
-/// are kept so HTTPS targets (e.g. a TLS proxy) still work.
+/// ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, which have no
+/// business on a loopback/LAN POST; reqwest is built without its
+/// `system-proxy` feature, so no OS proxy setting is read either way.
+/// Redirects are disabled so a 3xx from an SSO portal or proxy never drops
+/// spooled events, replays payloads, or injects foreign HTML into context.
+/// A bounded `connect_timeout` ensures a dead or blackholed host surfaces as
+/// a connect error (`Unreachable`, #493) rather than a post-connect response
+/// timeout (`Failed`, #2452).
+/// Built once per invocation and reused for both the event POST and the
+/// handoff GET. Default root certs are kept so HTTPS targets (e.g. a TLS
+/// proxy) still work.
 pub fn build_client() -> reqwest::Client {
+    build_client_with_connect_timeout(CONNECT_TIMEOUT)
+}
+
+pub(crate) fn build_client_with_connect_timeout(connect_timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// A request deadline that does not outlast `connect_timeout` cannot prove the
+/// request reached the server, so its timeout is deferred instead of charged
+/// (#2465).
+fn post_outcome_on_deadline_timeout(timeout: Duration, connect_timeout: Duration) -> PostOutcome {
+    if timeout <= connect_timeout {
+        return PostOutcome::Unreachable;
+    }
+
+    PostOutcome::Failed
+}
+
+/// Batch counterpart of [`post_outcome_on_deadline_timeout`].
+fn batch_outcome_on_deadline_timeout(timeout: Duration, connect_timeout: Duration) -> BatchOutcome {
+    if timeout <= connect_timeout {
+        return BatchOutcome::Unreachable;
+    }
+
+    BatchOutcome::Failed
 }
 
 /// Outcome of one spooled-event POST — enough for the drain loop to decide
@@ -461,23 +1039,27 @@ pub enum PostOutcome {
     /// backpressure, the event was never processed. Keep it queued WITHOUT
     /// bumping attempts so saturation never burns the entry's retry budget.
     Saturated,
-    /// Any other non-2xx: the server answered and refused. A genuine miss
-    /// that should count against `MAX_ATTEMPTS`.
+    /// Any other non-2xx or a post-connect request/response timeout: the
+    /// server was reached (TCP connected) but failed or did not answer in
+    /// time. A genuine miss that should count against the retry limit (#2452).
     Failed,
     /// The request never reached a server — connection refused, DNS failure,
-    /// or timeout. Distinguished from [`Self::Failed`] because it says
+    /// or connect timeout. Distinguished from [`Self::Failed`] because it says
     /// something about the *endpoint* rather than the entry: every other
     /// spooled event addressed to the same endpoint will fail the same way,
     /// so the drain can skip past them instead of stopping at the first one
-    /// (#493).
+    /// (#493). A timeout whose deadline cannot outlast [`CONNECT_TIMEOUT`] is
+    /// included: it may have expired mid-connect and proves nothing about the
+    /// entry (#2465).
     Unreachable,
-    /// `403` — the server understood the request and will never accept it.
-    /// Today that means the author may not write the project
-    /// the event belongs to.
+    /// `403` or `409` — the server understood the request and will never
+    /// accept it. A 403 means the author may not write the project the event
+    /// belongs to; a 409 means the session was first captured under another
+    /// agent (#2023).
     ///
     /// Terminal, and that is the whole point of separating it from
     /// [`Self::Failed`]. A refusal that counts as a failure gets re-sent until
-    /// it exhausts `MAX_ATTEMPTS`, and every one of those attempts is
+    /// it exhausts the retry limit, and every one of those attempts is
     /// guaranteed to be refused for the same reason. Retrying something that
     /// cannot succeed is how a parse failure once cost this project 10.7M
     /// tokens in a day. The entry is dropped on the spot.
@@ -496,6 +1078,7 @@ pub enum PostOutcome {
 /// this with a budget that tolerates a remote/slow server. Returns a
 /// [`PostOutcome`] (never errors) so the drain can give a 429 (saturation) a
 /// free retry while still bounding genuine failures by `MAX_ATTEMPTS`.
+#[cfg(test)]
 pub async fn post_hook(
     client: &reqwest::Client,
     url: &str,
@@ -503,9 +1086,21 @@ pub async fn post_hook(
     token: Option<&str>,
     timeout: Duration,
 ) -> PostOutcome {
+    post_hook_with_connect_timeout(client, url, body, token, timeout, CONNECT_TIMEOUT).await
+}
+
+pub(crate) async fn post_hook_with_connect_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    body: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    connect_timeout: Duration,
+) -> PostOutcome {
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
+        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
         .timeout(timeout)
         .body(body.to_owned());
     if let Some(t) = token {
@@ -517,8 +1112,25 @@ pub async fn post_hook(
             PostOutcome::Saturated
         }
         Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => PostOutcome::Unauthorized,
-        Ok(resp) if resp.status() == reqwest::StatusCode::FORBIDDEN => PostOutcome::Refused,
+        Ok(resp)
+            if matches!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::CONFLICT
+            ) =>
+        {
+            PostOutcome::Refused
+        }
         Ok(_) => PostOutcome::Failed,
+        // Post-connect timeout: the server accepted TCP and the request but
+        // did not answer before the deadline. Charge the entry like a 5xx so a
+        // slow/poison payload cannot stall the spool forever (#2452). Connect
+        // timeouts and DNS/refusal errors stay `Unreachable` (#493). A deadline
+        // no longer than the connect budget is ambiguous — it may have expired
+        // while still connecting — so it is deferred without charging a retry
+        // (#2465).
+        Err(err) if err.is_timeout() && !err.is_connect() => {
+            post_outcome_on_deadline_timeout(timeout, connect_timeout)
+        }
         Err(_) => PostOutcome::Unreachable,
     }
 }
@@ -528,6 +1140,13 @@ pub async fn post_hook(
 /// edge auth hop over the whole batch instead of paying it per event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchOutcome {
+    /// Modern server returned one terminal result for each acknowledged item.
+    Detailed {
+        /// Per-item processing outcomes in request order.
+        outcomes: Vec<String>,
+        /// Item that failed after any earlier acknowledged items.
+        failed_index: Option<usize>,
+    },
     /// Server committed the leading `usize` items (contiguous prefix, oldest
     /// first). Equals the request length on full success; a smaller value means
     /// the server stopped on that item (fail-fast) — the caller deletes the
@@ -549,9 +1168,10 @@ pub enum BatchOutcome {
     /// when a global saturation happens after earlier skipped items.
     SaturatedIndices(Vec<usize>),
     /// The request never reached a server — connection refused, DNS failure,
-    /// or timeout. Says something about the *endpoint*, not the batch: every
-    /// other entry addressed there will fail identically, so the drain skips
-    /// past them rather than stopping at the first (#493).
+    /// or connect timeout. Says something about the *endpoint*, not the batch:
+    /// every other entry addressed there will fail identically, so the drain
+    /// skips past them rather than stopping at the first (#493). A timeout
+    /// whose deadline cannot outlast [`CONNECT_TIMEOUT`] is included (#2465).
     Unreachable,
     /// `404`/`405` — the server has no `/hook/batch` (a pre-upgrade build). The
     /// caller falls back to per-event `POST /hook` for the rest of the drain.
@@ -560,9 +1180,10 @@ pub enum BatchOutcome {
     /// [`PostOutcome::Unauthorized`]; the whole batch shares one identity, so
     /// a rejected credential fails all of it and none of it was processed.
     Unauthorized,
-    /// Transport error or any other non-2xx: the batch outcome is unknown. The
-    /// drain charges conservatively so trailing events that may never have been
-    /// attempted do not burn retry budget.
+    /// Post-connect request/response timeout or any other non-2xx: the batch
+    /// outcome is unknown. The drain charges conservatively (head entry only)
+    /// so trailing events that may never have been attempted do not burn retry
+    /// budget while a poison head entry cannot stall the spool forever (#2452).
     Failed,
 }
 
@@ -578,9 +1199,22 @@ pub async fn post_batch(
     token: Option<&str>,
     timeout: Duration,
 ) -> BatchOutcome {
+    post_batch_with_connect_timeout(client, batch_url, payload, token, timeout, CONNECT_TIMEOUT)
+        .await
+}
+
+pub(crate) async fn post_batch_with_connect_timeout(
+    client: &reqwest::Client,
+    batch_url: &str,
+    payload: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    connect_timeout: Duration,
+) -> BatchOutcome {
     let mut req = client
         .post(batch_url)
         .header("Content-Type", "application/json")
+        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
         .timeout(timeout)
         .body(payload.to_owned());
     if let Some(t) = token {
@@ -592,7 +1226,12 @@ pub async fn post_batch(
             if status.is_success() {
                 match resp.json::<serde_json::Value>().await {
                     Ok(v) => {
-                        if let Some(indices) = accepted_indices(&v) {
+                        if let Some(outcomes) = batch_outcomes(&v) {
+                            BatchOutcome::Detailed {
+                                outcomes,
+                                failed_index: failed_index(&v),
+                            }
+                        } else if let Some(indices) = accepted_indices(&v) {
                             BatchOutcome::AcceptedIndices {
                                 indices,
                                 failed_index: failed_index(&v),
@@ -631,8 +1270,26 @@ pub async fn post_batch(
                 BatchOutcome::Failed
             }
         }
+        // A deadline no longer than the connect budget is ambiguous — it may
+        // have expired while still connecting — so it is deferred without
+        // charging a retry (#2465).
+        Err(err) if err.is_timeout() && !err.is_connect() => {
+            batch_outcome_on_deadline_timeout(timeout, connect_timeout)
+        }
         Err(_) => BatchOutcome::Unreachable,
     }
+}
+
+fn batch_outcomes(v: &serde_json::Value) -> Option<Vec<String>> {
+    let results = v.get("results")?.as_array()?;
+    let mut outcomes = Vec::with_capacity(results.len());
+    for (position, result) in results.iter().enumerate() {
+        if result.get("index")?.as_u64()? as usize != position {
+            return None;
+        }
+        outcomes.push(result.get("outcome")?.as_str()?.to_owned());
+    }
+    Some(outcomes)
 }
 
 fn failed_index(v: &serde_json::Value) -> Option<usize> {
@@ -658,7 +1315,10 @@ pub async fn get_handoff(
     token: Option<&str>,
     timeout: Duration,
 ) -> Option<String> {
-    let mut req = client.get(url).timeout(timeout);
+    let mut req = client
+        .get(url)
+        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
+        .timeout(timeout);
     if let Some(t) = token {
         req = req.bearer_auth(t);
     }
@@ -669,8 +1329,11 @@ pub async fn get_handoff(
         Ok(r) => r,
         Err(e) => {
             eprintln!(
-                "ai-memory hook warning: handoff fetch failed ({e}); \
+                "{}",
+                crate::localization::process_diagnostic(&format!(
+                    "ai-memory hook warning: handoff fetch failed ({e}); \
                  a pending handoff (if any) was NOT injected"
+                ))
             );
             return None;
         }
@@ -682,9 +1345,12 @@ pub async fn get_handoff(
         // is the server's reason and goes to stderr, never into context.
         let reason = resp.text().await.unwrap_or_default();
         eprintln!(
-            "ai-memory hook warning: not authorized for this project's memory ({}); \
+            "{}",
+            crate::localization::process_diagnostic(&format!(
+                "ai-memory hook warning: not authorized for this project's memory ({}); \
              nothing was injected",
-            reason.trim()
+                super::show::terminal_text(reason.trim())
+            ))
         );
         return None;
     }
@@ -700,6 +1366,48 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// Shadows [`super::marker_query_suffix`] for every test in this module,
+    /// resolving against an empty operator home: the real one reads
+    /// `home_dir()`, and a developer's own `~/.ai-memory.toml` applies to
+    /// every cwd, so it would leak into the assertions. Tests that exercise a
+    /// home marker pass one to `routing_selection_with_home` themselves.
+    fn marker_query_suffix(cwd: &str, default_strategy: Option<&str>) -> String {
+        let home = tempfile::TempDir::new().unwrap();
+        match super::super::super::marker::routing_selection_with_home(
+            cwd,
+            cwd,
+            Some(home.path()),
+            false,
+        ) {
+            Ok(selection) => marker_query_suffix_impl_from_selection(
+                cwd,
+                default_strategy,
+                Some(BriefingKey::SessionStart),
+                selection,
+            ),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Shadows [`super::hook_scope`] the same way, for the same reason.
+    fn hook_scope(cwd: &str, default_strategy: Option<&str>) -> HookScope {
+        let home = tempfile::TempDir::new().unwrap();
+        hook_scope_with_home(cwd, default_strategy, Some(home.path()))
+    }
+
+    /// Shadows [`super::marker_requests_briefing`] the same way, for the same
+    /// reason.
+    fn marker_requests_briefing(cwd: &str) -> bool {
+        let home = tempfile::TempDir::new().unwrap();
+        marker_requests_briefing_with_home(cwd, Some(home.path()), BriefingKey::SessionStart)
+    }
+
+    /// Shadows [`super::marker_requests_inbox_notice`] with the same empty home.
+    fn marker_requests_inbox_notice(cwd: &str) -> bool {
+        let home = tempfile::TempDir::new().unwrap();
+        marker_requests_inbox_notice_with_home(cwd, Some(home.path()))
+    }
+
     async fn serve_once(status: &'static str, body: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -714,6 +1422,21 @@ mod tests {
             let _ = stream.write_all(response.as_bytes()).await;
         });
         format!("http://{addr}/handoff")
+    }
+
+    /// Accept one connection and never answer it, holding the stream open so
+    /// the client's failure is a request timeout, not a connect error. The
+    /// accept proves TCP connected even though the request never got a reply
+    /// (#2465).
+    async fn serve_silent_once(path: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        format!("http://{addr}{path}")
     }
 
     #[test]
@@ -815,7 +1538,7 @@ mod tests {
     #[tokio::test]
     async fn post_hook_refused_on_403_is_terminal_not_a_failure() {
         // 403 means the server will never accept this event. Classifying it as
-        // `Failed` would re-send it until it burnt `MAX_ATTEMPTS`, and every
+        // `Failed` would re-send it until it burnt the retry limit, and every
         // attempt would be refused identically — the shape of retry loop that
         // once cost this project 10.7M tokens in a day. It must be its own
         // outcome so the drain can drop it on the spot.
@@ -826,6 +1549,155 @@ mod tests {
             outcome,
             PostOutcome::Failed,
             "a refusal must never be charged a retry attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_hook_agent_mismatch_409_is_terminal_not_a_failure() {
+        // #2023: a 409 names the agent the session is bound to. Re-sending the
+        // same event cannot change that, so it must not burn retry attempts.
+        let url = serve_once(
+            "409 Conflict",
+            r#"{"error":"agent_mismatch","bound_agent":"claude-code"}"#,
+        )
+        .await;
+        let outcome = post_hook(&build_client(), &url, "{}", None, Duration::from_secs(1)).await;
+        assert_eq!(outcome, PostOutcome::Refused);
+    }
+
+    #[tokio::test]
+    async fn post_hook_408_and_425_are_retryable_failed_not_refused() {
+        // 408 (request timeout) and 425 (too early) say "retry me", not
+        // "never": they must fall through to `Failed` so the spool keeps the
+        // entry queued subject to the attempt limit. Classifying every 4xx as
+        // a terminal refusal deleted such events on the spot (#1092
+        // regression).
+        for status in ["408 Request Timeout", "425 Too Early"] {
+            let url = serve_once(status, "retry later").await;
+            let outcome =
+                post_hook(&build_client(), &url, "{}", None, Duration::from_secs(1)).await;
+            assert_ne!(
+                outcome,
+                PostOutcome::Refused,
+                "{status} is retryable and must not be terminal"
+            );
+            assert_eq!(outcome, PostOutcome::Failed, "{status} is a retryable miss");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_batch_unhandled_4xx_is_retryable_failed() {
+        // Base semantics: only 401/404/405/429 are special-cased for batches;
+        // every other status — 400, and retryable timeouts like 408/425 — is
+        // a `Failed` with an unknown outcome, never a terminal refusal.
+        for status in ["400 Bad Request", "408 Request Timeout", "425 Too Early"] {
+            let url = serve_once(status, "invalid batch").await;
+            let outcome =
+                post_batch(&build_client(), &url, "[]", None, Duration::from_secs(1)).await;
+            assert_eq!(outcome, BatchOutcome::Failed, "{status} is retryable");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_hook_and_post_batch_response_timeout_is_failed_not_unreachable() {
+        // #2452: once TCP connects and the HTTP request is sent, a response
+        // timeout must classify as `Failed` (not `Unreachable`) so the spool
+        // drain charges `attempts` on a poison entry instead of stalling
+        // forever, while connection-refused stays `Unreachable` (#493). The
+        // deadline has to outlast CONNECT_TIMEOUT, or the timeout is ambiguous
+        // and deferred instead (#2465).
+        async fn serve_slow_once(delay: Duration) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(delay).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
+                }
+            });
+            format!("http://{addr}/hook/batch")
+        }
+
+        let connect_timeout = Duration::from_millis(50);
+        let client = build_client_with_connect_timeout(connect_timeout);
+        let deadline = connect_timeout + Duration::from_millis(50);
+        let batch_url = serve_slow_once(deadline + Duration::from_millis(300)).await;
+        let hook_url = serve_slow_once(deadline + Duration::from_millis(300)).await;
+        let (batch_outcome, hook_outcome) = tokio::join!(
+            post_batch_with_connect_timeout(
+                &client,
+                &batch_url,
+                "[]",
+                None,
+                deadline,
+                connect_timeout,
+            ),
+            post_hook_with_connect_timeout(
+                &client,
+                &hook_url,
+                "{}",
+                None,
+                deadline,
+                connect_timeout,
+            ),
+        );
+        assert_eq!(
+            batch_outcome,
+            BatchOutcome::Failed,
+            "post-connect batch timeout must charge attempts as Failed, not Unreachable"
+        );
+        assert_eq!(
+            hook_outcome,
+            PostOutcome::Failed,
+            "post-connect single-event timeout must charge attempts as Failed, not Unreachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_hook_defers_a_timeout_shorter_than_the_connect_budget() {
+        // #2465: the drain passes the remainder of the session-start budget,
+        // often ~1s and so shorter than CONNECT_TIMEOUT. Such a deadline
+        // cannot prove the request reached the server, so the event must stay
+        // queued instead of costing a retry attempt.
+        let url = serve_silent_once("/hook").await;
+        let outcome = post_hook(
+            &build_client(),
+            &url,
+            "{}",
+            None,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(outcome, PostOutcome::Unreachable);
+        assert_ne!(
+            outcome,
+            PostOutcome::Failed,
+            "a short-deadline timeout must not charge a retry attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_batch_defers_a_timeout_shorter_than_the_connect_budget() {
+        // #2465, batch path: same short-deadline ambiguity as `post_hook`, so
+        // the batch stays queued rather than charging the head entry.
+        let url = serve_silent_once("/hook/batch").await;
+        let outcome = post_batch(
+            &build_client(),
+            &url,
+            "[]",
+            None,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(outcome, BatchOutcome::Unreachable);
+        assert_ne!(
+            outcome,
+            BatchOutcome::Failed,
+            "a short-deadline batch timeout must not charge a retry attempt"
         );
     }
 
@@ -847,6 +1719,167 @@ mod tests {
         let url = serve_once("401 Unauthorized", "unauthorized").await;
         let got = get_handoff(&build_client(), &url, None, Duration::from_secs(1)).await;
         assert!(got.is_none(), "non-2xx body must not become context");
+    }
+
+    async fn redirect_server(status: &'static str, target_url: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = target_url.to_owned();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        format!("http://{addr}/redirect")
+    }
+
+    #[tokio::test]
+    async fn build_client_refuses_redirects() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/target", target.local_addr().unwrap());
+        let source_url = redirect_server("307 Temporary Redirect", &target_url).await;
+
+        let response = build_client().get(&source_url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err(),
+            "redirect target must never be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_hook_does_not_follow_redirect() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/target", target.local_addr().unwrap());
+        let source_url = redirect_server("307 Temporary Redirect", &target_url).await;
+
+        let outcome = post_hook(
+            &build_client(),
+            &source_url,
+            "{}",
+            None,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(outcome, PostOutcome::Failed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err(),
+            "redirect target must never be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_batch_does_not_follow_redirect() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/target", target.local_addr().unwrap());
+        let source_url = redirect_server("307 Temporary Redirect", &target_url).await;
+
+        let outcome = post_batch(
+            &build_client(),
+            &source_url,
+            "[]",
+            None,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(outcome, BatchOutcome::Failed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err(),
+            "redirect target must never be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_handoff_does_not_follow_redirect() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/login", target.local_addr().unwrap());
+        let source_url = redirect_server("302 Found", &target_url).await;
+
+        let got = get_handoff(&build_client(), &source_url, None, Duration::from_secs(1)).await;
+        assert!(got.is_none(), "redirect must not inject target content");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err(),
+            "redirect target must never be contacted"
+        );
+    }
+
+    /// Like `serve_once`, but answers 200 and hands back the raw request.
+    async fn capture_once() -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Read until the end of the headers; the body is irrelevant.
+            let mut head = Vec::new();
+            let mut buf = [0_u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            let body = "ok";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            String::from_utf8_lossy(&head).to_ascii_lowercase()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn every_native_hook_request_carries_the_client_marker() {
+        // An unauthenticated server reached by a LAN name refuses a handoff
+        // fetch without it, and hook events ride the same contract.
+        let marker = format!("{CLIENT_MARKER_HEADER}: hook\r\n");
+        let (base, request) = capture_once().await;
+        get_handoff(
+            &build_client(),
+            &format!("{base}/handoff?agent=claude-code"),
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        let request = request.await.unwrap();
+        assert!(request.starts_with("get /handoff?"), "{request}");
+        assert!(request.contains(&marker), "handoff GET: {request}");
+
+        let (base, request) = capture_once().await;
+        post_hook(
+            &build_client(),
+            &format!("{base}/hook?event=stop"),
+            "{}",
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(request.await.unwrap().contains(&marker), "hook POST");
+
+        let (base, request) = capture_once().await;
+        post_batch(
+            &build_client(),
+            &format!("{base}/hook/batch"),
+            "[]",
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(request.await.unwrap().contains(&marker), "batch POST");
     }
 
     // The marker parser's own tests (`parse_toml_key`, `find_marker`) moved to
@@ -872,6 +1905,47 @@ mod tests {
         assert!(read_capture_config(&marker).is_err());
         std::fs::write(&marker, "x".repeat(MAX_MARKER_BYTES + 1)).unwrap();
         assert!(read_capture_config(&marker).is_err());
+    }
+
+    /// Every TOML spelling of `[capture]` the native parser honours, and the
+    /// ones it rejects, from the shared fixture the generated TypeScript
+    /// reader's Node runtime evidence runs too: a dotted top-level key or a
+    /// quoted table name must not escape either reader, and a shape toml_edit
+    /// rejects (an inline table, `[[capture]]`) fails closed in both.
+    #[test]
+    fn capture_section_spellings_match_toml_semantics() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ai-memory-hooks/tests/fixtures/capture-policy.json"
+        ))
+        .unwrap();
+        let spellings = &fixture["marker_spellings"];
+        let texts = |kind: &str| {
+            spellings[kind]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|text| text.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join(".ai-memory.toml");
+        let read = |text: &str| {
+            std::fs::write(&marker, text).unwrap();
+            read_capture_config(&marker).map(|config| config.ignore_paths)
+        };
+        for honoured in texts("honoured") {
+            assert_eq!(
+                read(&honoured),
+                Ok(vec!["secret/**".to_owned()]),
+                "{honoured}"
+            );
+        }
+        for rejected in texts("rejected") {
+            assert!(read(&rejected).is_err(), "{rejected}");
+        }
+        for unrelated in texts("unrelated") {
+            assert_eq!(read(&unrelated), Ok(Vec::new()), "{unrelated}");
+        }
     }
 
     #[test]
@@ -920,6 +1994,80 @@ mod tests {
         assert_eq!(
             canonical_context(&tool_event).0,
             Some("/checkouts/repo-a".into())
+        );
+
+        // Cursor tool events carrying a non-empty per-command `cwd` alongside
+        // `workspace_roots` must prefer `workspace_roots[0]` (#2546).
+        for hook_event_name in ["postToolUse", "beforeShellExecution"] {
+            let tool_with_cwd = serde_json::json!({
+                "session_id": "cf111450-8c45-4da1-a384-7a48e08099c3",
+                "hook_event_name": hook_event_name,
+                "cursor_version": "2026.11.01",
+                "cwd": "/home/u/.config/foo",
+                "workspace_roots": ["/checkouts/repo-a"]
+            });
+            assert_eq!(
+                canonical_context(&tool_with_cwd).0,
+                Some("/checkouts/repo-a".into())
+            );
+        }
+
+        // Declared Cursor agent without `cursor_version` also prefers `workspace_roots`.
+        let no_version = serde_json::json!({
+            "session_id": "s-cursor",
+            "cwd": "/home/u/.config/foo",
+            "workspace_roots": ["/checkouts/repo-a"]
+        });
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::Cursor, &no_version).0,
+            Some("/checkouts/repo-a".into())
+        );
+
+        // Empty `workspace_roots` falls back to `cwd`.
+        let empty_roots = serde_json::json!({
+            "session_id": "s-cursor",
+            "hook_event_name": "postToolUse",
+            "cursor_version": "2026.11.01",
+            "cwd": "/home/u/.config/foo",
+            "workspace_roots": []
+        });
+        assert_eq!(
+            canonical_context(&empty_roots).0,
+            Some("/home/u/.config/foo".into())
+        );
+
+        // Non-Cursor payload without `cursor_version` keeps `cwd`.
+        assert_eq!(
+            canonical_context(&no_version).0,
+            Some("/home/u/.config/foo".into())
+        );
+    }
+
+    /// Cline file hooks send no top-level `cwd` and no `session_id`: the
+    /// checkout arrives as `workspaceRoots` and the session as `taskId`
+    /// (#1888). Routing already reads both, so the capture gate must too, or
+    /// allowlist mode finds no marker and drops every Cline event. Shape
+    /// abridged from a Cline CLI 3.0.74 `TaskStart` payload.
+    #[test]
+    fn canonical_context_reads_cline_workspace_roots_and_task_id() {
+        let task_start = serde_json::json!({
+            "taskId": "conv_cline-task",
+            "hookName": "agent_start",
+            "sessionContext": {"rootSessionId": "root"},
+            "workspaceRoots": ["/checkouts/repo-a", "/checkouts/repo-b"],
+            "workspaceInfo": {"rootPath": "/checkouts/repo-a", "latestGitBranchName": "main"}
+        });
+        assert_eq!(
+            canonical_context(&task_start),
+            (
+                Some("/checkouts/repo-a".into()),
+                Some("conv_cline-task".into())
+            )
+        );
+        let routing = ai_memory_hooks::payload::hook_payload_context(&task_start);
+        assert_eq!(
+            canonical_context(&task_start),
+            (routing.cwd, routing.session_id)
         );
     }
 
@@ -997,7 +2145,7 @@ mod tests {
         };
         let qs = marker_query_suffix(repo.path().to_str().unwrap(), None);
         assert!(
-            qs.contains("&identity=git.example.test%2Facme%2Fapi&identity_src=git_remote"),
+            qs.contains("&identity=git.example.test%2Facme%2Fapi&identity_src=git_remote&identity_style=path"),
             "{qs}"
         );
         assert!(
@@ -1017,6 +2165,11 @@ mod tests {
             "{qs}"
         );
         assert!(!qs.contains("s3cret"), "{qs}");
+        let scope =
+            serde_json::to_value(hook_scope(origin_only.path().to_str().unwrap(), None)).unwrap();
+        assert_eq!(scope["identity"], "git.example.test/fork/api");
+        assert_eq!(scope["identity_src"], "git_remote");
+        assert!(!scope.to_string().contains("s3cret"));
     }
 
     /// A declared `project` outranks the remote and routes by name, so nothing
@@ -1050,6 +2203,109 @@ mod tests {
         );
     }
 
+    #[test]
+    fn marker_aliases_keep_project_canonical_and_forward_remote_identity() {
+        let Some(repo) = repo_with_remotes(&[("origin", "git@git.example.test:acme/api.git")])
+        else {
+            return;
+        };
+        let cwd = repo.path().to_str().unwrap();
+        std::fs::write(
+            repo.path().join(".ai-memory.toml"),
+            "project = \"acme-api\"\naliases = [\" former-name \", \"legacy_name\", \"former-name\"]\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(cwd, None);
+        let url = reqwest::Url::parse(&format!("http://localhost/handoff?agent=test{qs}")).unwrap();
+        let params = url
+            .query_pairs()
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(params.get("project").map(String::as_str), Some("acme-api"));
+        assert_eq!(
+            params.get("identity").map(String::as_str),
+            Some("git.example.test/acme/api")
+        );
+        assert_eq!(
+            params.get("identity_src").map(String::as_str),
+            Some("git_remote")
+        );
+        assert_eq!(
+            params.get("aliases").map(String::as_str),
+            Some("[\"former-name\",\"legacy_name\"]")
+        );
+    }
+
+    /// #1033: every valid remote carries a style. Omission and invalid marker
+    /// values send `path`; explicit `host_path` remains the opt-out. A declared
+    /// project or identity has no inferred remote style.
+    #[test]
+    fn marker_query_suffix_forwards_the_path_style_with_a_remote_identity() {
+        let Some(repo) = repo_with_remotes(&[("origin", "git@git.example.test:acme/api.git")])
+        else {
+            return;
+        };
+        let cwd = repo.path().to_str().unwrap();
+        let marker = repo.path().join(".ai-memory.toml");
+
+        std::fs::write(&marker, "").unwrap();
+        let qs = marker_query_suffix(cwd, None);
+        assert!(
+            qs.contains("&identity_src=git_remote&identity_style=path"),
+            "{qs}"
+        );
+
+        std::fs::write(&marker, "identity_style = \"path\"\n").unwrap();
+        let qs = marker_query_suffix(cwd, None);
+        assert!(
+            qs.contains("&identity_src=git_remote&identity_style=path"),
+            "{qs}"
+        );
+        let scope = serde_json::to_value(hook_scope(cwd, None)).unwrap();
+        assert_eq!(scope["identity_style"], "path");
+
+        std::fs::write(&marker, "identity_style = \"host_path\"\n").unwrap();
+        let qs = marker_query_suffix(cwd, None);
+        assert!(
+            qs.contains("&identity_src=git_remote&identity_style=host_path"),
+            "{qs}"
+        );
+
+        std::fs::write(&marker, "identity_style = \"Path\"\n").unwrap();
+        let qs = marker_query_suffix(cwd, None);
+        assert!(qs.contains("&identity_style=path"), "{qs}");
+
+        for (body, why) in [
+            (
+                "identity_style = \"path\"\nproject = \"api\"\n",
+                "a declared project routes by name",
+            ),
+            (
+                "identity_style = \"path\"\nidentity = \"acme/api\"\n",
+                "a declared identity keeps its own name",
+            ),
+        ] {
+            std::fs::write(&marker, body).unwrap();
+            let qs = marker_query_suffix(cwd, None);
+            assert!(!qs.contains("identity_style"), "{why}: {qs}");
+        }
+    }
+
+    /// The forwarding decision every client makes, against the shared fixture.
+    #[test]
+    fn forwarded_identity_style_matches_the_shared_fixture() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ai-memory-core/fixtures/remote_identity_cases.json"
+        ))
+        .unwrap();
+        for case in cases["identity_style"].as_array().unwrap() {
+            let value = case["value"].as_str().unwrap();
+            let expected = case["style"].as_str().unwrap_or("path");
+            assert_eq!(forwarded_identity_style(Some(value)), expected, "{value:?}");
+        }
+        assert_eq!(forwarded_identity_style(None), "path");
+    }
+
     /// No repository, no remote, no declaration: nothing to send, and the
     /// server routes by folder name exactly as before.
     #[test]
@@ -1057,6 +2313,91 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let qs = marker_query_suffix(tmp.path().to_str().unwrap(), None);
         assert!(!qs.contains("identity"), "{qs}");
+    }
+
+    #[test]
+    fn matched_home_route_keeps_root_behavior_flags() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let repo = home.join("src/api/lib");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            home.join(".ai-memory.toml"),
+            "workspace=\"wrong\"\nproject=\"wrong\"\nproject_strategy=\"repo-root\"\ndrop_subagent_captures=\"true\"\n[recall]\ndefault_global=true\n[briefing]\ninject_on_session_start=true\nmax_chars=3210\n[profile]\ncontribute=true\nconsume=false\n[routes.path.\"~/src/api\"]\nroute_workspace=\"right\"\nroute_project=\"api\"\n",
+        )
+        .unwrap();
+        let selection = super::super::super::marker::routing_selection_with_home(
+            repo.to_str().unwrap(),
+            repo.to_str().unwrap(),
+            Some(&home),
+            false,
+        )
+        .unwrap();
+        let query = marker_query_suffix_impl_from_selection(
+            repo.to_str().unwrap(),
+            None,
+            Some(BriefingKey::SessionStart),
+            selection,
+        );
+        for expected in [
+            "&workspace=right",
+            "&project=api",
+            "&drop_subagent=true",
+            "&default_global=true",
+            "&briefing=true",
+            "&briefing_budget=3210",
+            "&profile_contribute=1",
+            "&profile_consume=0",
+        ] {
+            assert!(query.contains(expected), "{expected}: {query}");
+        }
+        assert!(!query.contains("project_strategy="), "{query}");
+        assert!(!query.contains("workspace=wrong"), "{query}");
+    }
+
+    #[test]
+    fn non_git_home_path_route_omits_aliases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let repo = home.join("src/api");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            home.join(".ai-memory.toml"),
+            "[routes.path.\"~/src/api\"]\nroute_workspace=\"path\"\nroute_project=\"api\"\nroute_aliases=[\"old-api\"]\n",
+        )
+        .unwrap();
+        let selection = super::super::super::marker::routing_selection_with_home(
+            repo.to_str().unwrap(),
+            repo.to_str().unwrap(),
+            Some(&home),
+            false,
+        )
+        .unwrap();
+        let query =
+            marker_query_suffix_impl_from_selection(repo.to_str().unwrap(), None, None, selection);
+        assert!(query.contains("&workspace=path&project=api"), "{query}");
+        assert!(!query.contains("aliases="), "{query}");
+        assert!(!query.contains("identity_src="), "{query}");
+    }
+
+    #[test]
+    fn invalid_home_routes_produce_no_hook_scope_or_query() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let repo = home.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            home.join(".ai-memory.toml"),
+            "workspace=\"wrong\"\nproject=\"wrong\"\n[routes.path.\"relative\"]\nroute_workspace=\"route\"\nroute_project=\"route\"\n",
+        )
+        .unwrap();
+        let result = super::super::super::marker::routing_selection_with_home(
+            repo.to_str().unwrap(),
+            repo.to_str().unwrap(),
+            Some(&home),
+            false,
+        );
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1081,6 +2422,324 @@ drop_subagent_captures = "true"
         assert!(qs.contains("&project=infra"), "{qs}");
         assert!(qs.contains("&project_strategy=repo-root"), "{qs}");
         assert!(qs.contains("&drop_subagent=true"), "{qs}");
+    }
+
+    /// `[profile] contribute` / `consume` are forwarded as written (quoted or
+    /// bare) for the server to interpret, and a marker that sets only them is
+    /// a settings boundary; a marker without them forwards nothing.
+    #[test]
+    fn marker_query_suffix_forwards_the_profile_flags() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "workspace = \"outer\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "[profile]\ncontribute = false\nconsume = \"no\"\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(qs.contains("&profile_contribute=0"), "{qs}");
+        assert!(qs.contains("&profile_consume=0"), "{qs}");
+        assert!(
+            !qs.contains("workspace=outer"),
+            "a [profile] marker is a boundary: {qs}"
+        );
+        // A resolved marker without the keys states the defaults explicitly,
+        // so removing an opt-out from the marker turns it back on.
+        let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert!(
+            outer.contains("&profile_contribute=1&profile_consume=1"),
+            "{outer}"
+        );
+        // No marker at all: nothing is sent, so the server keeps what it stored.
+        let bare = tempfile::TempDir::new().unwrap();
+        let none = marker_query_suffix(bare.path().to_str().unwrap(), None);
+        assert!(!none.contains("profile_"), "{none}");
+    }
+
+    /// `[retrieval] default_result_limit` is forwarded as written for the
+    /// server to validate; a resolved marker without the key sends it empty so
+    /// removing it clears the stored value, and no marker sends nothing (#2038).
+    #[test]
+    fn marker_query_suffix_forwards_the_retrieval_default_limit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "workspace = \"outer\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "[retrieval]\ndefault_result_limit = 25\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(qs.contains("&default_result_limit=25"), "{qs}");
+        assert!(
+            !qs.contains("workspace=outer"),
+            "a [retrieval] marker is a settings boundary: {qs}"
+        );
+        // A resolved marker without the key states it empty, so removing it
+        // clears the stored value back to the global default.
+        let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert!(outer.contains("&default_result_limit="), "{outer}");
+        assert!(!outer.contains("&default_result_limit=2"), "{outer}");
+        // No marker at all: nothing is forwarded.
+        let bare = tempfile::TempDir::new().unwrap();
+        let none = marker_query_suffix(bare.path().to_str().unwrap(), None);
+        assert!(!none.contains("default_result_limit"), "{none}");
+    }
+
+    /// `[retrieval] min_relevance` is forwarded as written for the server to
+    /// validate; a resolved marker without the key sends it empty (clearing the
+    /// stored floor), and no marker forwards nothing (#2038).
+    #[test]
+    fn marker_query_suffix_forwards_the_retrieval_min_relevance() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "workspace = \"outer\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "[retrieval]\nmin_relevance = 0.35\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(qs.contains("&min_relevance=0.35"), "{qs}");
+        assert!(
+            !qs.contains("workspace=outer"),
+            "a [retrieval] marker is a settings boundary: {qs}"
+        );
+        // A resolved marker without the key states it empty, clearing the stored
+        // floor back to the global default.
+        let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert!(outer.contains("&min_relevance="), "{outer}");
+        assert!(!outer.contains("&min_relevance=0"), "{outer}");
+        // No marker at all: nothing is forwarded.
+        let bare = tempfile::TempDir::new().unwrap();
+        let none = marker_query_suffix(bare.path().to_str().unwrap(), None);
+        assert!(!none.contains("min_relevance"), "{none}");
+    }
+
+    /// `[handoff] deliver_on_session_start` forwards its declared value as
+    /// `&handoff=0` when falsy and `&handoff=1` otherwise, so the server can
+    /// override its configured default; an absent key sends nothing, and a
+    /// `[handoff]`-only marker is a settings boundary.
+    #[test]
+    fn marker_query_suffix_forwards_the_handoff_delivery_value() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "workspace = \"outer\"\n",
+        )
+        .unwrap();
+        for off in ["false", "\"no\"", "0", "\"OFF\""] {
+            std::fs::write(
+                inner.join(".ai-memory.toml"),
+                format!("[handoff]\ndeliver_on_session_start = {off}\n"),
+            )
+            .unwrap();
+            let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+            assert!(qs.contains("&handoff=0"), "{off}: {qs}");
+            assert!(
+                !qs.contains("workspace=outer"),
+                "a [handoff] marker is a boundary: {qs}"
+            );
+        }
+        for on in ["true", "\"yes\"", "banana"] {
+            std::fs::write(
+                inner.join(".ai-memory.toml"),
+                format!("[handoff]\ndeliver_on_session_start = {on}\n"),
+            )
+            .unwrap();
+            let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+            assert!(qs.contains("&handoff=1"), "{on}: {qs}");
+        }
+        std::fs::write(inner.join(".ai-memory.toml"), "workspace = \"outer\"\n").unwrap();
+        let absent = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(!absent.contains("handoff"), "{absent}");
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "workspace = \"inner-ws\"\n[handoff]\ndeliver_on_session_start = \"\"\n",
+        )
+        .unwrap();
+        let empty = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(empty.contains("workspace=inner-ws"), "{empty}");
+        assert!(!empty.contains("handoff"), "{empty}");
+        let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert!(!outer.contains("handoff"), "{outer}");
+    }
+
+    /// `[recovery]` has its own delivery flag and is a settings boundary. Its
+    /// same-named key never touches handoff delivery, and it forwards its
+    /// declared value (`0` falsy, `1` otherwise) so the server can override its
+    /// configured default.
+    #[test]
+    fn marker_query_suffix_forwards_the_recovery_delivery_value_independently() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "workspace = \"outer\"\n",
+        )
+        .unwrap();
+        let marker = inner.join(".ai-memory.toml");
+        let unchanged = format!(
+            "&cwd={}&profile_contribute=1&profile_consume=1&default_result_limit=&min_relevance=",
+            url_encode(inner.to_str().unwrap())
+        );
+
+        for off in ["false", "\"no\"", "0", "\"OFF\""] {
+            std::fs::write(
+                &marker,
+                format!("[recovery]\ndeliver_on_session_start = {off}\n"),
+            )
+            .unwrap();
+            let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+            assert_eq!(qs, format!("{unchanged}&recovery=0"), "{off}");
+            assert!(
+                !qs.contains("workspace=outer"),
+                "a [recovery] marker is a boundary: {qs}"
+            );
+        }
+        for on in ["true", "\"yes\"", "banana"] {
+            std::fs::write(
+                &marker,
+                format!("[recovery]\ndeliver_on_session_start = {on}\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                marker_query_suffix(inner.to_str().unwrap(), None),
+                format!("{unchanged}&recovery=1"),
+                "{on}"
+            );
+        }
+
+        std::fs::write(
+            &marker,
+            "workspace = \"inner-ws\"\n[recovery]\ndeliver_on_session_start = \"\"\n",
+        )
+        .unwrap();
+        let empty = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(empty.contains("workspace=inner-ws"), "{empty}");
+        assert!(!empty.contains("recovery="), "{empty}");
+
+        std::fs::write(
+            &marker,
+            "[handoff]\ndeliver_on_session_start = false\n[recovery]\ndeliver_on_session_start = false\n",
+        )
+        .unwrap();
+        let both = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(both.contains("&handoff=0&recovery=0"), "{both}");
+
+        // Compatibility: legacy section-blind handoff parsing is unchanged
+        // outside the new [recovery] table.
+        std::fs::write(&marker, "deliver_on_session_start = false\n").unwrap();
+        let legacy = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert_eq!(legacy, format!("{unchanged}&handoff=0"));
+
+        let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert!(!outer.contains("recovery"), "{outer}");
+    }
+
+    /// The inbox notice query (#1942) appends its own `handoff=0` and
+    /// `recovery=0`, so it must not also forward the marker's declared
+    /// `handoff` / `recovery` values: `GET /handoff` deserializes its query
+    /// into `HandoffQuery`, which rejects a repeated key, and the notice would
+    /// never appear for a repository that declares either. Every shape is
+    /// parsed with the server's own extractor; the control proves that
+    /// extractor rejects the old composition.
+    #[test]
+    fn inbox_notice_query_parses_as_a_handoff_query_under_every_declared_delivery_value() {
+        use ai_memory_hooks::router::HandoffQuery;
+        use axum::extract::Query;
+
+        let parse = |qs: &str| {
+            let uri: axum::http::Uri = format!("/handoff?agent=claude-code&session_id=s{qs}")
+                .parse()
+                .unwrap();
+            Query::<HandoffQuery>::try_from_uri(&uri).map(|Query(query)| query)
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path().to_str().unwrap();
+        let marker = tmp.path().join(".ai-memory.toml");
+        let selection = || {
+            super::super::super::marker::routing_selection_with_home(
+                cwd,
+                cwd,
+                Some(home.path()),
+                false,
+            )
+            .unwrap()
+        };
+        let handoff_off = "[handoff]\ndeliver_on_session_start = false\n";
+        let recovery_off = "[recovery]\ndeliver_on_session_start = false\n";
+        let cases = [
+            ("no marker", None),
+            ("no opt-out", Some("workspace = \"w\"\n".to_owned())),
+            ("handoff off", Some(handoff_off.to_owned())),
+            ("recovery off", Some(recovery_off.to_owned())),
+            ("both off", Some(format!("{handoff_off}{recovery_off}"))),
+            (
+                "legacy handoff off",
+                Some("deliver_on_session_start = false\n".to_owned()),
+            ),
+        ];
+        for (name, body) in cases {
+            match &body {
+                Some(body) => std::fs::write(&marker, body).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&marker);
+                }
+            }
+            let qs = inbox_notice_query_suffix_from_selection(cwd, None, selection());
+            let query = parse(&qs).unwrap_or_else(|e| panic!("{name}: {qs} rejected: {e}"));
+            assert_eq!(query.inbox_only.as_deref(), Some("1"), "{name}");
+            assert_eq!(query.handoff.as_deref(), Some("0"), "{name}");
+            assert_eq!(query.recovery.as_deref(), Some("0"), "{name}");
+            assert_eq!(query.profile_digest.as_deref(), Some("0"), "{name}");
+            assert_eq!(query.cwd.as_deref(), Some(cwd), "{name}");
+            assert!(query.briefing.is_none(), "{name}: {qs}");
+
+            let forwarded = marker_query_suffix_impl_from_selection(cwd, None, None, selection());
+            let old = format!("{forwarded}{INBOX_NOTICE_FLAGS}");
+            let declared = forwarded.contains("&handoff=") || forwarded.contains("&recovery=");
+            assert_eq!(parse(&old).is_err(), declared, "{name}: {old}");
+        }
+    }
+
+    /// The inbox notice query appends its own `handoff=0` and `recovery=0`;
+    /// a marker that declares both keys truthy must not add a second copy,
+    /// because `GET /handoff` rejects a repeated query key.
+    #[test]
+    fn inbox_notice_suffix_never_repeats_delivery_flags() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "[handoff]\ndeliver_on_session_start = true\n\
+             [recovery]\ndeliver_on_session_start = true\n",
+        )
+        .unwrap();
+        let qs = inbox_notice_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert_eq!(qs.matches("handoff=").count(), 1, "{qs}");
+        assert_eq!(qs.matches("recovery=").count(), 1, "{qs}");
+        assert!(qs.contains("&handoff=0"), "{qs}");
+        assert!(qs.contains("&recovery=0"), "{qs}");
     }
 
     /// A marker WITHOUT `drop_subagent_captures` does not forward the flag, so
@@ -1151,6 +2810,79 @@ drop_subagent_captures = "true"
         assert!(!qs.contains("briefing"), "{qs}");
     }
 
+    /// `[briefing] inject_on_subagent_start` is its own opt-in: it rides only
+    /// the subagent-start query, and the session-start query keeps forwarding
+    /// `inject_on_session_start` alone, so neither turns the other on.
+    #[test]
+    fn subagent_brief_query_forwards_only_its_own_opt_in() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path().to_str().unwrap();
+        let marker = tmp.path().join(".ai-memory.toml");
+        let subagent_query = || {
+            let home = tempfile::TempDir::new().unwrap();
+            let selection = super::super::super::marker::routing_selection_with_home(
+                cwd,
+                cwd,
+                Some(home.path()),
+                false,
+            );
+            marker_query_suffix_impl_from_selection(
+                cwd,
+                None,
+                Some(BriefingKey::SubagentStart),
+                selection.unwrap(),
+            )
+        };
+
+        std::fs::write(
+            &marker,
+            "[briefing]\ninject_on_subagent_start = true\nmax_chars = 6000\n",
+        )
+        .unwrap();
+        let qs = subagent_query();
+        assert!(qs.contains("&cwd="), "{qs}");
+        assert!(qs.contains("&briefing=true"), "{qs}");
+        assert!(qs.contains("&briefing_budget=6000"), "{qs}");
+        // `max_chars` rides along with or without an opt-in, as it always has;
+        // only `&briefing=` turns a brief on.
+        let qs = marker_query_suffix(cwd, None);
+        assert!(
+            !qs.contains("&briefing="),
+            "session start must not inherit it: {qs}"
+        );
+
+        std::fs::write(
+            &marker,
+            "[briefing]\ninject_on_session_start = true\nmax_chars = 6000\n",
+        )
+        .unwrap();
+        let qs = subagent_query();
+        assert!(
+            !qs.contains("&briefing="),
+            "subagents must not inherit it: {qs}"
+        );
+        assert!(marker_query_suffix(cwd, None).contains("&briefing=true"));
+    }
+
+    #[test]
+    fn marker_requests_subagent_briefing_only_for_its_own_truthy_opt_in() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join(".ai-memory.toml");
+        let cwd = tmp.path().to_str().unwrap();
+        let home = tempfile::TempDir::new().unwrap();
+        let requested = || {
+            marker_requests_briefing_with_home(cwd, Some(home.path()), BriefingKey::SubagentStart)
+        };
+
+        assert!(!requested());
+        std::fs::write(&marker, "[briefing]\ninject_on_session_start = true\n").unwrap();
+        assert!(!requested());
+        std::fs::write(&marker, "[briefing]\ninject_on_subagent_start = off\n").unwrap();
+        assert!(!requested());
+        std::fs::write(&marker, "[briefing]\ninject_on_subagent_start = \"yes\"\n").unwrap();
+        assert!(requested());
+    }
+
     #[test]
     fn marker_requests_briefing_only_for_truthy_opt_in() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1170,6 +2902,107 @@ drop_subagent_captures = "true"
         )
         .unwrap();
         assert!(marker_requests_briefing(cwd));
+    }
+
+    #[test]
+    fn marker_requests_inbox_notice_only_for_truthy_opt_in() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join(".ai-memory.toml");
+        let cwd = tmp.path().to_str().unwrap();
+
+        assert!(!marker_requests_inbox_notice(cwd));
+        std::fs::write(&marker, "[messaging]\ninject_on_session_start = true\n").unwrap();
+        assert!(!marker_requests_inbox_notice(cwd));
+        std::fs::write(&marker, "[messaging]\ninbox_notice_on_prompt = false\n").unwrap();
+        assert!(!marker_requests_inbox_notice(cwd));
+        std::fs::write(&marker, "[messaging]\ninbox_notice_on_prompt = true\n").unwrap();
+        assert!(marker_requests_inbox_notice(cwd));
+    }
+
+    #[test]
+    fn inbox_notice_gate_reads_the_nearest_settings_marker() {
+        let home = tempfile::TempDir::new().unwrap();
+        let nested = home.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            home.path().join(".ai-memory.toml"),
+            "[messaging]\ninbox_notice_on_prompt = true\n",
+        )
+        .unwrap();
+        let cwd = nested.to_str().unwrap();
+        assert!(marker_requests_inbox_notice_with_home(
+            cwd,
+            Some(home.path())
+        ));
+
+        std::fs::write(
+            nested.join(".ai-memory.toml"),
+            "[capture]\nignore_paths = [\"/secret\"]\n",
+        )
+        .unwrap();
+        assert!(
+            marker_requests_inbox_notice_with_home(cwd, Some(home.path())),
+            "a capture-only nested marker is transparent, so the outer opt-in stays active"
+        );
+
+        std::fs::write(
+            nested.join(".ai-memory.toml"),
+            "[messaging]\ninbox_notice_on_prompt = false\n",
+        )
+        .unwrap();
+        assert!(!marker_requests_inbox_notice_with_home(
+            cwd,
+            Some(home.path())
+        ));
+    }
+
+    /// The Kimi once-per-session gate reads the marker the query it gates
+    /// reads. A home marker's `[briefing]` applies to every cwd, so a checkout
+    /// outside the home with no marker of its own opens the gate too;
+    /// otherwise no brief marker is written and every prompt asks for the
+    /// brief again (#1665).
+    #[test]
+    fn briefing_gate_and_query_agree_on_the_home_marker_outside_the_home() {
+        let home = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            home.path().join(".ai-memory.toml"),
+            "[briefing]\ninject_on_session_start = true\nmax_chars = 4000\n",
+        )
+        .unwrap();
+        let repo = tempfile::TempDir::new().unwrap();
+        let cwd = repo.path().to_str().unwrap();
+        let query = || {
+            let selection = super::super::super::marker::routing_selection_with_home(
+                cwd,
+                cwd,
+                Some(home.path()),
+                false,
+            );
+            marker_query_suffix_impl_from_selection(
+                cwd,
+                None,
+                Some(BriefingKey::SessionStart),
+                selection.unwrap(),
+            )
+        };
+
+        let qs = query();
+        assert!(qs.contains("&briefing=true"), "{qs}");
+        assert!(marker_requests_briefing_with_home(
+            cwd,
+            Some(home.path()),
+            BriefingKey::SessionStart
+        ));
+
+        // The repo's own settings marker wins over the home marker for both.
+        std::fs::write(repo.path().join(".ai-memory.toml"), "project = \"repo\"\n").unwrap();
+        let qs = query();
+        assert!(!qs.contains("briefing"), "{qs}");
+        assert!(!marker_requests_briefing_with_home(
+            cwd,
+            Some(home.path()),
+            BriefingKey::SessionStart
+        ));
     }
 
     #[test]
@@ -1239,7 +3072,7 @@ drop_subagent_captures = "true"
         if !std::process::Command::new("git")
             .arg("-C")
             .arg(&repo)
-            .args(["worktree", "add", "-q"])
+            .args(["worktree", "add", "-q", "-b", "feat/worktree-inspection"])
             .arg(&wt)
             .status()
             .unwrap()
@@ -1257,6 +3090,13 @@ drop_subagent_captures = "true"
         assert!(qs.contains("&workspace=oss"), "{qs}");
         assert!(qs.contains("&project=acme-api"), "{qs}");
         assert!(qs.contains("&project_strategy=repo-root"), "{qs}");
+        let scope = hook_scope(wt.to_str().unwrap(), None);
+        assert!(scope.is_explicit());
+        let scope = serde_json::to_value(scope).unwrap();
+        assert_eq!(scope["workspace"], "oss");
+        assert_eq!(scope["project"], "acme-api");
+        assert_eq!(scope["project_src"], "repo-root");
+        assert_eq!(scope["server_may_remap"], true);
     }
 
     // ── install-time default strategy (#128), no marker required ──────

@@ -50,12 +50,20 @@ const HELP_2_5_0_EXTRA: &str = "\
     --no-toolchains / --toolchains Disable/enable dev-toolchain cache
 ";
 
+/// What ai-jail 2.15 adds that these tests use: folder mounts.
+const HELP_MAPS: &str = "\
+    --map <PATH|SOURCE:DEST>       Mount read-only, optionally at DEST
+    --rw-map <PATH|SOURCE:DEST>    Mount read-write, optionally at DEST
+";
+
 struct Fixture {
     _temp: tempfile::TempDir,
     repo: PathBuf,
     home: PathBuf,
     bin: PathBuf,
     jail_argv: PathBuf,
+    /// `AI_MEMORY_JAIL_NEXT_RUN` as the fake ai-jail received it.
+    next_run: PathBuf,
     claude_ran: PathBuf,
 }
 
@@ -102,7 +110,12 @@ impl Fixture {
         let help_file = root.join("ai-jail-help.txt");
         fs::write(&help_file, help).unwrap();
         let jail_argv = root.join("ai-jail-argv.txt");
+        let next_run = root.join("ai-jail-next-run.txt");
         let claude_ran = root.join("claude-ran.txt");
+        // Sibling projects to mount, next to the repository.
+        for sibling in ["ai-jail", "tap"] {
+            fs::create_dir_all(root.join(sibling)).unwrap();
+        }
         // `--help` feeds toggle support; `--dry-run` is the usable-ai-jail
         // preflight (`usable_ai_jail_here`). Neither is a real re-exec, so
         // neither may touch `jail_argv` — tests assert its absence when the
@@ -112,9 +125,11 @@ impl Fixture {
             &format!(
                 "if [ \"$1\" = --help ]; then cat '{}'; exit 0; fi\n\
                  if [ \"$1\" = --dry-run ]; then exit 0; fi\n\
-                 printf '%s\\n' \"$@\" > '{}'\n",
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 printf '%s' \"$AI_MEMORY_JAIL_NEXT_RUN\" > '{}'\n",
                 help_file.display(),
-                jail_argv.display()
+                jail_argv.display(),
+                next_run.display()
             ),
         );
         if with_backend {
@@ -162,8 +177,25 @@ impl Fixture {
             home,
             bin,
             jail_argv,
+            next_run,
             claude_ran,
         }
+    }
+
+    /// A sibling of the repository, created by [`Fixture::new`].
+    fn sibling(&self, name: &str) -> PathBuf {
+        self.repo.parent().unwrap().join(name)
+    }
+
+    /// The `(flag, path)` folder mounts before the `--`.
+    fn mounts(&self) -> Vec<(String, PathBuf)> {
+        let argv = self.jail_argv().expect("ai-jail exec'd");
+        let (flags, _) = split_at_separator(&argv);
+        flags
+            .windows(2)
+            .filter(|pair| pair[0] == "--map" || pair[0] == "--rw-map")
+            .map(|pair| (pair[0].clone(), PathBuf::from(&pair[1])))
+            .collect()
     }
 
     fn jail_argv(&self) -> Option<Vec<String>> {
@@ -183,7 +215,18 @@ async fn mock_server() -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHan
         let observed = observed.clone();
         async move {
             observed.lock().unwrap().push(uri.path().to_owned());
-            if uri.path() == "/workstream/runs" {
+            if uri.path() == "/workstream/recent" {
+                (
+                    StatusCode::OK,
+                    Json(json!([{
+                        "workstream_id": "12345678-1234-4234-9234-123456789abd",
+                        "name": "fixture", "current": true,
+                        "created_at": "2026-09-01T00:00:00Z",
+                        "last_active_at": "2026-09-01T00:00:00Z",
+                        "linked_harnesses": ["claude-code"]
+                    }])),
+                )
+            } else if uri.path() == "/workstream/runs" {
                 (
                     StatusCode::OK,
                     Json(json!({
@@ -297,12 +340,24 @@ fn exact(named: &[&str]) -> Vec<String> {
     expected
 }
 
-fn exe() -> String {
-    Path::new(BIN)
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned()
+fn assert_wrapped_command(wrapped: &[String], expected_args: &[&str]) {
+    let (program, args) = wrapped
+        .split_first()
+        .expect("the wrapped executable is present");
+    let program = Path::new(program);
+    // current_exe can preserve the launch spelling under an aliased target path.
+    assert!(
+        program.is_absolute(),
+        "expected an absolute path: {program:?}"
+    );
+    assert_eq!(
+        program.canonicalize().unwrap(),
+        Path::new(BIN).canonicalize().unwrap()
+    );
+    assert_eq!(
+        args, expected_args,
+        "the original arguments are wrapped verbatim after `--`"
+    );
 }
 
 /// A sandboxed test run would see itself as already jailed, where every jail
@@ -344,16 +399,9 @@ async fn jail_list_reexecs_under_ai_jail_with_exactly_the_listed_toggles() {
         exact(&["--gpu", "--ssh"]),
         "exactly the list: every other visible row is forced off"
     );
-    assert_eq!(
+    assert_wrapped_command(
         wrapped,
-        [
-            exe().as_str(),
-            "run",
-            "--no-autowire",
-            "claude",
-            "--jail=gpu,ssh"
-        ],
-        "the original invocation is wrapped verbatim after `--`"
+        &["run", "--no-autowire", "claude", "--jail=gpu,ssh"],
     );
     assert!(
         stderr(&output).contains("capabilities: GPU devices"),
@@ -433,10 +481,7 @@ async fn bare_jail_with_a_project_ai_jail_passes_no_toggles() {
     let argv = fixture.jail_argv().expect("ai-jail exec'd");
     let (flags, wrapped) = split_at_separator(&argv);
     assert_eq!(toggles(flags), Vec::<String>::new());
-    assert_eq!(
-        wrapped,
-        [exe().as_str(), "run", "--jail", "--no-autowire", "claude"]
-    );
+    assert_wrapped_command(wrapped, &["run", "--jail", "--no-autowire", "claude"]);
     assert!(
         stderr(&output).contains("plus the project .ai-jail"),
         "{}",
@@ -629,7 +674,10 @@ async fn yolo_offer_then_checklist_execs_ai_jail_on_a_terminal() {
     )
     .await;
     assert!(output.contains("ai-jail is installed"), "{output}");
-    assert!(output.contains("Enable in the jail"), "{output}");
+    assert!(
+        output.contains("ai-jail: what the agent can reach"),
+        "{output}"
+    );
     let argv = fixture
         .jail_argv()
         .unwrap_or_else(|| panic!("ai-jail exec'd:\n{output}"));
@@ -685,7 +733,7 @@ async fn yolo_offer_skips_the_checklist_for_a_project_ai_jail() {
     .await;
     assert!(output.contains("ai-jail is installed"), "{output}");
     assert!(
-        !output.contains("Enable in the jail"),
+        !output.contains("ai-jail: what the agent can reach"),
         "no checklist with a project .ai-jail:\n{output}"
     );
     let argv = fixture
@@ -697,11 +745,269 @@ async fn yolo_offer_skips_the_checklist_for_a_project_ai_jail() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn bare_nonterminal_command_help_version_and_typos_do_not_launch_a_picker() {
+    let fixture = Fixture::new(HELP_2_4_1, true, None);
+    let (server, requests, handle) = mock_server().await;
+    for (args, succeeds) in [
+        (vec![], false),
+        (vec!["--help"], true),
+        (vec!["--version"], true),
+        (vec!["resumee"], false),
+    ] {
+        let output = run(&fixture, &server, &args).await;
+        assert_eq!(output.status.success(), succeeds, "{}", stderr(&output));
+        assert!(
+            !fixture.home.join("data").exists(),
+            "parsing must not load config"
+        );
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(fixture.jail_argv().is_none());
+    assert!(!fixture.claude_ran.exists());
+    handle.abort();
+}
+
+/// Run an installed ai-jail's actual PTY proxy without nesting a kernel sandbox.
+/// The backend stub only executes the command after bwrap's separator.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "set AI_MEMORY_TEST_REAL_AI_JAIL to an ai-jail binary accepting a fixture BWRAP_BIN"]
+async fn installed_ai_jail_proxy_displays_resume_yolo() {
+    let jail = std::env::var_os("AI_MEMORY_TEST_REAL_AI_JAIL")
+        .expect("AI_MEMORY_TEST_REAL_AI_JAIL points to the binary being tested");
+    let fixture = Fixture::new(HELP_2_4_1, true, None);
+    std::os::unix::fs::symlink(BIN, fixture.bin.join("ai-memory")).unwrap();
+    write_script(
+        &fixture.bin.join("bwrap"),
+        "if [ \"$1\" = --version ]; then echo 'bubblewrap 0.11.0'; exit 0; fi\nwhile [ $# -gt 0 ]; do\nif [ \"$1\" = -- ]; then shift; exec \"$@\"; fi\nshift\ndone\nexit 1\n",
+    );
+    let (server, requests, handle) = mock_server().await;
+    let launch = inside_ai_jail_here();
+    let output = terminal_run_program(
+        &fixture,
+        &server,
+        Path::new(&jail),
+        "--no-landlock --no-seccomp --no-rlimits --no-mise --no-save-config --no-gpu --no-docker --no-display ai-memory resume --yolo",
+        if launch { "\x1b[C\r" } else { "\x1b" },
+        Some("Resume workstream"),
+    )
+    .await;
+    assert!(output.contains("Resume workstream"), "{output}");
+    if launch {
+        let native_args = fs::read_to_string(&fixture.claude_ran).unwrap();
+        assert!(
+            native_args.contains("--dangerously-skip-permissions"),
+            "{output}"
+        );
+        assert!(
+            !output.contains("Re-run this session inside it?"),
+            "{output}"
+        );
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.ends_with("/finish"))
+        );
+    } else {
+        assert_eq!(requests.lock().unwrap().as_slice(), ["/workstream/recent"]);
+        assert!(!fixture.claude_ran.exists());
+    }
+    handle.abort();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_yolo_displays_picker_without_scanning_git_status() {
+    let fixture = Fixture::new(HELP_2_4_1, true, None);
+    std::os::unix::fs::symlink(BIN, fixture.bin.join("ai-memory")).unwrap();
+    write_script(
+        &fixture.bin.join("ai-jail"),
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}'\nexec \"$@\"\n",
+            fixture.jail_argv.display(),
+        ),
+    );
+    let git_binary = host_tool("git");
+    let status_called = fixture.home.join("git-status-called");
+    fs::remove_file(fixture.bin.join("git")).unwrap();
+    write_script(
+        &fixture.bin.join("git"),
+        &format!(
+            "for arg in \"$@\"; do\nif [ \"$arg\" = status ]; then\nprintf scanned > '{}'\nfi\ndone\nexec '{}' \"$@\"\n",
+            status_called.display(),
+            git_binary.display(),
+        ),
+    );
+    let (server, requests, handle) = mock_server().await;
+    let output = terminal_run_program(
+        &fixture,
+        &server,
+        &fixture.bin.join("ai-jail"),
+        "ai-memory resume --yolo",
+        "\x1b",
+        Some("Resume workstream"),
+    )
+    .await;
+    assert!(output.contains("Resume workstream"), "{output}");
+    assert!(
+        !status_called.exists(),
+        "listing must not scan the working tree before drawing the picker"
+    );
+    assert_eq!(requests.lock().unwrap().as_slice(), ["/workstream/recent"]);
+    assert_eq!(
+        fixture.jail_argv().unwrap(),
+        ["ai-memory", "resume", "--yolo"]
+    );
+    assert!(!fixture.claude_ran.exists());
+    handle.abort();
+}
+
+/// `resume` returns to its own picker after a selected harness exits normally
+/// or exits in response to Ctrl+C. Esc then leaves the picker.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_returns_to_picker_after_harness_exit_or_ctrl_c() {
+    use std::io::Write as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    for interrupt in [false, true] {
+        let fixture = Fixture::new(HELP_2_4_1, true, None);
+        let mut harness = fs::OpenOptions::new()
+            .append(true)
+            .open(fixture.bin.join("claude"))
+            .unwrap();
+        if interrupt {
+            writeln!(
+                harness,
+                "trap 'exit 130' INT\nprintf 'HARNESS_READY\\n'\nwhile :; do /bin/sleep 1; done"
+            )
+            .unwrap();
+        } else {
+            writeln!(harness, "printf 'HARNESS_READY\\n'").unwrap();
+        }
+        drop(harness);
+        let (server, requests, handle) = mock_server().await;
+        let runner = fixture.home.join("resume-runner.sh");
+        fs::write(&runner, "exec \"$JAIL_E2E_BINARY\" resume\n").unwrap();
+        let configured = command(&fixture, &server, &[]);
+        let mut terminal = std::process::Command::new("/usr/bin/script");
+        terminal.env_clear();
+        #[cfg(target_os = "macos")]
+        terminal.args(["-q", "/dev/null", "/bin/sh"]).arg(&runner);
+        #[cfg(target_os = "linux")]
+        terminal
+            .args(["-qec", "exec /bin/sh \"$JAIL_E2E_RUNNER\"", "/dev/null"])
+            .env("JAIL_E2E_RUNNER", &runner);
+        for (key, value) in configured.as_std().get_envs() {
+            if let Some(value) = value {
+                terminal.env(key, value);
+            }
+        }
+        for key in ["TERM", "USER", "LOGNAME"] {
+            if let Some(value) = std::env::var_os(key) {
+                terminal.env(key, value);
+            }
+        }
+        terminal
+            .env("HOME", &fixture.home)
+            .env("JAIL_E2E_BINARY", BIN)
+            .env("AI_MEMORY_RUN_AUTOWIRE", "false")
+            .current_dir(&fixture.repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = tokio::process::Command::from(terminal)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut output = Vec::new();
+        async fn wait_for(
+            stdout: &mut tokio::process::ChildStdout,
+            output: &mut Vec<u8>,
+            marker: &str,
+        ) {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let mut buf = [0; 4096];
+                while !String::from_utf8_lossy(output).contains(marker) {
+                    let n = stdout.read(&mut buf).await.unwrap();
+                    assert!(
+                        n > 0,
+                        "terminal closed before {marker}: {}",
+                        String::from_utf8_lossy(output)
+                    );
+                    output.extend_from_slice(&buf[..n]);
+                }
+            })
+            .await
+            .expect("terminal marker");
+        }
+        wait_for(&mut stdout, &mut output, "Resume workstream").await;
+        stdin.write_all(b"\x1b[C\r").await.unwrap();
+        stdin.flush().await.unwrap();
+        wait_for(&mut stdout, &mut output, "HARNESS_READY").await;
+        let marker = b"HARNESS_READY";
+        let end = output
+            .windows(marker.len())
+            .position(|part| part == marker)
+            .unwrap()
+            + marker.len();
+        output.drain(..end);
+        if interrupt {
+            stdin.write_all(b"\x03").await.unwrap();
+            stdin.flush().await.unwrap();
+        }
+        wait_for(&mut stdout, &mut output, "Resume workstream").await;
+        stdin.write_all(b"\x1b").await.unwrap();
+        stdin.flush().await.unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.success(),
+            "{status:?}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        let paths = requests.lock().unwrap();
+        assert!(
+            paths.iter().any(|path| path.ends_with("/finish")),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .filter(|path| *path == "/workstream/recent")
+                .count()
+                >= 2,
+            "{paths:?}"
+        );
+        drop(paths);
+        handle.abort();
+    }
+}
+
 /// Run `ai-memory <args>` under `script` so stdin and stderr are a real
 /// terminal, feed `input`, and return everything the terminal showed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn terminal_run(fixture: &Fixture, server: &str, args: &str, input: &str) -> String {
-    use tokio::io::AsyncWriteExt as _;
+    terminal_run_program(fixture, server, Path::new(BIN), args, input, None).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn terminal_run_program(
+    fixture: &Fixture,
+    server: &str,
+    program: &Path,
+    args: &str,
+    input: &str,
+    ready: Option<&str>,
+) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let runner = fixture.home.join("runner.sh");
     fs::write(&runner, format!("exec \"$JAIL_E2E_BINARY\" {args}\n")).unwrap();
     let mut command = command(fixture, server, &[]);
@@ -727,14 +1033,36 @@ async fn terminal_run(fixture: &Fixture, server: &str, args: &str, input: &str) 
     }
     terminal
         .env("HOME", &fixture.home)
-        .env("JAIL_E2E_BINARY", BIN)
+        .env("JAIL_E2E_BINARY", program)
+        .env("AI_MEMORY_NATIVE_BIN", BIN)
+        .env("AI_MEMORY_RUN_AUTOWIRE", "false")
+        .env("BWRAP_BIN", fixture.bin.join("bwrap"))
         .current_dir(&fixture.repo)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = tokio::process::Command::from(terminal)
+        .kill_on_drop(true)
         .spawn()
         .expect("script provides a pseudo-terminal");
+    let mut prefix = Vec::new();
+    if let Some(ready) = ready {
+        let stdout = child.stdout.as_mut().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut chunk = [0u8; 4096];
+            while !String::from_utf8_lossy(&prefix).contains(ready) {
+                let count = stdout.read(&mut chunk).await.unwrap();
+                assert!(
+                    count > 0,
+                    "terminal exited before picker: {}",
+                    String::from_utf8_lossy(&prefix)
+                );
+                prefix.extend_from_slice(&chunk[..count]);
+            }
+        })
+        .await
+        .expect("picker appeared");
+    }
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.as_bytes()).await.unwrap();
     stdin.flush().await.unwrap();
@@ -745,9 +1073,488 @@ async fn terminal_run(fixture: &Fixture, server: &str, args: &str, input: &str) 
         .await
         .expect("terminal run finished")
         .expect("wait for script");
+    if ready.is_some() {
+        assert!(
+            output.status.success(),
+            "{}{}{}",
+            String::from_utf8_lossy(&prefix),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     format!(
-        "{}{}",
+        "{}{}{}",
+        String::from_utf8_lossy(&prefix),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+fn help_with_maps() -> String {
+    format!("{HELP_2_4_1}{HELP_2_5_0_EXTRA}{HELP_MAPS}")
+}
+
+/// `--jail-map` / `--jail-rw-map` reach ai-jail as `--map` / `--rw-map`
+/// before the `--`, resolved against the checkout, and the summary names them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jail_maps_named_folders_read_only_and_read_write() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let fixture = Fixture::new(&help_with_maps(), true, None);
+    let (server, _requests, handle) = mock_server().await;
+    let tap = fixture.sibling("tap");
+    let output = run(
+        &fixture,
+        &server,
+        &[
+            "run",
+            "--no-autowire",
+            "--jail=none",
+            "--jail-map",
+            "../ai-jail",
+            "--jail-rw-map",
+            tap.to_str().unwrap(),
+            "claude",
+        ],
+    )
+    .await;
+    let text = stderr(&output);
+    assert!(
+        fixture.jail_argv().is_some(),
+        "ai-jail was not exec'd (status {:?}):\n{text}",
+        output.status
+    );
+    assert_eq!(
+        fixture.mounts(),
+        [
+            ("--map".to_owned(), fixture.sibling("ai-jail")),
+            ("--rw-map".to_owned(), tap),
+        ],
+        "{text}"
+    );
+    assert!(text.contains("folders: ai-jail (ro), tap (rw)"), "{text}");
+    assert!(!fixture.claude_ran.exists());
+    handle.abort();
+}
+
+/// Each refusal stops the launch before the sandbox or the harness starts,
+/// and its message says what is wrong and what to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_jail_folders_stop_the_launch_with_a_way_forward() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let (server, _requests, handle) = mock_server().await;
+    let fixture = Fixture::new(&help_with_maps(), true, None);
+    fs::create_dir_all(fixture.home.join(".ssh")).unwrap();
+    for (args, expected) in [
+        (
+            vec![
+                "run",
+                "--no-autowire",
+                "--jail",
+                "--jail-map",
+                "~/.ssh",
+                "claude",
+            ],
+            "cannot mount ~/.ssh in the jail: it would expose",
+        ),
+        (
+            vec![
+                "run",
+                "--no-autowire",
+                "--jail",
+                "--jail-map",
+                "../nope",
+                "claude",
+            ],
+            "cannot mount ../nope in the jail: the folder does not exist",
+        ),
+        (
+            vec![
+                "run",
+                "--no-autowire",
+                "--jail",
+                "--jail-rw-map",
+                ".",
+                "claude",
+            ],
+            "the checkout is already mounted",
+        ),
+        (
+            vec!["run", "--no-autowire", "--jail-map", "../ai-jail", "claude"],
+            "need a jailed run: add --jail, or --yolo and accept the ai-jail offer",
+        ),
+    ] {
+        let output = run(&fixture, &server, &args).await;
+        let text = stderr(&output);
+        assert!(!output.status.success(), "{args:?}: {text}");
+        assert!(text.contains(expected), "{args:?}: {text}");
+        assert!(
+            fixture.jail_argv().is_none(),
+            "{args:?}: the sandbox must not start"
+        );
+        assert!(
+            !fixture.claude_ran.exists(),
+            "{args:?}: the harness must not start"
+        );
+    }
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ai_jail_without_folder_mounts_says_to_update_it() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let fixture = Fixture::new(HELP_2_4_1, true, None);
+    let (server, _requests, handle) = mock_server().await;
+    let output = run(
+        &fixture,
+        &server,
+        &[
+            "run",
+            "--no-autowire",
+            "--jail",
+            "--jail-map",
+            "../ai-jail",
+            "claude",
+        ],
+    )
+    .await;
+    let text = stderr(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("update ai-jail or drop --jail-map"), "{text}");
+    assert!(fixture.jail_argv().is_none());
+    handle.abort();
+}
+
+/// The checklist is remembered per checkout outside the repository: the next
+/// launch shows the earlier answers, Enter keeps them, and the jailed run is
+/// handed the command line that repeats them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_checklist_remembers_answers_and_hands_in_the_next_run_command() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let fixture = Fixture::new(HELP_2_4_1, true, None);
+    let (server, _requests, handle) = mock_server().await;
+    let flipped = visible_capability_rows()[1];
+    let first = terminal_run(
+        &fixture,
+        &server,
+        "run --no-autowire --yolo claude",
+        "y\ny\n2\n\n",
+    )
+    .await;
+    let first_argv = fixture
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail exec'd:\n{first}"));
+    assert!(first_argv.contains(&format!("--{flipped}")), "{first}");
+    assert!(fixture.home.join("data/jail-choices.json").is_file());
+    assert!(
+        !fixture.repo.join(".ai-jail").exists(),
+        "nothing is written into the repository"
+    );
+    assert_eq!(
+        fs::read_to_string(&fixture.next_run).unwrap(),
+        format!("ai-memory run --yolo --no-autowire --jail={flipped} claude")
+    );
+    assert!(
+        first_argv
+            .windows(2)
+            .any(|pair| pair == ["--env", "AI_MEMORY_JAIL_NEXT_RUN"]),
+        "{first_argv:?}"
+    );
+
+    fs::remove_file(&fixture.jail_argv).unwrap();
+    let second = terminal_run(
+        &fixture,
+        &server,
+        "run --no-autowire --yolo claude",
+        "y\ny\n\n",
+    )
+    .await;
+    assert!(second.contains("your choices from"), "{second}");
+    let second_argv = fixture
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail exec'd:\n{second}"));
+    let (first_flags, _) = split_at_separator(&first_argv);
+    let (second_flags, _) = split_at_separator(&second_argv);
+    assert_eq!(
+        toggles(first_flags),
+        toggles(second_flags),
+        "Enter keeps the remembered answers"
+    );
+
+    fs::remove_file(&fixture.jail_argv).unwrap();
+    let reset = terminal_run(
+        &fixture,
+        &server,
+        "run --no-autowire --yolo claude",
+        "y\ny\nreset\n\n",
+    )
+    .await;
+    let reset_argv = fixture
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail exec'd:\n{reset}"));
+    assert!(reset_argv.contains(&format!("--no-{flipped}")), "{reset}");
+    handle.abort();
+}
+
+/// `--help` of an ai-jail that speaks the wrapper contract (3.0.1).
+fn help_with_contract() -> String {
+    format!(
+        "{HELP_2_4_1}{HELP_2_5_0_EXTRA}{HELP_MAPS}\
+    --harness <NAME>               Declare the effective harness explicitly
+    --request-file <PATH>          Load a versioned wrapper request manifest
+    --forward-port <PORT>          Expose the host's 127.0.0.1:PORT on the sandbox's own
+"
+    )
+}
+
+/// `capabilities --json` of ai-jail 3.0.1.
+const CAPABILITIES: &str = r#"{"version":"3.0.1","schema_version":1,
+"flags":["--harness","--request-file","--request","--json"],
+"request_kinds":["private_host","host","env","secret","agent_state","map"],
+"features":{"harness_flag":true,"request_file":true,"status_json":true,
+"secret_private_http":true,"configure_requests":true,"inside_marker":false},
+"exit_codes":{"cancelled":130,"required_grant":3,"blocked":4,"backend_unavailable":5}}"#;
+
+/// `status --json` for a project whose review is done and approves everything.
+const STATUS_REVIEWED: &str = r#"{"version":"3.0.1","schema_version":1,
+"project":{"canonical_path":"/p","profile_present":true},
+"harnesses":[{"name":"claude","onboarding_complete":true}],
+"grants":{"restricted":[],"allowed":[],"open":[]},
+"requests":{"approved":[],"pending":[]},"blockers":[]}"#;
+
+/// `status --json` for a project ai-jail has not reviewed yet.
+const STATUS_FIRST_RUN: &str = r#"{"version":"3.0.1","schema_version":1,
+"project":{"canonical_path":"/p","profile_present":false},
+"harnesses":[{"name":"claude","onboarding_complete":false}],
+"grants":{"restricted":["unrestricted_network"],"allowed":[],"open":[]},
+"requests":{"approved":[],"pending":[]},
+"blockers":[{"code":"onboarding_required","message":"Interactive onboarding is required before launch"}]}"#;
+
+impl Fixture {
+    /// Turn the fake into ai-jail 3.0.1: it answers `capabilities --json` and,
+    /// for `status --json`, prints `status` and records that argv too.
+    fn with_contract(self, status: &str) -> Self {
+        let root = self.repo.parent().unwrap().to_path_buf();
+        let help = root.join("ai-jail-help.txt");
+        fs::write(&help, help_with_contract()).unwrap();
+        let capabilities = root.join("ai-jail-capabilities.json");
+        fs::write(&capabilities, CAPABILITIES).unwrap();
+        let status_file = root.join("ai-jail-status.json");
+        fs::write(&status_file, status).unwrap();
+        write_script(
+            &self.bin.join("ai-jail"),
+            &format!(
+                "if [ \"$1\" = --help ]; then cat '{help}'; exit 0; fi\n\
+                 if [ \"$1\" = --dry-run ]; then exit 0; fi\n\
+                 if [ \"$1\" = capabilities ]; then cat '{caps}'; exit 0; fi\n\
+                 for arg in \"$@\"; do\n\
+                 [ \"$arg\" = -- ] && break\n\
+                 if [ \"$arg\" = status ]; then printf '%s\\n' \"$@\" > '{status_argv}'; cat '{status}'; exit 0; fi\n\
+                 done\n\
+                 printf '%s\\n' \"$@\" > '{argv}'\n\
+                 printf '%s' \"$AI_MEMORY_JAIL_NEXT_RUN\" > '{next}'\n",
+                help = help.display(),
+                caps = capabilities.display(),
+                status_argv = root.join("ai-jail-status-argv.txt").display(),
+                status = status_file.display(),
+                argv = self.jail_argv.display(),
+                next = self.next_run.display(),
+            ),
+        );
+        self
+    }
+
+    fn recorded(&self, name: &str) -> Option<Vec<String>> {
+        fs::read_to_string(self.repo.parent().unwrap().join(name))
+            .ok()
+            .map(|text| text.lines().map(str::to_owned).collect())
+    }
+}
+
+/// With ai-jail 3.0.1 the launch declares the harness and passes what the
+/// session needs as command-line grants, which ai-jail applies without a
+/// prompt: no request file, whose every entry would be its own yes/no. A
+/// loopback server gets only its port forwarded, never the whole network,
+/// and only this harness's own provider key is passed. The read-only status
+/// call previews exactly that launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_jail_3_gets_the_harness_and_grants_without_prompts() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let fixture = Fixture::new("", true, None).with_contract(STATUS_REVIEWED);
+    let (server, requests, handle) = mock_server().await;
+    let port = server.rsplit(':').next().unwrap().to_owned();
+    let mut command = command(
+        &fixture,
+        &server,
+        &["run", "--no-autowire", "claude", "--jail=github"],
+    );
+    command
+        .env("ANTHROPIC_API_KEY", "sk-ant-fixture")
+        .env("OPENAI_API_KEY", "sk-openai-fixture")
+        .env("GEMINI_API_KEY", "gemini-fixture");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+        .await
+        .expect("ai-memory run finished")
+        .expect("spawn ai-memory");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let argv = fixture
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail was never exec'd:\n{}", stderr(&output)));
+    let (flags, wrapped) = split_at_separator(&argv);
+    assert_eq!(
+        flags[..6],
+        [
+            "--harness",
+            "claude",
+            "--forward-port",
+            port.as_str(),
+            "--agent-state",
+            "--no-save-config"
+        ],
+        "a loopback server gets its port forwarded, never the whole network: {flags:?}"
+    );
+    let env: Vec<&str> = flags
+        .windows(2)
+        .filter(|pair| pair[0] == "--env")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert!(env.contains(&"AI_MEMORY_SERVER_URL"), "{env:?}");
+    assert!(env.contains(&"ANTHROPIC_API_KEY"), "{env:?}");
+    for other in ["OPENAI_API_KEY", "GEMINI_API_KEY"] {
+        assert!(!env.contains(&other), "a Claude jail got {other}: {env:?}");
+    }
+    assert_eq!(flags.last().map(String::as_str), Some("--github"));
+    for absent in ["--network", "--request-file", "--request"] {
+        assert!(
+            !flags.iter().any(|flag| flag == absent),
+            "{absent}: {flags:?}"
+        );
+    }
+    assert_wrapped_command(
+        wrapped,
+        &["run", "--no-autowire", "claude", "--jail=github"],
+    );
+    let status = fixture
+        .recorded("ai-jail-status-argv.txt")
+        .expect("status ran");
+    let (status_flags, status_wrapped) = split_at_separator(&status);
+    assert_eq!(status_flags[..status_flags.len() - 2], *flags);
+    assert_eq!(status_flags[status_flags.len() - 2..], ["status", "--json"]);
+    assert_eq!(status_wrapped, wrapped);
+    assert!(
+        !fixture.home.join("data").join("jail-requests").exists(),
+        "no request file is written"
+    );
+    assert!(
+        stderr(&output).contains("ai-jail 3.0.1 reviews the rest of the access for claude"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    handle.abort();
+}
+
+/// A first run with no terminal is not refused by ai-memory: ai-jail runs it
+/// once with restricted defaults plus the command-line grants, which is what
+/// its own guide asks of automation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_run_without_a_terminal_still_launches_with_the_grants() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let fixture = Fixture::new("", true, None).with_contract(STATUS_FIRST_RUN);
+    let (server, _requests, handle) = mock_server().await;
+    let output = run(
+        &fixture,
+        &server,
+        &["run", "--no-autowire", "claude", "--jail"],
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let argv = fixture
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail was never exec'd:\n{}", stderr(&output)));
+    let (flags, _) = split_at_separator(&argv);
+    assert_eq!(flags[..2], ["--harness", "claude"]);
+    handle.abort();
+}
+
+/// A harness ai-jail has no preset for cannot be declared (ai-jail refuses
+/// an unknown `--harness`), so it keeps the flag-based launch, and no status
+/// call is made for a contract it is not using.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_harness_without_an_ai_jail_preset_keeps_the_flag_launch() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let fixture = Fixture::new("", true, None).with_contract(STATUS_REVIEWED);
+    write_script(&fixture.bin.join("copilot"), "exit 0\n");
+    let (server, _requests, handle) = mock_server().await;
+    let output = run(
+        &fixture,
+        &server,
+        &["run", "--no-autowire", "copilot", "--jail"],
+    )
+    .await;
+    let argv = fixture
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail was never exec'd:\n{}", stderr(&output)));
+    let (flags, _) = split_at_separator(&argv);
+    assert!(
+        !flags
+            .iter()
+            .any(|flag| flag == "--harness" || flag == "--request-file"),
+        "{flags:?}"
+    );
+    assert_eq!(
+        flags[..3],
+        ["--network", "--agent-state", "--no-save-config"]
+    );
+    assert!(fixture.recorded("ai-jail-status-argv.txt").is_none());
+    handle.abort();
+}
+
+/// A saved approval that no longer matches the host (here an approved
+/// variable that is not set any more) stops the launch before exec, quoting
+/// ai-jail's reason and the review command, instead of letting ai-jail fail
+/// inside the re-exec with exit 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drifted_ai_jail_access_stops_before_the_launch_with_the_reason() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let status = STATUS_REVIEWED.replace(
+        r#""blockers":[]"#,
+        r#""blockers":[{"code":"missing_approved_env","message":"approved variable OPENAI_API_KEY is not set"}]"#,
+    );
+    assert_ne!(status, STATUS_REVIEWED);
+    let fixture = Fixture::new("", true, None).with_contract(&status);
+    let (server, _requests, handle) = mock_server().await;
+    let output = run(
+        &fixture,
+        &server,
+        &["run", "--no-autowire", "claude", "--jail"],
+    )
+    .await;
+    assert!(!output.status.success());
+    let text = stderr(&output);
+    assert!(
+        text.contains(
+            "no longer matches this machine: approved variable OPENAI_API_KEY is not set"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("ai-jail configure claude"), "{text}");
+    assert!(fixture.jail_argv().is_none(), "nothing was launched");
+    handle.abort();
 }

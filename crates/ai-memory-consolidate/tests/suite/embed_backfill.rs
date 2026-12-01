@@ -63,6 +63,7 @@ impl Fixture {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .expect("write page");
@@ -198,6 +199,7 @@ impl Embedder for ConfigurableEmbedder {
             return Err(ai_memory_llm::LlmError::Provider {
                 status: 500,
                 body: "synthetic configured failure".into(),
+                retry_after: None,
             });
         }
         Ok(vec![0.5_f32; self.dim as usize])

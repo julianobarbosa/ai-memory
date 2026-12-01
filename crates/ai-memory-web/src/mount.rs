@@ -295,6 +295,9 @@ mod web_base_tests {
 /// [`split_web_routers`] below clippy's `too_many_arguments` threshold
 /// without hiding the call shape.
 pub struct WebMountSpec<'a> {
+    /// Mount `/api/v1` even when the browser UI is disabled. The browser UI
+    /// always implies the API for backward compatibility.
+    pub enable_api: bool,
     /// Operator-supplied custom SPA directory (`--web-ui-dir`). `None`
     /// mounts the built-in server-rendered wiki browser instead.
     pub web_ui_dir: Option<&'a Path>,
@@ -311,6 +314,13 @@ pub struct WebMountSpec<'a> {
     /// A trusted identity proxy is configured; the root-only pending-writes
     /// page needs it to decide whether operators are told apart.
     pub trusted_proxy_identity: bool,
+    /// The server's configured embedder and reranker, so project search in
+    /// `/web` and `/api/v1` ranks like `memory_query`.
+    pub recall: crate::Recall,
+    /// Safe configuration switches read once by the host.
+    pub runtime: Option<crate::features::RuntimeFeatures>,
+    /// Process-side sources for the root-only health page.
+    pub health: Option<Arc<crate::health::HealthSources>>,
 }
 
 /// Public SPA vs dual-auth wiki/API split.
@@ -325,9 +335,52 @@ pub struct SplitWebRouters {
     /// Builtin login / change-password redirect targets. `None` when web is
     /// disabled or a custom SPA is mounted (no builtin auth pages).
     pub html_auth: Option<Arc<crate::HtmlAuthRedirectConfig>>,
+    /// The operator's `/api/v1` CORS policy, `None` without configured
+    /// origins. Not applied to [`Self::protected`]: the host layers it with
+    /// [`api_cors_mw`] *outside* its auth middleware, because a browser sends
+    /// a CORS preflight without credentials and an auth layer in front of the
+    /// policy would refuse every one of them.
+    pub api_cors: Option<ApiCors>,
+}
+
+/// The `/api/v1` CORS policy, carried by [`SplitWebRouters::api_cors`].
+#[derive(Clone, Debug)]
+pub struct ApiCors(CorsLayer);
+
+/// Apply the [`ApiCors`] policy to `/api/v1` requests only (CORS stays off
+/// `/web`, `/mcp`, `/hook` and `/admin`). Layer it outside the auth
+/// middleware on [`SplitWebRouters::protected`]: the preflight is answered
+/// here, and the API's own 401/403 then carry the CORS headers a calling page
+/// needs to read them. Every non-preflight request still goes through auth.
+pub async fn api_cors_mw(State(cors): State<ApiCors>, req: Request<Body>, next: Next) -> Response {
+    use tower::{Layer, ServiceExt};
+    if !crate::html_auth::is_api_v1_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+    match cors.0.layer(next).oneshot(req).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
+}
+
+/// Refuse to be framed by any page. With auth off, a page inside an iframe
+/// makes same-origin requests the cross-origin guard rightly allows, so a
+/// foreign site could frame `/web/pending` and trick a click on Approve or
+/// Reject. Set only when a handler has not chosen its own value.
+async fn deny_framing(mut response: axum::response::Response) -> axum::response::Response {
+    use axum::http::{HeaderValue, header};
+    let headers = response.headers_mut();
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
+    response
 }
 
 /// Split the web surfaces so the host can attach different auth layers.
+/// Every web surface refuses framing (see [`deny_framing`]).
 ///
 /// # Errors
 /// Custom SPA `index.html` cannot be read.
@@ -337,15 +390,64 @@ pub fn split_web_routers(
     wiki: Wiki,
     spec: WebMountSpec<'_>,
 ) -> Result<SplitWebRouters> {
-    if !enable_web {
+    split_web_routers_with_metrics(enable_web, reader, wiki, None, spec)
+}
+
+/// Metric-aware variant of [`split_web_routers`]. The optional input keeps
+/// the web crate embeddable without coupling custom frontends to hook state.
+pub fn split_web_routers_with_metrics(
+    enable_web: bool,
+    reader: ReaderPool,
+    wiki: Wiki,
+    ingest_metrics: Option<Arc<ai_memory_core::IngestMetrics>>,
+    spec: WebMountSpec<'_>,
+) -> Result<SplitWebRouters> {
+    let split = split_web_routers_unframed(enable_web, reader, wiki, ingest_metrics, spec)?;
+    let layer = || axum::middleware::map_response(deny_framing);
+    Ok(SplitWebRouters {
+        public: split.public.layer(layer()),
+        protected: split.protected.layer(layer()),
+        html_auth: split.html_auth,
+        api_cors: split.api_cors,
+    })
+}
+
+fn split_web_routers_unframed(
+    enable_web: bool,
+    reader: ReaderPool,
+    wiki: Wiki,
+    ingest_metrics: Option<Arc<ai_memory_core::IngestMetrics>>,
+    spec: WebMountSpec<'_>,
+) -> Result<SplitWebRouters> {
+    if !enable_web && !spec.enable_api {
         return Ok(SplitWebRouters {
             public: axum::Router::new(),
             protected: axum::Router::new(),
             html_auth: None,
+            api_cors: None,
         });
     }
-    let api = build_api_router(&reader, &wiki, spec.cors_origins);
-    let protected_api = axum::Router::new().nest("/api/v1", api);
+    let mut state = crate::WebState::new(reader, wiki)
+        .with_trusted_proxy_identity(spec.trusted_proxy_identity)
+        .with_recall(spec.recall)
+        .with_runtime(spec.runtime);
+    if let Some(health) = spec.health {
+        state = state.with_health(health);
+    }
+    if let Some(metrics) = ingest_metrics {
+        state = state.with_ingest_metrics(metrics);
+    }
+    let api_cors = api_cors_policy(spec.cors_origins);
+    let protected_api =
+        axum::Router::new().nest("/api/v1", crate::routes::build_api(Arc::new(state.clone())));
+    if !enable_web {
+        return Ok(SplitWebRouters {
+            public: axum::Router::new(),
+            protected: protected_api,
+            html_auth: None,
+            api_cors,
+        });
+    }
     let slug = normalize_prefix(spec.web_slug);
     let mount = if slug.is_empty() { "/" } else { slug.as_str() };
     if let Some(dir) = spec.web_ui_dir {
@@ -361,6 +463,7 @@ pub fn split_web_routers(
             public,
             protected: protected_api,
             html_auth: None,
+            api_cors,
         });
     }
     let auth_cfg = Arc::new(crate::HtmlAuthRedirectConfig::from_mount(
@@ -380,21 +483,16 @@ pub fn split_web_routers(
             spec.base_path,
             mount,
         ),
-        protected: mount_builtin_browser(
-            protected_api,
-            crate::WebState::new(reader, wiki)
-                .with_trusted_proxy_identity(spec.trusted_proxy_identity),
-            &slug,
-            mount,
-            browser_inject,
-        ),
+        protected: mount_builtin_browser(protected_api, state, &slug, mount, browser_inject),
         html_auth: Some(auth_cfg),
+        api_cors,
     })
 }
 
 /// Test-only composition helper. Production must attach distinct auth
 /// middleware to [`SplitWebRouters::public`] and
-/// [`SplitWebRouters::protected`] before merging them.
+/// [`SplitWebRouters::protected`] before merging them, and layer
+/// [`SplitWebRouters::api_cors`] outside that auth.
 #[cfg(test)]
 fn mount_web_router(
     router: axum::Router,
@@ -404,17 +502,21 @@ fn mount_web_router(
     spec: WebMountSpec<'_>,
 ) -> Result<axum::Router> {
     let split = split_web_routers(enable_web, reader, wiki, spec)?;
-    Ok(router.merge(split.protected).merge(split.public))
+    let protected = match split.api_cors {
+        Some(cors) => split
+            .protected
+            .layer(axum::middleware::from_fn_with_state(cors, api_cors_mw)),
+        None => split.protected,
+    };
+    Ok(router.merge(protected).merge(split.public))
 }
 
-/// Build the `/api/v1` router and apply the per-origin CORS layer if
-/// the operator configured any. The layer is scoped to this router only
-/// (CORS_NOT_APPLIED_TO_OTHER_ROUTES invariant — `/mcp`, `/hook`,
-/// `/admin`, and `/web` must remain CORS-free).
-fn build_api_router(reader: &ReaderPool, wiki: &Wiki, cors_origins: &[String]) -> axum::Router {
-    let api = crate::api_router(reader.clone(), wiki.clone());
+/// Build the operator's `/api/v1` CORS policy, if they configured origins.
+/// [`api_cors_mw`] scopes it to that prefix (CORS_NOT_APPLIED_TO_OTHER_ROUTES
+/// invariant — `/mcp`, `/hook`, `/admin`, and `/web` must remain CORS-free).
+fn api_cors_policy(cors_origins: &[String]) -> Option<ApiCors> {
     if cors_origins.is_empty() {
-        return api;
+        return None;
     }
     // Origins were already validated before binding, so parsing here
     // is expected to succeed; `.expect` surfaces a logic bug if it does not.
@@ -428,12 +530,14 @@ fn build_api_router(reader: &ReaderPool, wiki: &Wiki, cors_origins: &[String]) -
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
+            header::IF_NONE_MATCH,
             HeaderName::from_static("x-csrf-token"),
         ])
+        .expose_headers([header::ETAG])
         .allow_credentials(true)
         .max_age(Duration::from_secs(600));
-    info!(origins = ?cors_origins, "CORS layer attached to /api/v1");
-    api.layer(cors)
+    info!(origins = ?cors_origins, "CORS policy configured for /api/v1");
+    Some(ApiCors(cors))
 }
 
 /// Mount the operator's custom SPA from `--web-ui-dir`. Reads
@@ -673,12 +777,16 @@ mod tests {
             store.reader.clone(),
             wiki,
             WebMountSpec {
+                enable_api: false,
                 web_ui_dir: None,
                 cors_origins: &[],
                 web_slug,
                 base_href: &base_href,
                 base_path: &base,
                 trusted_proxy_identity: false,
+                recall: crate::Recall::default(),
+                runtime: None,
+                health: None,
             },
         )
         .unwrap();
@@ -797,6 +905,17 @@ mod tests {
             "dismissal key must be migration-stamped"
         );
         assert!(body.contains("Unpack the archive"));
+        // Keyboard contract for the aria-modal dialog.
+        assert!(
+            body.contains(r#"id="okf-dialog-close" type="button""#),
+            "close button must not default to submit"
+        );
+        assert!(body.contains("\"Escape\"") && body.contains("keydown"));
+        assert!(body.contains("closeBtn.focus()"), "dialog must take focus");
+        assert!(
+            body.contains("!e.shiftKey && active === closeBtn"),
+            "Tab from the last control must wrap to the first"
+        );
 
         // Archive deleted → dialog still explains, recovery falls back
         // to the git checkpoint; the inline banner is gone.
@@ -1074,12 +1193,16 @@ mod tests {
             store.reader.clone(),
             wiki,
             WebMountSpec {
+                enable_api: false,
                 web_ui_dir: Some(ui.path()),
                 cors_origins: &[],
                 web_slug: "/web",
                 base_href: &base_href,
                 base_path: &base,
                 trusted_proxy_identity: false,
+                recall: crate::Recall::default(),
+                runtime: None,
+                health: None,
             },
         )
         .unwrap();
@@ -1151,12 +1274,16 @@ mod tests {
             store.reader.clone(),
             wiki,
             WebMountSpec {
+                enable_api: false,
                 web_ui_dir: Some(ui.path()),
                 cors_origins: &[],
                 web_slug: "/web",
                 base_href: &base_href,
                 base_path: "",
                 trusted_proxy_identity: false,
+                recall: crate::Recall::default(),
+                runtime: None,
+                health: None,
             },
         )
         .unwrap();
@@ -1173,6 +1300,119 @@ mod tests {
             html.contains(r#"<base href="/web/"><title>spa</title>"#),
             "the base href belongs in the head: {html}"
         );
+    }
+
+    /// Every web surface refuses framing: the built-in pages (the pending
+    /// writes page among them), the login page, and the API. A foreign site
+    /// that frames `/web/pending` on an auth-off server could otherwise trick
+    /// a click on Approve or Reject (GHSA-6mc4-46pr-w82w).
+    #[tokio::test]
+    async fn web_surfaces_refuse_to_be_framed() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        // A page version and a session, so the history and timeline routes
+        // answer 200 rather than an error page.
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .upsert_page(ai_memory_core::NewPage {
+                workspace_id: ws,
+                project_id: proj,
+                path: ai_memory_core::PagePath::new("notes/a.md").unwrap(),
+                title: "A".into(),
+                body: "a".into(),
+                tier: ai_memory_core::Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: Vec::new(),
+                author_id: None,
+                expires_at: None,
+                entities: Vec::new(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+        let session = ai_memory_core::SessionId::new();
+        store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: session,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: ai_memory_core::AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let base_href = web_base_href("", "/web");
+        let router = mount_web_router(
+            axum::Router::new(),
+            true,
+            store.reader.clone(),
+            wiki,
+            WebMountSpec {
+                enable_api: true,
+                web_ui_dir: None,
+                cors_origins: &[],
+                web_slug: "/web",
+                base_href: &base_href,
+                base_path: "",
+                trusted_proxy_identity: false,
+                recall: crate::Recall::default(),
+                runtime: None,
+                health: None,
+            },
+        )
+        .unwrap();
+        let session_uri = format!("/web/w/default/scratch/s/{session}");
+        for uri in [
+            "/web",
+            "/web/graph",
+            "/web/w/default/scratch/graph",
+            "/web/pending",
+            "/web/login",
+            "/api/v1/projects",
+            "/web/w/default/scratch/h/notes/a.md",
+            session_uri.as_str(),
+            "/api/v1/workspaces/default/projects/scratch/history/notes/a.md",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            if uri.contains("/h/") || uri.contains("/s/") || uri.contains("/history/") {
+                assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            }
+            let headers = resp.headers();
+            assert_eq!(
+                headers.get("x-frame-options").map(|v| v.to_str().unwrap()),
+                Some("DENY"),
+                "{uri} ({})",
+                resp.status()
+            );
+            assert_eq!(
+                headers
+                    .get("content-security-policy")
+                    .map(|v| v.to_str().unwrap()),
+                Some("frame-ancestors 'none'"),
+                "{uri}"
+            );
+        }
     }
 
     /// Regression for the prod 404: with `base_path=""` (host root) the custom
@@ -1200,12 +1440,16 @@ mod tests {
             store.reader.clone(),
             wiki,
             WebMountSpec {
+                enable_api: false,
                 web_ui_dir: Some(ui.path()),
                 cors_origins: &[],
                 web_slug: "/web",
                 base_href: &base_href,
                 base_path: "",
                 trusted_proxy_identity: false,
+                recall: crate::Recall::default(),
+                runtime: None,
+                health: None,
             },
         )
         .unwrap();
@@ -1259,12 +1503,16 @@ mod tests {
             store.reader.clone(),
             wiki,
             WebMountSpec {
+                enable_api: false,
                 web_ui_dir: Some(ui.path()),
                 cors_origins: &[],
                 web_slug: "/",
                 base_href: &base_href,
                 base_path: &base,
                 trusted_proxy_identity: false,
+                recall: crate::Recall::default(),
+                runtime: None,
+                health: None,
             },
         )
         .unwrap();
@@ -1347,12 +1595,16 @@ mod tests {
             store.reader.clone(),
             wiki,
             WebMountSpec {
+                enable_api: false,
                 web_ui_dir: None,
                 cors_origins: &cors_origins,
                 web_slug: "/web",
                 base_href: "/web/",
                 base_path: "",
                 trusted_proxy_identity: false,
+                recall: crate::Recall::default(),
+                runtime: None,
+                health: None,
             },
         )
         .unwrap();
@@ -1403,12 +1655,16 @@ mod tests {
             store.reader.clone(),
             wiki,
             WebMountSpec {
+                enable_api: false,
                 web_ui_dir: None,
                 cors_origins: &cors_origins,
                 web_slug: "/web",
                 base_href: "/web/",
                 base_path: "",
                 trusted_proxy_identity: false,
+                recall: crate::Recall::default(),
+                runtime: None,
+                health: None,
             },
         )
         .unwrap();
@@ -1448,12 +1704,16 @@ mod tests {
             store.reader.clone(),
             wiki,
             WebMountSpec {
+                enable_api: false,
                 web_ui_dir: None,
                 cors_origins: &cors_origins,
                 web_slug: "/web",
                 base_href: "/web/",
                 base_path: "",
                 trusted_proxy_identity: false,
+                recall: crate::Recall::default(),
+                runtime: None,
+                health: None,
             },
         )
         .unwrap();

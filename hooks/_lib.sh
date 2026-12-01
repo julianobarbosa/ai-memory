@@ -61,11 +61,18 @@ ai_memory_find_marker() {
 # tables). Returns the first match or nothing. Ignores comments and
 # blank lines by construction (the regex only matches the `key = "..."`
 # shape).
+ai_memory_strip_utf8_bom() {
+    # Byte spelling keeps this portable across GNU/BSD sed and the awk images
+    # used in CI; LC_ALL=C makes the three bytes ordinary pattern characters.
+    LC_ALL=C sed "1s/^$(printf '\357\273\277')//"
+}
+
 ai_memory_parse_toml_key() {
     file="$1"; key="$2"
     [ -f "$file" ] || return 0
-    sed -n -E "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" \
-        "$file" | head -n 1
+    ai_memory_strip_utf8_bom <"$file" \
+        | sed -n -E "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" \
+        | head -n 1
 }
 
 # Like ai_memory_parse_toml_key but also accepts a BARE value
@@ -76,25 +83,81 @@ ai_memory_parse_toml_key() {
 ai_memory_parse_toml_flag() {
     file="$1"; key="$2"
     [ -f "$file" ] || return 0
-    sed -n -E "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"?([^\"#]*)\"?.*/\1/p" \
-        "$file" | head -n 1 | sed 's/[[:space:]]*$//'
+    ai_memory_strip_utf8_bom <"$file" \
+        | sed -n -E "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"?([^\"#]*)\"?.*/\1/p" \
+        | head -n 1 | sed 's/[[:space:]]*$//'
+}
+
+# Section-scoped counterpart for the same-named [handoff] and [recovery]
+# delivery keys. The exclusion mode preserves legacy handoff parsing elsewhere.
+ai_memory_parse_toml_scoped_flag() {
+    file="$1"; section="$2"; key="$3"; exclude="$4"
+    [ -f "$file" ] || return 0
+    ai_memory_strip_utf8_bom <"$file" | LC_ALL=C awk \
+        -v section="$section" -v key="$key" -v exclude="$exclude" '
+        function trim(value) {
+            gsub(/^[ \t\r]+|[ \t\r]+$/, "", value)
+            return value
+        }
+        {
+            header = $0
+            sub(/#.*/, "", header)
+            header = trim(header)
+            if (header ~ /^\[.*\]$/) {
+                in_section = trim(substr(header, 2, length(header) - 2)) == section
+                next
+            }
+            if ((exclude == "1" && in_section) || (exclude != "1" && !in_section)) next
+            pattern = "^[ \t]*" key "[ \t]*="
+            if ($0 !~ pattern) next
+            value = $0
+            sub(pattern, "", value)
+            sub(/#.*/, "", value)
+            value = trim(value)
+            gsub(/^"|"$/, "", value)
+            if (value != "") {
+                print value
+                exit
+            }
+        }'
+}
+
+ai_memory_parse_toml_section_flag() {
+    ai_memory_parse_toml_scoped_flag "$1" "$2" "$3" 0
+}
+
+ai_memory_parse_toml_flag_outside_section() {
+    ai_memory_parse_toml_scoped_flag "$1" "$2" "$3" 1
+}
+
+# A resolved marker's `[profile]` flag as the explicit value the hook sends:
+# 0 for a falsy value (0/false/no/off, any case), 1 for anything else, an
+# absent key included. Parity with `profile_flag_value` in hook_capture.rs.
+ai_memory_profile_flag() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        0 | false | no | off) printf '0' ;;
+        *) printf '1' ;;
+    esac
 }
 
 # Whether "$1" (a marker file) declares anything beyond a `[capture]`
 # section: any root-level scope key (workspace/project/project_strategy), or
 # any of the other settings ai_memory_marker_qs / ai_memory_briefing_qs
-# forward (drop_subagent_captures, default_global, [briefing] keys). Mirrors
+# forward (drop_subagent_captures, default_global, [briefing], [profile],
+# [handoff] and [messaging] keys). Mirrors
 # `declares_more_than_capture` in marker.rs. A marker with any of these is a
 # resolution boundary; only a marker whose only content is `[capture]` (e.g.
 # ignore_paths) is scope/settings-transparent (#668).
 ai_memory_marker_declares_settings() {
     file="$1"
     [ -f "$file" ] || return 1
-    for key in workspace project project_strategy drop_subagent_captures identity; do
+    for key in workspace project project_strategy drop_subagent_captures identity identity_style; do
         [ -n "$(ai_memory_parse_toml_key "$file" "$key")" ] && return 0
     done
+    ai_memory_strip_utf8_bom <"$file" \
+        | LC_ALL=C grep -Eq '^[[:space:]]*aliases[[:space:]]*=' && return 0
     ai_memory_marker_declares_server "$file" && return 0
-    for key in default_global inject_on_session_start max_chars; do
+    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt; do
         [ -n "$(ai_memory_parse_toml_flag "$file" "$key")" ] && return 0
     done
     return 1
@@ -181,9 +244,15 @@ ai_memory_find_settings_marker() {
         esac
     fi
     while [ -n "$dir" ] && [ "$dir" != "/" ]; do
-        if [ -f "$dir/.ai-memory.toml" ] && ai_memory_marker_declares_settings "$dir/.ai-memory.toml"; then
-            printf '%s\n' "$dir/.ai-memory.toml"
-            return 0
+        if [ -f "$dir/.ai-memory.toml" ]; then
+            if [ -n "$_amhome" ] && [ "$dir" = "$_amhome" ]; then
+                printf '%s\n' "$dir/.ai-memory.toml"
+                return 0
+            fi
+            if ai_memory_marker_declares_settings "$dir/.ai-memory.toml"; then
+                printf '%s\n' "$dir/.ai-memory.toml"
+                return 0
+            fi
         fi
         if [ -n "$boundary" ] && [ "$dir" = "$boundary" ]; then
             return 0
@@ -220,6 +289,22 @@ ai_memory_after_key() {
 
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
+    # Cursor stamps `cursor_version` on every hook payload (including when
+    # running `~/.claude/settings.json` hooks). Its tool events send a
+    # per-command `cwd` alongside `workspace_roots`, so prefer
+    # `workspace_roots[0]` over `cwd` for Cursor payloads and fall back to
+    # `cwd` only when `workspace_roots` is missing or empty (#2546).
+    if ai_memory_payload_has_top_level_key "$payload" "cursor_version"; then
+        if rest=$(printf '%s' "$payload" | ai_memory_after_key workspace_roots); then
+            raw=$(printf '%s' "$rest" \
+                | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
+                | head -n 1)
+            if [ -n "$raw" ]; then
+                ai_memory_json_unescape_path "$raw"
+                return 0
+            fi
+        fi
+    fi
     if rest=$(printf '%s' "$payload" | ai_memory_after_key cwd); then
         raw=$(printf '%s' "$rest" \
             | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
@@ -230,9 +315,8 @@ ai_memory_extract_cwd() {
         fi
     fi
     # Antigravity CLI sends `workspacePaths`, Cursor `workspace_roots`.
-    # Cursor never sends a usable `cwd`: `sessionStart` / `sessionEnd` omit it
-    # and its tool events send `cwd: ""`, so an empty match above must fall
-    # through to here rather than returning the empty string.
+    # Older Cursor payloads omit `cwd` on `sessionStart` / `sessionEnd` and
+    # send `cwd: ""` on tool events, so an empty match above falls through.
     for key in workspacePaths workspace_roots; do
         rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
         raw=$(printf '%s' "$rest" \
@@ -245,19 +329,110 @@ ai_memory_extract_cwd() {
     done
 }
 
+# True when the payload carries a non-whitespace string at the top level
+# for any space-separated key in "$2". Shared by subagent detection and
+# native session ID detection so quoted or nested tool output keys never
+# falsely trigger either check, and skipping non-matching values stays O(N).
+ai_memory_payload_has_top_level_key() {
+    _am_keys="$2"
+    _am_extract="${3:-}"
+    printf '%s' "$1" | LC_ALL=C awk -v keylist="$_am_keys" -v extract="$_am_extract" '
+        BEGIN {
+            nkeys = split(keylist, names, " ")
+            for (n = 1; n <= nkeys; n++) marker[names[n]] = n
+        }
+        { buf = buf $0 "\n" }
+        END {
+            len = length(buf)
+            depth = 0
+            want = "key"
+            key = ""
+            for (i = 1; i <= len; i++) {
+                c = substr(buf, i, 1)
+                if (c == "{" || c == "[") { depth++; if (depth == 1) want = "key"; continue }
+                if (c == "}" || c == "]") { depth--; continue }
+                if (c == ",") { if (depth == 1) want = "key"; continue }
+                if (c != "\"") continue
+                cap = (depth == 1 && (want == "key" || (key in marker)))
+                tok = ""
+                for (i++; i <= len; i++) {
+                    c = substr(buf, i, 1)
+                    if (c == "\\") {
+                        if (cap) {
+                            nc = substr(buf, i + 1, 1)
+                            if (nc == "t") tok = tok "\t"
+                            else if (nc == "n") tok = tok "\n"
+                            else if (nc == "r") tok = tok "\r"
+                            else tok = tok substr(buf, i, 2)
+                        }
+                        i++
+                        continue
+                    }
+                    if (c == "\"") break
+                    if (cap) tok = tok c
+                }
+                if (depth != 1) continue
+                if (want == "key") { key = tok; want = "value"; continue }
+                if (key in marker) {
+                    gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", tok)
+                    if (tok != "") {
+                        if (!extract) exit 0
+                        idx = marker[key]
+                        if (!(idx in found)) found[idx] = tok
+                        if (idx == 1) { print found[1]; exit 0 }
+                    }
+                }
+                want = "key"
+            }
+            if (extract) {
+                for (n = 1; n <= nkeys; n++) {
+                    if (n in found) { print found[n]; exit 0 }
+                }
+            }
+            exit 1
+        }'
+}
+
 # Extract a harness-native session id from the common hook payload spellings.
 # Like the cwd fallback above this intentionally handles top-level JSON strings
 # only; native `ai-memory hook` uses a real JSON parser.
 ai_memory_extract_session_id() {
     payload="${1:-$(cat)}"
-    for key in session_id sessionId sessionID session conversationId; do
+    for key in session_id sessionId sessionID session conversationId taskId; do
         if rest=$(printf '%s' "$payload" | ai_memory_after_key "$key"); then
-            printf '%s' "$rest" \
+            _am_val=$(printf '%s' "$rest" \
                 | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
-                | head -n 1
-            return 0
+                | head -n 1)
+            if [ -n "$(printf '%s' "$_am_val" | tr -d '[:space:]')" ]; then
+                printf '%s\n' "$_am_val"
+                return 0
+            fi
         fi
     done
+}
+
+# True when the payload carries a native non-whitespace session id at the top
+# level (parity with `payload_has_session_id` in `commands/hook.rs`).
+ai_memory_payload_has_session_id() {
+    ai_memory_payload_has_top_level_key "${1:-$(cat)}" \
+        "session_id sessionId sessionID session conversationId taskId"
+}
+
+ai_memory_payload_session_id() {
+    ai_memory_payload_has_top_level_key "${1:-$(cat)}" \
+        "session_id sessionId sessionID session conversationId taskId" 1
+}
+
+# True when the payload claims to be a subagent/child session: a known marker
+# key at the TOP LEVEL holding a non-empty string. Parity with the native
+# router (`commands/hook.rs::payload_is_subagent`) and the PowerShell
+# `Test-AiMemorySubagentPayload`, both of which read keyed values. The depth
+# walk is what makes it a payload check rather than a text search: tool input
+# and tool output routinely quote these key names (reading a source file that
+# names them is enough), and a session must not lose its handoff over that.
+ai_memory_payload_is_subagent() {
+    ai_memory_payload_has_top_level_key "${1:-$(cat)}" \
+        "subagentType subagent_type agent_type agent_id parentSessionId"
 }
 
 # Antigravity's PreInvocation hook fires before every model call. Only the
@@ -273,9 +448,22 @@ ai_memory_antigravity_is_initial_invocation() {
     [ "$value" = "0" ]
 }
 
+# Invocation-scoped context: the managed run, and the per-execution
+# `AI_MEMORY_AUTO_HANDOFF=off` opt-out of the automatic handoff (#1951), which
+# is forwarded only for an explicit falsy value, as the native hook does.
 ai_memory_managed_qs() {
-    [ -n "${AI_MEMORY_RUN_ID:-}" ] || return 0
-    printf '&managed_run=%s' "$(ai_memory_url_encode "$AI_MEMORY_RUN_ID")"
+    if [ -n "${AI_MEMORY_RUN_ID:-}" ]; then
+        printf '&managed_run=%s' "$(ai_memory_url_encode "$AI_MEMORY_RUN_ID")"
+    fi
+    # How a launcher started this session (#2180): forwarded only for the
+    # recognised `automation` token, so the server can stamp the session and
+    # the profile harvester can skip its prompts.
+    if [ "$(printf '%s' "${AI_MEMORY_SESSION_ORIGIN:-}" | tr -d '[:space:]')" = "automation" ]; then
+        printf '&session_origin=automation'
+    fi
+    case "$(printf '%s' "${AI_MEMORY_AUTO_HANDOFF:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
+        0|false|no|off) printf '&auto_handoff=0' ;;
+    esac
 }
 
 # Resolve cwd for agents whose native hook payload omits it. Payload wins,
@@ -409,30 +597,226 @@ ai_memory_normalize_remote() {
     case "$_ai_rn_id" in */*) printf '%s' "$_ai_rn_id" ;; esac
 }
 
+# Print the Phase-5 style sent with every valid git-remote identity. Explicit
+# marker/home-route values win; omission or invalid input sends `path`. Servers
+# keep a truly omitted field as legacy `host_path` for old-client compatibility.
+ai_memory_identity_style_qs() {
+    _ai_is_value=$(printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case "$_ai_is_value" in
+        host_path) printf '&identity_style=host_path' ;;
+        *) printf '&identity_style=path' ;;
+    esac
+    return 0
+}
+
+ai_memory_home_route() {
+    _ai_hr_file="$1"; _ai_hr_cwd="$2"; _ai_hr_identity="$3"
+    [ -f "$_ai_hr_file" ] || return 0
+    [ "$(wc -c <"$_ai_hr_file")" -le 65536 ] || { printf 'invalid'; return 0; }
+    # Through the environment, not `-v`: awk reads escape sequences in a `-v`
+    # value, so a Windows cwd's backslashes never reached `cleanpath`.
+    _AI_HR_CWD="$_ai_hr_cwd" _AI_HR_HOME="$_amhome" _AI_HR_IDENTITY="$_ai_hr_identity" \
+        LC_ALL=C awk '
+        function invalid() { bad = 1 }
+        function cleanpath(value,    n, raw, out, i, root, home_relative, rel_depth, j) {
+            gsub(/\\/, "/", value)
+            home_relative = substr(value,1,2) == "~/"
+            if (home_relative) {
+                raw = substr(value,3); n = split(raw,relative_parts,"/"); rel_depth = 0
+                for (j=1; j<=n; j++) if (relative_parts[j] != "" && relative_parts[j] != ".") {
+                    if (relative_parts[j] == "..") { if (!rel_depth) return ""; rel_depth-- }
+                    else rel_depth++
+                }
+                value = home "/" raw
+            }
+            if (substr(value,1,2) == "//") {
+                raw = substr(value,3); n = split(raw,a,"/")
+                if (n < 2 || a[1] == "" || a[2] == "") return ""
+                root = "unc:" tolower(a[1]) "/" tolower(a[2]); i = 3
+            } else if (value ~ /^[A-Za-z]:\//) {
+                root = "drive:" tolower(substr(value,1,1)); raw = substr(value,4); n = split(raw,a,"/"); i = 1
+            } else if (substr(value,1,1) == "/") {
+                root = "posix"; raw = substr(value,2); n = split(raw,a,"/"); i = 1
+            } else return ""
+            depth = 0; delete stack
+            for (; i <= n; i++) if (a[i] != "" && a[i] != ".") { if (a[i] == "..") { if (depth) depth-- } else stack[++depth] = a[i] }
+            out = root
+            for (i=1; i<=depth; i++) out = out "/" (root == "posix" ? stack[i] : tolower(stack[i]))
+            return out
+        }
+        function aliases_valid(value,    body,n,i,item) {
+            if (length(value) > 512 || value ~ /\\/ || value !~ /^\[[^]]*\][[:space:]]*$/) return 0
+            body=value; sub(/^\[/,"",body); sub(/\][[:space:]]*$/,"",body)
+            if (body ~ /^[[:space:]]*$/) return 1
+            if (body ~ /,[[:space:]]*$/) return 0
+            n=split(body,items,","); if (n > 16) return 0
+            for (i=1;i<=n;i++) {
+                item=items[i]
+                if (item !~ /^[[:space:]]*"[A-Za-z0-9][A-Za-z0-9._-]*"[[:space:]]*$/) return 0
+                sub(/^[[:space:]]*"/,"",item); sub(/"[[:space:]]*$/,"",item)
+                if (length(item) > 128) return 0
+            }
+            return 1
+        }
+        function finish(    normalized,n) {
+            if (!kind) return
+            count++
+            if (count > 64 || length(selector) > 512 || raw_seen[selector]++) invalid()
+            if (!route_workspace || !route_project || length(route_workspace) > 512 || length(route_project) > 512 || route_workspace !~ /^[a-z0-9][a-z0-9._-]*$/ || route_project !~ /^[a-z0-9][a-z0-9._-]*$/) invalid()
+            if (route_identity_style && route_identity_style != "path" && route_identity_style != "host_path") invalid()
+            if (route_aliases && !aliases_valid(route_aliases)) invalid()
+            if (kind == "identity") {
+                host=selector; sub(/\/.*/,"",host)
+                if (selector != tolower(selector) || selector !~ /^[a-z0-9.-]+(\/[a-z0-9._-]+)+$/ || host ~ /^\./ || host ~ /\.$/ || identity_seen[selector]++) invalid()
+                if (selector == identity) { identity_found = 1; identity_ws = route_workspace; identity_pr = route_project; identity_style = route_identity_style; identity_aliases = route_aliases }
+            } else {
+                normalized = cleanpath(selector)
+                if (!normalized || normalized == "posix" || normalized ~ /^drive:[^\/]+$/ || normalized ~ /^unc:[^\/]+\/[^\/]+$/ || path_seen[normalized]++) invalid()
+                target = cleanpath(cwd)
+                if (normalized == target || index(target, normalized "/") == 1) {
+                    n = split(normalized, parts, "/")
+                    if (n > best_depth) { best_depth=n; best_ws=route_workspace; best_pr=route_project; best_style=route_identity_style; best_aliases=route_aliases; tie=0 }
+                    else if (n == best_depth) tie=1
+                }
+            }
+            kind=""; selector=""; route_workspace=""; route_project=""; route_identity_style=""; route_aliases=""; delete field_seen
+        }
+        BEGIN {
+            count=0; bad=0; best_depth=0; tie=0
+            cwd=ENVIRON["_AI_HR_CWD"]; home=ENVIRON["_AI_HR_HOME"]; identity=ENVIRON["_AI_HR_IDENTITY"]
+        }
+        {
+            line=$0; sub(/\r$/, "", line)
+            if (match(line, /^[[:space:]]*\[routes\.(identity|path)\."[^"\\]+"\][[:space:]]*$/)) {
+                saw_route=1; finish(); header=line; sub(/^[[:space:]]*\[routes\./,"",header); kind=substr(header,1,index(header,".")-1); selector=header; sub(/^[^.]+\."/,"",selector); sub(/"\][[:space:]]*$/,"",selector); next
+            }
+            if (line ~ /^[[:space:]]*\[routes/ || line ~ /^[[:space:]]*routes[[:space:]]*=/ || line ~ /^[[:space:]]*routes\./ || line ~ /^[[:space:]]*route_[A-Za-z0-9_]+[[:space:]]*=/) {
+                saw_route=1
+                if (!kind || line ~ /^[[:space:]]*\[/) { finish(); invalid(); next }
+                key=line; sub(/^[[:space:]]*/,"",key); sub(/[[:space:]]*=.*/,"",key)
+                if (field_seen[key]++) { invalid(); next }
+                value=line; sub(/^[^=]*=[[:space:]]*/,"",value)
+                if (key == "route_aliases") { if (!aliases_valid(value)) invalid(); route_aliases=value }
+                else {
+                    if (length(value) > 514 || value ~ /\\/ || value !~ /^"[^"]+"[[:space:]]*$/) { invalid(); next }
+                    sub(/^"/,"",value); sub(/"[[:space:]]*$/,"",value)
+                    if (length(value) > 512) { invalid(); next }
+                    if (key == "route_workspace") route_workspace=value
+                    else if (key == "route_project") route_project=value
+                    else if (key == "route_identity_style") route_identity_style=value
+                    else invalid()
+                }
+                next
+            }
+            if (line ~ /^[[:space:]]*\[/) { finish(); next }
+            if (kind && line !~ /^[[:space:]]*(#|$)/) invalid()
+            if (!kind && line ~ /^[[:space:]]*(workspace|project|project_strategy|drop_subagent_captures|identity|identity_style|server)[[:space:]]*=/ && line !~ /^[[:space:]]*[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*"[^"]*"[[:space:]]*$/) root_bad=1
+        }
+        END { finish(); if (saw_route && (bad || root_bad || tie)) print "invalid"; else if (identity_found) print identity_ws "\034" identity_pr "\034" identity_style "\034" identity_aliases; else if (best_depth) print best_ws "\034" best_pr "\034" best_style "\034" best_aliases }
+    ' "$_ai_hr_file" | tail -n 1
+}
+
+ai_memory_aliases_json_value() {
+    _ai_alias_tmp=$(mktemp "${TMPDIR:-/tmp}/ai-memory-aliases.XXXXXX") || return 0
+    printf 'aliases = %s\n' "$1" >"$_ai_alias_tmp"
+    ai_memory_aliases_json "$_ai_alias_tmp"
+    rm -f "$_ai_alias_tmp"
+}
+
+ai_memory_aliases_json() {
+    [ -f "$1" ] || return 0
+    _ai_alias_body=$(ai_memory_strip_utf8_bom <"$1" | LC_ALL=C awk '
+        BEGIN { table = 0; count = 0; bad = 0 }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            trimmed = line
+            sub(/^[ \t]*/, "", trimmed)
+            if (trimmed ~ /^\[/) table = 1
+            if (trimmed ~ /^aliases[ \t]*=/) {
+                count++
+                if (table || count > 1 || trimmed !~ /^aliases[ \t]*=[ \t]*\[[^]]*\][ \t]*$/) {
+                    bad = 1
+                } else {
+                    sub(/^aliases[ \t]*=[ \t]*\[/, "", trimmed)
+                    sub(/\][ \t]*$/, "", trimmed)
+                    body = trimmed
+                }
+            }
+        }
+        END {
+            if (bad) print "invalid"
+            else if (count == 1) print body
+        }
+    ')
+    [ "$_ai_alias_body" = "invalid" ] && { printf 'invalid'; return 0; }
+    [ -n "$_ai_alias_body" ] || return 0
+    _ai_alias_trimmed=$(printf '%s' "$_ai_alias_body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [ -n "$_ai_alias_trimmed" ] || return 0
+    case "$_ai_alias_trimmed" in *,) printf 'invalid'; return 0 ;; esac
+    _ai_alias_out=""
+    _ai_alias_count=0
+    _ai_alias_old_ifs=$IFS
+    IFS=,
+    for _ai_alias_raw in $_ai_alias_body; do
+        IFS=$_ai_alias_old_ifs
+        _ai_alias_count=$((_ai_alias_count + 1))
+        [ "$_ai_alias_count" -le 16 ] || { printf 'invalid'; return 0; }
+        case "$_ai_alias_raw" in *\\*) printf 'invalid'; return 0 ;; esac
+        _ai_alias=$(printf '%s' "$_ai_alias_raw" | sed -n -E 's/^[[:space:]]*"([^"]*)"[[:space:]]*$/\1/p' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        case "$_ai_alias" in
+            ""|*[!A-Za-z0-9._-]*) printf 'invalid'; return 0 ;;
+        esac
+        [ "${#_ai_alias}" -le 128 ] || { printf 'invalid'; return 0; }
+        case "$_ai_alias" in [A-Za-z0-9]*) ;; *) printf 'invalid'; return 0 ;; esac
+        case "|$_ai_alias_out|" in *"|$_ai_alias|"*) ;; *)
+            _ai_alias_out="${_ai_alias_out}|${_ai_alias}"
+        esac
+        IFS=,
+    done
+    IFS=$_ai_alias_old_ifs
+    _ai_alias_json="["
+    _ai_alias_sep=""
+    _ai_alias_rest=${_ai_alias_out#|}
+    IFS='|'
+    for _ai_alias in $_ai_alias_rest; do
+        _ai_alias_json="${_ai_alias_json}${_ai_alias_sep}\"${_ai_alias}\""
+        _ai_alias_sep=,
+    done
+    IFS=$_ai_alias_old_ifs
+    printf '%s]' "$_ai_alias_json"
+}
+
+ai_memory_git_remote_identity() {
+    [ -n "$1" ] || return 0
+    command -v git >/dev/null 2>&1 || return 0
+    for _ai_gri_remote in upstream origin; do
+        _ai_gri_url=$(git -C "$1" config --get "remote.$_ai_gri_remote.url" 2>/dev/null) || continue
+        _ai_gri_value=$(ai_memory_normalize_remote "$_ai_gri_url")
+        [ -n "$_ai_gri_value" ] && { printf '%s' "$_ai_gri_value"; return 0; }
+    done
+}
+
 # Print `&identity=<v>&identity_src=<rung>` for the checkout at "$1", or
-# nothing. "$2" is the marker's `identity`, "$3" its declared `project`.
+# nothing. "$2" is the marker's `identity`, "$3" its declared `project`, "$4"
+# its `identity_style`, forwarded only with a remote identity.
 # Mirrors `repository_identity` in hook_capture.rs: an explicit identity is
 # sent; a declared project outranks the remote and routes by name, so git is
 # not consulted; otherwise the `upstream` remote, else `origin`.
 ai_memory_identity_qs() {
-    _ai_id_cwd="$1"; _ai_id_explicit="$2"; _ai_id_project="$3"
+    _ai_id_cwd="$1"; _ai_id_explicit="$2"; _ai_id_project="$3"; _ai_id_style="$4"; _ai_id_aliases="$5"
     _ai_id_explicit=$(printf '%s' "$_ai_id_explicit" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-    if [ -n "$_ai_id_explicit" ]; then
+    if [ -z "$_ai_id_aliases" ] && [ -n "$_ai_id_explicit" ]; then
         _ai_id_value=$(printf '%s' "$_ai_id_explicit" | tr '[:upper:]' '[:lower:]')
         printf '&identity=%s&identity_src=explicit' "$(ai_memory_url_encode "$_ai_id_value")"
         return 0
     fi
-    [ -n "$(printf '%s' "$_ai_id_project" | tr -d '[:space:]')" ] && return 0
-    [ -n "$_ai_id_cwd" ] || return 0
-    command -v git >/dev/null 2>&1 || return 0
-    for _ai_id_remote in upstream origin; do
-        _ai_id_url=$(git -C "$_ai_id_cwd" config --get "remote.$_ai_id_remote.url" 2>/dev/null) || continue
-        _ai_id_value=$(ai_memory_normalize_remote "$_ai_id_url")
-        if [ -n "$_ai_id_value" ]; then
-            printf '&identity=%s&identity_src=git_remote' "$(ai_memory_url_encode "$_ai_id_value")"
-            return 0
-        fi
-    done
+    [ -z "$_ai_id_aliases" ] && [ -n "$(printf '%s' "$_ai_id_project" | tr -d '[:space:]')" ] && return 0
+    _ai_id_value=$(ai_memory_git_remote_identity "$_ai_id_cwd")
+    if [ -n "$_ai_id_value" ]; then
+        printf '&identity=%s&identity_src=git_remote' "$(ai_memory_url_encode "$_ai_id_value")"
+        ai_memory_identity_style_qs "$_ai_id_style"
+    fi
 }
 
 # Build a query-string suffix from "$1" plus any marker file walked up from
@@ -454,29 +838,78 @@ ai_memory_marker_qs() {
     pr=""
     st=""
     ds=""
+    dg=""
     # Provenance of `pr`, forwarded as `project_src` so the server can tell a
     # deliberate marker rescope from a host-derived repo-root name. Only the
     # latter may yield to session-sticky attribution (#394).
     ps=""
     idn=""
+    isty=""
+    pcon=""
+    pcons=""
+    hoff=""
+    roff=""
+    aliases=""
+    routed=""
     # The nearest marker that declares more than `[capture]` (#668): a nested
     # capture-only marker (e.g. one that only sets ignore_paths) must not
     # shadow an outer marker's workspace/project/etc.
     marker=$(ai_memory_find_settings_marker "$cwd")
+    ai_memory_home
+    home_marker=""
+    [ -n "$_amhome" ] && [ -f "$_amhome/.ai-memory.toml" ] && home_marker="$_amhome/.ai-memory.toml"
+    if [ -z "$marker" ] || [ "$marker" = "$home_marker" ]; then
+        route_identity=$(ai_memory_git_remote_identity "$cwd")
+        route=$(ai_memory_home_route "$home_marker" "$cwd" "$route_identity")
+        if [ "$route" = "invalid" ]; then
+            printf '%s' '&ai_memory_invalid_home_routes=1'
+            return 0
+        fi
+        if [ -n "$route" ]; then
+            # Split without globbing: route_aliases is a raw `["a","b"]`
+            # value, a bracket pattern that a file in the cwd would match.
+            old_ifs=$IFS; IFS=$(printf '\034')
+            set -f
+            set -- $route
+            set +f
+            IFS=$old_ifs
+            ws=$1; pr=$2; isty=${3:-}; route_aliases=${4:-}; ps=marker; routed=1
+            [ -n "$route_aliases" ] && aliases=$(ai_memory_aliases_json_value "$route_aliases")
+            marker="$home_marker"
+            if [ -n "$route_identity" ]; then
+                iq="&identity=$(ai_memory_url_encode "$route_identity")&identity_src=git_remote$(ai_memory_identity_style_qs "$isty")"
+            fi
+        fi
+    fi
     if [ -n "$marker" ]; then
-        ws=$(ai_memory_parse_toml_key "$marker" workspace)
-        pr=$(ai_memory_parse_toml_key "$marker" project)
-        st=$(ai_memory_parse_toml_key "$marker" project_strategy)
+        [ -n "$routed" ] || ws=$(ai_memory_parse_toml_key "$marker" workspace)
+        [ -n "$routed" ] || pr=$(ai_memory_parse_toml_key "$marker" project)
+        [ -n "$routed" ] || st=$(ai_memory_parse_toml_key "$marker" project_strategy)
         ds=$(ai_memory_parse_toml_key "$marker" drop_subagent_captures)
-        idn=$(ai_memory_parse_toml_key "$marker" identity)
+        dg=$(ai_memory_parse_toml_flag "$marker" default_global)
+        [ -n "$routed" ] || idn=$(ai_memory_parse_toml_key "$marker" identity)
+        [ -n "$routed" ] || isty=$(ai_memory_parse_toml_key "$marker" identity_style)
+        [ -n "$routed" ] || aliases=$(ai_memory_aliases_json "$marker")
+        # `[profile] contribute` / `consume`, quoted or bare, always sent
+        # explicitly once a marker resolved (0 when falsy, else 1): removing
+        # the key re-enables; no marker sends nothing and the server keeps
+        # what it stored.
+        pcon=$(ai_memory_profile_flag "$(ai_memory_parse_toml_flag "$marker" contribute)")
+        pcons=$(ai_memory_profile_flag "$(ai_memory_parse_toml_flag "$marker" consume)")
+        # The delivery key is independent in [handoff] and [recovery].
+        _hoff_raw=$(ai_memory_parse_toml_flag_outside_section "$marker" recovery deliver_on_session_start)
+        [ -n "$_hoff_raw" ] && hoff=$(ai_memory_profile_flag "$_hoff_raw")
+        _roff_raw=$(ai_memory_parse_toml_section_flag "$marker" recovery deliver_on_session_start)
+        [ -n "$_roff_raw" ] && roff=$(ai_memory_profile_flag "$_roff_raw")
         [ -n "$pr" ] && ps="marker"
     fi
     # Before repo-root can fill `pr`: a repo-root name is an inference, while
     # the identity chain's declared-project rung means a name in the marker.
-    iq=$(ai_memory_identity_qs "$cwd" "$idn" "$pr")
+    [ -n "${iq:-}" ] || iq=$(ai_memory_identity_qs "$cwd" "$idn" "$pr" "$isty" "$aliases")
     # Install-time default baked into the hook command by
     # `install-hooks --project-strategy` fills the strategy only when no marker
-    # pinned one. A marker's explicit project / project_strategy still win.
+    # pins one. Explicit project/identity and home routing win; otherwise a
+    # valid remote identity wins and repo-root is the remote-less fallback.
     if [ -z "$st" ] && [ -n "${AI_MEMORY_PROJECT_STRATEGY:-}" ]; then
         st="$AI_MEMORY_PROJECT_STRATEGY"
     fi
@@ -499,16 +932,30 @@ ai_memory_marker_qs() {
     [ -n "$ps" ] && qs="${qs}&project_src=$(ai_memory_url_encode "$ps")"
     [ -n "$st" ] && qs="${qs}&project_strategy=$(ai_memory_url_encode "$st")"
     qs="${qs}${iq}"
+    if [ -n "$aliases" ]; then
+        case "$iq" in *'identity_src=git_remote'*)
+            [ -n "$pr" ] || aliases=invalid
+            ;;
+            *) [ -n "$routed" ] && aliases="" || aliases=invalid ;;
+        esac
+        [ -n "$aliases" ] && qs="${qs}&aliases=$(ai_memory_url_encode "$aliases")"
+    fi
     # Per-project drop_subagent_captures opt-in: forward to the server, which
     # interprets truthiness (1/true/...) and scopes the drop to this project.
     [ -n "$ds" ] && qs="${qs}&drop_subagent=$(ai_memory_url_encode "$ds")"
+    [ -n "$dg" ] && qs="${qs}&default_global=$(ai_memory_url_encode "$dg")"
+    [ -n "$pcon" ] && qs="${qs}&profile_contribute=$(ai_memory_url_encode "$pcon")"
+    [ -n "$pcons" ] && qs="${qs}&profile_consume=$(ai_memory_url_encode "$pcons")"
+    [ -n "$hoff" ] && qs="${qs}&handoff=$hoff"
+    [ -n "$roff" ] && qs="${qs}&recovery=$roff"
     qs="${qs}$(ai_memory_managed_qs)"
     printf '%s' "$qs"
 }
 
 # Build `&briefing=<v>[&briefing_budget=<v>]` from the `[briefing]` section
-# of the marker walked up from "$1" (inject_on_session_start + optional
-# max_chars). Prints nothing when cwd is absent or the repo did not opt in.
+# of the marker walked up from "$1" (the opt-in key "$2", by default
+# inject_on_session_start, + optional max_chars). Prints nothing when cwd is
+# absent or the repo did not opt in.
 # NOT part of ai_memory_marker_qs on purpose: agents that deliver the brief
 # once per session (kimi-code, via the first user prompt — kimi discards
 # SessionStart hook stdout) append this only on the first fetch, so the
@@ -516,13 +963,14 @@ ai_memory_marker_qs() {
 # is decided server-side.
 ai_memory_briefing_qs() {
     cwd="$1"
+    _ambkey="${2:-inject_on_session_start}"
     [ -z "$cwd" ] && return 0
     # Settings walk (#668): a nested capture-only marker must not shadow an
     # outer marker's [briefing] opt-in.
     marker=$(ai_memory_find_settings_marker "$cwd")
     [ -n "$marker" ] || return 0
     qs=""
-    briefing=$(ai_memory_parse_toml_flag "$marker" inject_on_session_start)
+    briefing=$(ai_memory_parse_toml_flag "$marker" "$_ambkey")
     case "$(printf '%s' "$briefing" | tr '[:upper:]' '[:lower:]')" in
         1|true|yes|on) ;;
         *) return 0 ;;
@@ -531,6 +979,13 @@ ai_memory_briefing_qs() {
     qs="&briefing=$(ai_memory_url_encode "$briefing")"
     [ -n "$budget" ] && qs="${qs}&briefing_budget=$(ai_memory_url_encode "$budget")"
     printf '%s' "$qs"
+}
+
+# The `[briefing] inject_on_subagent_start` pair for cwd "$1": the query a
+# subagent start sends to `/brief`. Prints nothing without that
+# opt-in, whatever `inject_on_session_start` says.
+ai_memory_subagent_briefing_qs() {
+    ai_memory_briefing_qs "$1" inject_on_subagent_start
 }
 
 # Path of the once-per-session "brief delivered" marker for "$1" (a session
@@ -566,7 +1021,10 @@ ai_memory_state_dir() {
     elif [ -n "${XDG_DATA_HOME:-}" ]; then
         printf '%s/ai-memory' "$XDG_DATA_HOME"
     elif [ -n "${HOME:-}" ]; then
-        printf '%s/.local/share/ai-memory' "$HOME"
+        case "$(uname -s 2>/dev/null || printf '')" in
+            Darwin) printf '%s/Library/Application Support/ai-memory' "$HOME" ;;
+            *) printf '%s/.local/share/ai-memory' "$HOME" ;;
+        esac
     else
         printf '.ai-memory'
     fi
@@ -583,28 +1041,55 @@ ai_memory_new_session_id() {
     printf '%s-%s-%s' "$agent" "$now" "$$"
 }
 
+ai_memory_has_session_id_pin() {
+    [ -n "$(printf '%s' "${AI_MEMORY_SESSION_ID:-}" | tr -d '[:space:]')" ]
+}
+
+ai_memory_read_session_id() {
+    [ -f "$1" ] || return 0
+    _amsid_line=""
+    IFS= read -r _amsid_line <"$1" 2>/dev/null || true
+    printf '%s\n' "$_amsid_line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
 ai_memory_session_id_qs() {
-    agent="$1"; event="$2"
-    if [ -n "${AI_MEMORY_SESSION_ID:-}" ]; then
+    agent="$1"; event="$2"; payload="${3:-}"
+    if [ -n "$payload" ] && ai_memory_payload_has_session_id "$payload"; then
+        return 0
+    fi
+    if ai_memory_has_session_id_pin; then
         printf '&session_id=%s' "$(ai_memory_url_encode "$AI_MEMORY_SESSION_ID")"
         return 0
     fi
     file=$(ai_memory_session_id_file "$agent")
     sid=""
-    if [ "$event" != "session-start" ] && [ -f "$file" ]; then
-        sid=$(sed -n '1p' "$file" 2>/dev/null)
+    if [ "$event" != "session-start" ]; then
+        sid=$(ai_memory_read_session_id "$file")
+        if [ -n "$sid" ] && [ "$(ai_memory_read_session_id "$file.retired")" = "$sid" ]; then
+            sid=""
+        fi
     fi
     if [ -z "$sid" ]; then
         sid=$(ai_memory_new_session_id "$agent")
         dir=$(dirname "$file")
         mkdir -p "$dir" 2>/dev/null || true
-        printf '%s\n' "$sid" > "$file" 2>/dev/null || true
+        _am_tmp="$file.tmp.$$.$(ai_memory_ingest_key)"
+        if printf '%s\n' "$sid" > "$_am_tmp" 2>/dev/null; then
+            mv -f "$_am_tmp" "$file" 2>/dev/null || rm -f "$_am_tmp" 2>/dev/null || true
+        else
+            rm -f "$_am_tmp" 2>/dev/null || true
+        fi
     fi
     printf '&session_id=%s' "$(ai_memory_url_encode "$sid")"
 }
 
 ai_memory_clear_session_id() {
-    agent="$1"
+    agent="$1"; payload="${2:-}"
+    if [ "$agent" = "devin" ] && ai_memory_has_session_id_pin; then
+        if [ -z "$payload" ] || ! ai_memory_payload_has_session_id "$payload"; then
+            return 0
+        fi
+    fi
     rm -f "$(ai_memory_session_id_file "$agent")" 2>/dev/null || true
 }
 
@@ -620,7 +1105,7 @@ ai_memory_clear_session_id() {
 # Path of the `Authorization:` header file `install-hooks --apply` writes
 # (0600, inside the 0700 data dir). Printed only when readable.
 ai_memory_auth_header_file() {
-    _amhf="${AI_MEMORY_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ai-memory}/auth-header"
+    _amhf="$(ai_memory_state_dir)/auth-header"
     [ -r "$_amhf" ] && printf '%s' "$_amhf"
 }
 
@@ -660,12 +1145,14 @@ ai_memory_post_hook() {
         cat >/dev/null 2>&1 || true
         return 0
     fi
-    case "$1" in *"$AI_MEMORY_SERVER_ROUTED_QS"*) cat >/dev/null; return 0 ;; esac
+    case "$1" in
+        *"$AI_MEMORY_SERVER_ROUTED_QS"*|*'ai_memory_invalid_home_routes=1'*) cat >/dev/null; return 0 ;;
+    esac
     _amurl=$(ai_memory_url_with_ingest_key "$1")
     _ambody=$(cat)
     _amhdr=$(ai_memory_auth_header_file || printf '')
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
-        _amcode=$(printf '%s' "$_ambody" | curl -s --max-time 0.2 -o /dev/null \
+        _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
             -w '%{http_code}' -X POST "$_amurl" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $AI_MEMORY_AUTH_TOKEN" \
@@ -673,19 +1160,20 @@ ai_memory_post_hook() {
     elif [ -n "$_amhdr" ]; then
         # `-H @file`: curl reads the header from disk, so the bearer never
         # appears in curl's argv the way an inline `-H` would (#552).
-        _amcode=$(printf '%s' "$_ambody" | curl -s --max-time 0.2 -o /dev/null \
+        _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
             -w '%{http_code}' -X POST "$_amurl" \
             -H "Content-Type: application/json" \
             -H @"$_amhdr" \
             --data-binary @- 2>/dev/null) || _amcode=000
     else
-        _amcode=$(printf '%s' "$_ambody" | curl -s --max-time 0.2 -o /dev/null \
+        _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
             -w '%{http_code}' -X POST "$_amurl" \
             -H "Content-Type: application/json" \
             --data-binary @- 2>/dev/null) || _amcode=000
     fi
     case "$_amcode" in
         2*) ai_memory_kick_drain ;;
+        408|425|429) ai_memory_spool_event "$_amurl" "$_ambody" ;;
         4*) ;;
         *) ai_memory_spool_event "$_amurl" "$_ambody" ;;
     esac
@@ -700,17 +1188,76 @@ ai_memory_post_hook() {
 # prepended to the agent's context, so cutting it to the invariant-5
 # budget would truncate the handoff that continuity depends on.
 # Invariant 5 governs fire-and-forget capture, not this read.
+# Every request in this bundle sends `X-AI-Memory-Client`: an unauthenticated
+# server reached through a non-loopback host name refuses a handoff fetch
+# without it, because a web page cannot add that header to a request it makes.
+#
+# The GET claims the newest open handoff in whatever project the server
+# resolves. `ai_memory_marker_qs` adds `&cwd=` whenever the payload named a
+# directory, so a URL without it names no project: the server would fall back
+# to its default or the caller's last active project, and the claim could
+# consume another repository's handoff. Fetch nothing then; the handoff stays
+# open for memory_handoff_accept (parity with the native hook).
 ai_memory_get_handoff() {
-    case "$1" in *"$AI_MEMORY_SERVER_ROUTED_QS"*) return 0 ;; esac
+    case "$1" in
+        *"$AI_MEMORY_SERVER_ROUTED_QS"*|*'ai_memory_invalid_home_routes=1'*) return 0 ;;
+        *'&cwd='*) ;;
+        *) return 0 ;;
+    esac
+    _amurl="$1"
+    # An external-capture run shares its project with the owner's own
+    # interactive sessions, so a handoff fetch must offer the baton, not consume
+    # it: send claim=0 and let the server announce it for an explicit
+    # memory_handoff_accept (#2148). /brief claims nothing, so it is untouched.
+    if ai_memory_capture_owned_externally; then
+        case "$_amurl" in
+            *'/handoff?'*) _amurl="$_amurl&claim=0" ;;
+        esac
+    fi
     _amhdr=$(ai_memory_auth_header_file)
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
-        curl -s --max-time 1.0 "$1" \
-            -H "Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"
+        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" \
+            -H "Authorization: Bearer $AI_MEMORY_AUTH_TOKEN") || return $?
     elif [ -n "$_amhdr" ]; then
-        curl -s --max-time 1.0 "$1" -H @"$_amhdr"
+        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
     else
-        curl -s --max-time 1.0 "$1"
+        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
     fi
+    # Appending the status preserves the body's final newlines in the command
+    # substitution. Redirect and error bodies must never become agent context.
+    _amhandoff_code=${_amhandoff##*'
+'}
+    case "$_amhandoff_code" in
+        2??) printf '%s' "${_amhandoff%'
+'*}" ;;
+    esac
+    return 0
+}
+
+# True when SessionStart payload "$1" is the one an agent fires right after a
+# context compaction (`"source": "compact"`). That start is mid-session, so it
+# must not claim a handoff baton, recovery snapshot or brief.
+ai_memory_is_compaction_start() {
+    _amsrc=$(printf '%s' "$1" | ai_memory_after_key source \
+        | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -n 1) || return 1
+    [ "$_amsrc" = "compact" ]
+}
+
+# The session-start handoff GET: `ai_memory_get_handoff "$2"`, except for a
+# compaction start (payload "$1"), which fetches nothing and so prints the
+# same empty reply as "no pending handoff" (parity with the native hook; the
+# post-compaction anchor is native-only).
+ai_memory_get_start_handoff() {
+    ai_memory_is_compaction_start "$1" && return 0
+    ai_memory_get_handoff "$2"
+}
+
+# GET the read-only subagent brief at URL "$1", with ai_memory_get_handoff's
+# guards: a URL without `cwd`, or for a server-routed repository, is never
+# sent. It keeps a name of its own because `/brief` claims nothing, while
+# every ai_memory_get_handoff caller claims a baton.
+ai_memory_get_brief() {
+    ai_memory_get_handoff "$1"
 }
 
 # Encode stdin as a JSON string (with surrounding quotes). Used by hooks
@@ -782,8 +1329,10 @@ ai_memory_json_string() {
 # TypeScript integrations gained this in #580; the script bundle is the
 # remaining capture path that POSTs and forgets.
 #
-# The backlog is drained at session boundaries only — never on the
-# per-tool-call hot path, which must not block the agent.
+# The backlog is drained at session boundaries and, after any successful
+# 2xx POST, by the detached piggyback drain in ai_memory_kick_drain —
+# never synchronously on the per-tool-call hot path, which must not block
+# the agent.
 
 ai_memory_spool_dir() {
     printf '%s/hook-spool' "$(ai_memory_state_dir)"
@@ -867,7 +1416,7 @@ ai_memory_spool_event() {
 # appends, and that holds whether the step is one character or one
 # escaped-backslash pair — a 2.2 MB entry of `grep` output over source, where
 # every literal backslash is a pair, cost 36 s a pass that way under
-# one-true-awk. A drain pass reads every entry three times and one detached
+# one-true-awk. A drain pass reads every eligible entry four times and one detached
 # pass starts behind every delivery that succeeds, so the cost is paid over
 # and over.
 #
@@ -905,10 +1454,10 @@ ai_memory_json_field() {
 }
 
 # Deliver the queued backlog, oldest first. Bounded by count so a drain never
-# becomes an unbounded upload. A 2xx or 4xx retires the entry (delivered, or
-# permanently rejected); anything else stops the pass and keeps the remainder
-# for the next one. The bearer goes through a 0600 header file rather than
-# curl's argv, for the reason #552 moved it off the command line.
+# becomes an unbounded upload. A 2xx or terminal 4xx retires the entry (delivered,
+# or permanently rejected); transient 408/425/429 or anything else stops the pass
+# and keeps the remainder for the next one. The bearer goes through a 0600 header file
+# rather than curl's argv, for the reason #552 moved it off the command line.
 ai_memory_drain_spool() {
     _amdmax=${1:-64}
     _amddir=$(ai_memory_spool_dir)
@@ -918,6 +1467,10 @@ ai_memory_drain_spool() {
         [ -f "$_amdf" ] || break
         [ "$_amdn" -lt "$_amdmax" ] || break
         _amdn=$((_amdn + 1))
+        # OIDC entries have no inline bearer. Leave them for the native drain,
+        # which can resolve/refresh auth.json, rather than POSTing anonymously.
+        _amdmode=$(ai_memory_json_field auth_mode "$_amdf" 2>/dev/null) || _amdmode=''
+        [ "$_amdmode" = oidc ] && continue
         _amdurl=$(ai_memory_json_field url "$_amdf" 2>/dev/null) || continue
         [ -n "$_amdurl" ] || continue
         _amdbody=$(ai_memory_json_field body "$_amdf" 2>/dev/null) || continue
@@ -925,18 +1478,19 @@ ai_memory_drain_spool() {
         if [ -n "$_amdtok" ]; then
             _amdhdr="$_amddir/.drain-header.$$"
             (umask 077; printf 'Authorization: Bearer %s\n' "$_amdtok" >"$_amdhdr") 2>/dev/null || continue
-            _amdcode=$(printf '%s' "$_amdbody" | curl -s --max-time 2.0 -o /dev/null \
+            _amdcode=$(printf '%s' "$_amdbody" | curl -s --noproxy '*' --max-time 2.0 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
                 -w '%{http_code}' -X POST "$_amdurl" \
                 -H "Content-Type: application/json" -H @"$_amdhdr" \
                 --data-binary @- 2>/dev/null) || _amdcode=000
             rm -f "$_amdhdr" 2>/dev/null || true
         else
-            _amdcode=$(printf '%s' "$_amdbody" | curl -s --max-time 2.0 -o /dev/null \
+            _amdcode=$(printf '%s' "$_amdbody" | curl -s --noproxy '*' --max-time 2.0 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
                 -w '%{http_code}' -X POST "$_amdurl" \
                 -H "Content-Type: application/json" \
                 --data-binary @- 2>/dev/null) || _amdcode=000
         fi
         case "$_amdcode" in
+            408|425|429) return 0 ;;
             2*|4*) rm -f "$_amdf" 2>/dev/null || true ;;
             *) return 0 ;;
         esac

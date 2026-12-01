@@ -15,6 +15,15 @@
 #   ai-memory workstreams   Use that client to inspect the host checkout identity.
 #   ai-memory rename-workstream
 #                           Same: the rename is keyed on host repo identity.
+#   ai-memory mcp-bridge ...  Run the session-aware MCP bridge through that
+#                           client: its --server-url loopback only resolves on
+#                           the host, never inside the helper container.
+#   ai-memory hook ...      Run lifecycle hooks (and the hidden hook-drain)
+#                           through that client: they target the host's
+#                           loopback server, read host markers and spool, and
+#                           must stay inside the hook time bound. If the
+#                           client is unavailable the event is dropped and
+#                           the hook still exits 0.
 #
 # Env overrides:
 #   AI_MEMORY_IMAGE         container image (default: docker.io/akitaonrails/ai-memory:latest)
@@ -37,6 +46,13 @@
 #   AI_MEMORY_WRAPPER_SHA256_URL  wrapper checksum URL override (optional)
 #   CLAUDE_CONFIG_DIR       Claude Code config root (forwarded to the helper;
 #                           paths under $HOME are covered by the home bind mount)
+#   CODEX_HOME              Codex CLI config root (same forwarding rule)
+#   COPILOT_HOME            GitHub Copilot CLI config root (same)
+#   GEMINI_CLI_HOME         Gemini CLI config root (same)
+#   GROK_HOME               Grok CLI config root (same)
+#   KIMI_CODE_HOME          Kimi Code config root (same)
+#   KIRO_HOME               Kiro CLI config root (same)
+#   HERMES_HOME             Hermes config root (same)
 set -euo pipefail
 
 IMAGE="${AI_MEMORY_IMAGE:-docker.io/akitaonrails/ai-memory:latest}"
@@ -188,7 +204,7 @@ maybe_warn_outdated() {
 self_upgrade_script() {
   command -v curl >/dev/null 2>&1 || { echo "  curl not found; skipping wrapper self-upgrade" >&2; return 0; }
   # Portable script-path resolution (works without GNU readlink/realpath).
-  local script_dir script_path tmp checksum_file expected_sum actual_sum
+  local script_dir script_path tmp checksum_file expected_sum actual_sum installed_mode
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   script_path="${script_dir}/$(basename "${BASH_SOURCE[0]}")"
   echo "→ checking for wrapper script updates (${script_path})"
@@ -232,7 +248,18 @@ self_upgrade_script() {
     rm -f "${tmp}"
     return 0
   fi
-  chmod +x "${tmp}"
+  # Keep the mode the installed wrapper had. `mktemp` creates the staging file
+  # 0600 on GNU and BSD alike, so `chmod +x` alone would install a 0700
+  # wrapper: invisible to the operator who ran the upgrade, fatal for anyone
+  # else who runs that wrapper from a shared directory. Packaged installs are
+  # 0755, which is also the mode the permission-denied branch below suggests.
+  installed_mode="$(stat -c '%a' "${script_path}" 2>/dev/null || stat -f '%Lp' "${script_path}" 2>/dev/null || true)"
+  case "${installed_mode}" in
+    [0-7][0-7][0-7] | [0-7][0-7][0-7][0-7])
+      chmod "${installed_mode}" "${tmp}" 2>/dev/null || chmod 0755 "${tmp}"
+      ;;
+    *) chmod 0755 "${tmp}" ;;
+  esac
   if ! mv "${tmp}" "${script_path}" 2>/dev/null; then
     echo "  could not replace ${script_path} (permission denied?)"
     echo "  rerun with: sudo install -m 0755 ${tmp} ${script_path}"
@@ -253,17 +280,22 @@ self_upgrade_script() {
 # the kind of leak this project exists to prevent.
 #
 # Reconstructs the flags that matter for an ai-memory container: name,
-# restart policy, published ports, mounts, operator-supplied environment,
-# and an overridden command. It does NOT reproduce every possible container
-# run` flag (networks, capabilities, resource limits, devices); the script
-# says so in its own header so a reader can add anything exotic back.
+# restart policy, network mode, published ports, mounts, operator-supplied
+# environment, and an overridden command. It does NOT reproduce every possible
+# `run` flag (extra networks, capabilities, resource limits, devices); the
+# script says so in its own header so a reader can add anything exotic back.
 emit_docker_run_script() {
   local container="$1" out="$2" image engine
   printf -v engine '%q' "${DOCKER}"
   image="$("${DOCKER}" inspect "${container}" --format '{{.Config.Image}}' 2>/dev/null)" || return 1
   [ -n "${image}" ] || return 1
 
-  local ports volumes restart cmd
+  local network ports volumes restart cmd
+  # A host-network install binds 127.0.0.1 inside the container and reaches
+  # host services (a local LLM) on loopback; recreating it on the default
+  # bridge leaves the server unreachable. Carry any non-default mode.
+  network="$("${DOCKER}" inspect "${container}" --format \
+    '{{with .HostConfig.NetworkMode}}{{if and (ne . "default") (ne . "bridge")}}--network {{.}}{{end}}{{end}}' 2>/dev/null)"
   ports="$("${DOCKER}" inspect "${container}" --format \
     '{{range $p, $bindings := .HostConfig.PortBindings}}{{range $bindings}}-p {{if .HostIp}}{{.HostIp}}:{{end}}{{.HostPort}}:{{$p}} {{end}}{{end}}' 2>/dev/null)"
   volumes="$("${DOCKER}" inspect "${container}" --format \
@@ -311,15 +343,16 @@ ENVEOF
     echo "# Contains this install's environment (API keys, auth token) — it is"
     echo "# mode 0600 for that reason. Delete it once the container is back up."
     echo "#"
-    echo "# Covers name, restart policy, ports, mounts, operator-set environment"
-    echo "# and an overridden command. If your original command used anything"
-    echo "# else (custom network, capabilities, resource limits), re-add it."
+    echo "# Covers name, restart policy, network mode, ports, mounts, operator-set"
+    echo "# environment and an overridden command. If your original command used"
+    echo "# anything else (capabilities, resource limits), re-add it."
     echo "set -euo pipefail"
     echo
     printf '%s stop %q\n' "${engine}" "${container}"
     printf '%s rm %q\n' "${engine}" "${container}"
     printf '%s run -d --name %q' "${engine}" "${container}"
     [ -n "${restart}" ] && printf ' %s' "${restart}"
+    [ -n "${network}" ] && printf ' %s' "${network}"
     [ -n "${ports}" ] && printf ' %s' "${ports% }"
     [ -n "${volumes}" ] && printf ' %s' "${volumes% }"
     [ -n "${env_flags}" ] && printf '%s' "${env_flags}"
@@ -465,7 +498,13 @@ cmd_upgrade() {
 # Managed launch/discovery commands must execute on the host: checkouts, harnesses,
 # and native transcript stores are host resources, not contents of the helper
 # container. Keep a checksum-verified release client under NATIVE_RUNNER_DIR.
+# Print the native host client's path. `native_host_binary cached` (the hook
+# path) only reuses an installed client: no daily update check and no download,
+# since either can take seconds or hang on a bad network, and a hook must stay
+# within its time bound. install-hooks, mcp-bridge and run install and refresh
+# the client, so a wired setup always has one cached.
 native_host_binary() {
+  local mode="${1:-}"
   if [ -n "${AI_MEMORY_NATIVE_BIN:-}" ]; then
     [ -x "${AI_MEMORY_NATIVE_BIN}" ] || {
       echo "ai-memory: AI_MEMORY_NATIVE_BIN is not executable: ${AI_MEMORY_NATIVE_BIN}" >&2
@@ -483,6 +522,15 @@ native_host_binary() {
   case "$(uname -s 2>/dev/null || true)" in
     Linux) os="linux" ;;
     Darwin) os="macos" ;;
+    MINGW* | MSYS* | CYGWIN*)
+      # Git Bash on native Windows: no Linux/macOS release client exists, and
+      # the helper container cannot run host harnesses anyway. Point at the
+      # two supported paths instead of a bare refusal (#1545).
+      echo "ai-memory: the POSIX container wrapper cannot run host commands on native Windows" >&2
+      echo "use the PowerShell wrapper (bin/ai-memory.ps1) or install the native Windows client:" >&2
+      echo "  irm https://github.com/akitaonrails/ai-memory/releases/latest/download/install.ps1 | iex" >&2
+      return 1
+      ;;
     *)
       echo "ai-memory: the container wrapper cannot provide native host commands on this OS" >&2
       echo "install the native release binary to use managed launches or native lifecycle hooks" >&2
@@ -503,6 +551,14 @@ native_host_binary() {
   binary="${native_dir}/ai-memory"
   archive="${native_dir}/${artifact}.tar.gz"
   check_file="${native_dir}/last-check"
+  if [ "${mode}" = "cached" ]; then
+    [ -x "${binary}" ] || {
+      echo "ai-memory: the native host client is not installed yet; run \`ai-memory install-hooks\` once to install it" >&2
+      return 1
+    }
+    printf '%s\n' "${binary}"
+    return 0
+  fi
   mkdir -p "${native_dir}"
 
   need_refresh=0
@@ -516,8 +572,9 @@ native_host_binary() {
     fi
     if [ -n "${remote_sum}" ] && [ "${remote_sum}" != "${local_sum}" ]; then
       need_refresh=1
+    else
+      touch "${check_file}"
     fi
-    touch "${check_file}"
   fi
 
   if [ "${need_refresh}" -eq 1 ]; then
@@ -529,10 +586,28 @@ native_host_binary() {
     rm -rf "${tmp}"
     mkdir -p "${tmp}"
     echo "ai-memory: installing checksum-verified native host-launch client (${artifact})" >&2
-    curl -fsSL "${base}" -o "${tmp}/${artifact}.tar.gz"
-    curl -fsSL "${base}.sha256" -o "${tmp}/${artifact}.tar.gz.sha256"
+    # This function is called in command-substitution / `|| { … }` contexts
+    # where bash turns errexit off for the whole body, so a failing step here
+    # does NOT abort on its own. Every download and the checksum must be
+    # checked explicitly and clean up + `return 1` on failure; otherwise a
+    # mismatched archive would fall through to `tar`/`mv` and install an
+    # unverified binary (GHSA-f43g-26gw-x9pw).
+    curl -fsSL "${base}" -o "${tmp}/${artifact}.tar.gz" || {
+      echo "ai-memory: could not download the native host-launch client" >&2
+      rm -rf "${tmp}"
+      return 1
+    }
+    curl -fsSL "${base}.sha256" -o "${tmp}/${artifact}.tar.gz.sha256" || {
+      echo "ai-memory: could not download the native host-launch client checksum" >&2
+      rm -rf "${tmp}"
+      return 1
+    }
     if command -v sha256sum >/dev/null 2>&1; then
-      (cd "${tmp}" && sha256sum -c "${artifact}.tar.gz.sha256" >/dev/null)
+      (cd "${tmp}" && sha256sum -c "${artifact}.tar.gz.sha256" >/dev/null 2>&1) || {
+        echo "ai-memory: native host-launch client checksum mismatch" >&2
+        rm -rf "${tmp}"
+        return 1
+      }
     else
       remote_sum=$(awk 'NR == 1 { print $1 }' "${tmp}/${artifact}.tar.gz.sha256")
       local_sum=$(shasum -a 256 "${tmp}/${artifact}.tar.gz" | awk '{ print $1 }')
@@ -542,16 +617,38 @@ native_host_binary() {
         return 1
       }
     fi
-    tar -xzf "${tmp}/${artifact}.tar.gz" -C "${tmp}"
-    [ -x "${tmp}/ai-memory" ] || chmod +x "${tmp}/ai-memory"
-    mv "${tmp}/${artifact}.tar.gz" "${archive}"
-    mv "${tmp}/ai-memory" "${binary}"
+    tar -xzf "${tmp}/${artifact}.tar.gz" -C "${tmp}" || {
+      echo "ai-memory: could not extract the native host-launch client" >&2
+      rm -rf "${tmp}"
+      return 1
+    }
+    if [ ! -f "${tmp}/ai-memory" ] \
+       || { [ ! -x "${tmp}/ai-memory" ] && ! chmod +x "${tmp}/ai-memory"; }; then
+      echo "ai-memory: the native host-launch client archive did not provide a usable executable" >&2
+      rm -rf "${tmp}"
+      return 1
+    fi
+    if [ -d "${binary}" ] || ! mv "${tmp}/ai-memory" "${binary}"; then
+      echo "ai-memory: could not install the native host-launch executable" >&2
+      rm -rf "${tmp}"
+      return 1
+    fi
     # `run` auto-wires hooks through this client, and install-hooks looks for
     # its script bundle beside the binary. Without it, auto-wiring fails for
     # every script-based harness on a host where nothing was staged yet.
     if [ -d "${tmp}/hooks" ]; then
-      rm -rf "${native_dir}/hooks"
-      mv "${tmp}/hooks" "${native_dir}/hooks"
+      if ! rm -rf "${native_dir}/hooks" || ! mv "${tmp}/hooks" "${native_dir}/hooks"; then
+        echo "ai-memory: could not install the native host-launch hook bundle" >&2
+        rm -rf "${tmp}"
+        return 1
+      fi
+    fi
+    # The daily check compares the remote checksum with this archive. Keep
+    # the old archive and timestamp until the verified payload is installed.
+    if [ -d "${archive}" ] || ! mv "${tmp}/${artifact}.tar.gz" "${archive}"; then
+      echo "ai-memory: could not cache the native host-launch client archive" >&2
+      rm -rf "${tmp}"
+      return 1
     fi
     rm -rf "${tmp}"
     touch "${check_file}"
@@ -559,19 +656,117 @@ native_host_binary() {
   printf '%s\n' "${binary}"
 }
 
+# A server initialized on the named volume keeps its root bearer there
+# (/data/auth-tokens/default, named by `[auth].bearer_token_file`). The host
+# commands below run the native client against the host data dir, which cannot
+# see the volume, so the token is copied to an owner-only host file and the
+# client is pointed at it with AI_MEMORY_AUTH__BEARER_TOKEN_FILE. The client
+# then treats it as a token file: it authenticates with it, persists it for
+# hooks, and never writes it into a harness config. The token crosses only the
+# helper's stdout and a 0600 file, never an argv. A bind-mounted
+# AI_MEMORY_DATA_DIR needs none of this (the client reads the same files), and
+# an explicit token wins.
+VOLUME_TOKEN_FILE="${NATIVE_RUNNER_DIR}/server-token"
+
+volume_token_applies() {
+  [ -z "${AI_MEMORY_AUTH_TOKEN:-}" ] || return 1
+  [ -z "${AI_MEMORY_AUTH__BEARER_TOKEN_FILE:-}" ] || return 1
+  if [ -n "${AI_MEMORY_DATA_DIR:-}" ] && [ -d "${AI_MEMORY_DATA_DIR}" ]; then
+    return 1
+  fi
+  return 0
+}
+
+# Point the native client at the host copy, when there is one.
+use_volume_token() {
+  volume_token_applies || return 0
+  [ -s "${VOLUME_TOKEN_FILE}" ] || return 0
+  export AI_MEMORY_AUTH__BEARER_TOKEN_FILE="${VOLUME_TOKEN_FILE}"
+}
+
+# Refresh the host copy from the volume, then use it. Only `install-hooks`,
+# the setup step, does this: the managed host commands (`run`, `show`, ...)
+# and `mcp-bridge`, which starts with every agent session, never enter the
+# container engine, so they read the copy it leaves behind. A volume that
+# answers with no token (auth turned off, the token file renamed or gone)
+# removes the copy, so a rotated-away bearer does not linger on the host; an
+# engine that cannot answer at all leaves the copy as it was.
+refresh_volume_token() {
+  volume_token_applies || return 0
+  local token
+  if ! token="$("${DOCKER}" run --rm -v "${DATA_VOLUME}:/data:ro" --entrypoint /bin/sh "${IMAGE}" -c \
+    'if grep -qs "^[[:space:]]*bearer_token_file[[:space:]]*=[[:space:]]*\"auth-tokens/default\"" /data/config.toml; then cat /data/auth-tokens/default 2>/dev/null; fi; exit 0' \
+    2>/dev/null)"; then
+    use_volume_token
+    return 0
+  fi
+  token="$(printf '%s' "${token}" | tr -d '\r\n')"
+  if [ -z "${token}" ]; then
+    rm -f "${VOLUME_TOKEN_FILE}"
+  else
+    (
+      umask 077
+      mkdir -p "${NATIVE_RUNNER_DIR}" \
+        && printf '%s\n' "${token}" >"${VOLUME_TOKEN_FILE}.tmp.$$" \
+        && mv -f "${VOLUME_TOKEN_FILE}.tmp.$$" "${VOLUME_TOKEN_FILE}"
+    ) 2>/dev/null || true
+  fi
+  use_volume_token
+}
+
 # ---- intercept wrapper-only subcommands ----------------------------------
 
-case "${1:-}" in
+# Resolve the command once for host interception and container URL routing.
+# Keep the original argv intact: the native client parses the same global options.
+WRAPPER_SUBCOMMAND=""
+EXPLICIT_HOST_CONFIG=0
+WRAPPER_ARGS=("$@")
+idx=0
+while [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ]; do
+  arg="${WRAPPER_ARGS[$idx]}"
+  case "${arg}" in
+    --config= | --data-dir=)
+      break
+      ;;
+    --config)
+      [ "$((idx + 1))" -lt "${#WRAPPER_ARGS[@]}" ] || break
+      case "${WRAPPER_ARGS[$((idx + 1))]}" in "" | -?*) break ;; esac
+      EXPLICIT_HOST_CONFIG=1
+      idx=$((idx + 2))
+      ;;
+    --config=*)
+      EXPLICIT_HOST_CONFIG=1
+      idx=$((idx + 1))
+      ;;
+    --data-dir)
+      [ "$((idx + 1))" -lt "${#WRAPPER_ARGS[@]}" ] || break
+      case "${WRAPPER_ARGS[$((idx + 1))]}" in "" | -?*) break ;; esac
+      idx=$((idx + 2))
+      ;;
+    --data-dir=*)
+      idx=$((idx + 1))
+      ;;
+    --*)
+      # Help, version and invalid options belong to the CLI parser. In
+      # particular, none may accidentally trigger the wrapper's upgrade.
+      break
+      ;;
+    *)
+      WRAPPER_SUBCOMMAND="${arg}"
+      break
+      ;;
+  esac
+done
+
+case "${WRAPPER_SUBCOMMAND}" in
   upgrade)
-    shift
     cmd_upgrade
     exit 0
     ;;
   run | show | continue | resume | workstreams | rename-workstream)
-    NATIVE_HOST_COMMAND=$1
-    shift
     NATIVE_HOST_BIN=$(native_host_binary)
-    exec "${NATIVE_HOST_BIN}" "${NATIVE_HOST_COMMAND}" "$@"
+    use_volume_token
+    exec "${NATIVE_HOST_BIN}" "$@"
     ;;
   install-hooks)
     # Capture exclusions and allowlist mode are client-side privacy controls.
@@ -582,9 +777,36 @@ case "${1:-}" in
       posix | windows) ;;
       *)
         NATIVE_HOST_BIN=$(native_host_binary)
+        refresh_volume_token
         exec "${NATIVE_HOST_BIN}" "$@"
         ;;
     esac
+    ;;
+  mcp-bridge)
+    # The session-aware MCP bridge dials the explicit --server-url it was
+    # registered with, typically the host's 127.0.0.1:49374. Inside the
+    # helper container that loopback is the container itself (Docker Desktop
+    # has no host networking), so the bridge must run on the host through
+    # the same checksum-verified native client install-hooks uses.
+    NATIVE_HOST_BIN=$(native_host_binary)
+    use_volume_token
+    exec "${NATIVE_HOST_BIN}" "$@"
+    ;;
+  hook | hook-drain)
+    # Lifecycle hooks are client-side for the same reason as mcp-bridge: the
+    # default hook URL is the host's loopback server, and the cwd, marker
+    # files, capture exclusions and hook spool all live on the host. A helper
+    # container would also cost ~280 ms per event, past the hook time bound.
+    # Reuse the native client mcp-bridge installs (cached only: no update check
+    # or download on the hook path) and never fall back to the container. If
+    # that client is unavailable, native_host_binary has already said why on
+    # stderr; drop this one event and exit 0 so the agent is never blocked or
+    # shown a failing hook.
+    if NATIVE_HOST_BIN=$(native_host_binary cached) && [ -x "${NATIVE_HOST_BIN}" ]; then
+      exec "${NATIVE_HOST_BIN}" "$@"
+    fi
+    echo "ai-memory: native host client unavailable; lifecycle hook event not captured" >&2
+    exit 0
     ;;
 esac
 
@@ -613,6 +835,8 @@ for var in \
   AI_MEMORY_LLM_PROVIDER \
   AI_MEMORY_LLM_MODEL \
   AI_MEMORY_LLM_BASE_URL \
+  AI_MEMORY_LLM_COMPAT_STREAM \
+  AI_MEMORY_LLM_API_KEY_FILE \
   AI_MEMORY_COPILOT_CLIENT_ID \
   AI_MEMORY_EMBEDDING_PROVIDER \
   AI_MEMORY_EMBEDDING_MODEL \
@@ -623,7 +847,15 @@ for var in \
   AI_MEMORY_HOOK_PLATFORM \
   AI_MEMORY_HOOKS_HOST_ROOT \
   CLAUDE_CONFIG_DIR \
+  CODEX_HOME \
+  COPILOT_HOME \
+  GEMINI_CLI_HOME \
+  GROK_HOME \
+  KIMI_CODE_HOME \
+  KIRO_HOME \
+  HERMES_HOME \
   CLAUDE_CODE_SESSION_ID \
+  MUSE_SESSION_ID \
   ANTHROPIC_API_KEY \
   ANTHROPIC_OAUTH_TOKEN \
   CLAUDE_CODE_OAUTH_TOKEN \
@@ -677,36 +909,6 @@ USER_ARGS=(-u "$(id -u):$(id -g)")
 # a host-reachable URL for config vs. a container-reachable URL for HTTP.
 # (issue #107)
 RENDERS_HOST_CONFIG=0
-WRAPPER_SUBCOMMAND=""
-EXPLICIT_HOST_CONFIG=0
-WRAPPER_ARGS=("$@")
-idx=0
-while [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ]; do
-  arg="${WRAPPER_ARGS[$idx]}"
-  case "${arg}" in
-    --config)
-      EXPLICIT_HOST_CONFIG=1
-      idx=$((idx + 2))
-      ;;
-    --config=*)
-      EXPLICIT_HOST_CONFIG=1
-      idx=$((idx + 1))
-      ;;
-    --data-dir)
-      idx=$((idx + 2))
-      ;;
-    --data-dir=*)
-      idx=$((idx + 1))
-      ;;
-    --*)
-      idx=$((idx + 1))
-      ;;
-    *)
-      WRAPPER_SUBCOMMAND="${arg}"
-      break
-      ;;
-  esac
-done
 WRITES_HOST_FILES=0
 case "${WRAPPER_SUBCOMMAND}" in
     install-mcp | install-hooks | setup-agent)
@@ -714,13 +916,36 @@ case "${WRAPPER_SUBCOMMAND}" in
       WRITES_HOST_FILES=1
       ;;
     # uninstall edits the same host agent-config files the install-*
-    # commands write; backup writes its tarball to a host path. Both go
-    # through the same $HOME/$PWD bind mounts, so they need the same
+    # commands write. Backups and agent-asset restores also write to host
+    # paths through the same $HOME/$PWD bind mounts, so they need the same
     # rootless-Docker UID treatment.
-    install-instructions | install-skills | uninstall | backup)
+    install-instructions | install-skills | uninstall | backup | backup-agents | restore-agents)
       WRITES_HOST_FILES=1
       ;;
 esac
+# A full `uninstall --apply` unwires every hook and MCP entry that reads the
+# host copy of the volume's root bearer, so the copy goes too once the
+# container reports success. A dry run or an `--only` subset keeps it, and so
+# does an interactive run without `--yes`: uninstall then asks for
+# confirmation, and declining prints "aborted." and still exits 0, with
+# nothing removed.
+DROPS_VOLUME_TOKEN=0
+if [ "${WRAPPER_SUBCOMMAND}" = "uninstall" ]; then
+  uninstall_apply=0
+  uninstall_only=0
+  uninstall_yes=0
+  for arg in ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]:$((idx + 1))}"}; do
+    case "${arg}" in
+      --apply) uninstall_apply=1 ;;
+      --only | --only=*) uninstall_only=1 ;;
+      --yes) uninstall_yes=1 ;;
+    esac
+  done
+  if [ "${uninstall_apply}" -eq 1 ] && [ "${uninstall_only}" -eq 0 ] \
+    && { [ "${uninstall_yes}" -eq 1 ] || [ ! -t 0 ]; }; then
+    DROPS_VOLUME_TOKEN=1
+  fi
+fi
 # bootstrap only *reads* host files — the repo bind-mounted at /work and the
 # `.ai-memory.toml` markers under $HOME — but an unmapped UID and a confined
 # SELinux label block reads exactly as hard as writes. The failure is
@@ -730,7 +955,7 @@ esac
 # cannot skip. So readers need the same treatment as writers.
 READS_HOST_FILES=0
 case "${WRAPPER_SUBCOMMAND}" in
-    bootstrap | restore)
+    bootstrap | restore | doctor)
       READS_HOST_FILES=1
       ;;
 esac
@@ -945,6 +1170,15 @@ if [ "${WRAPPER_SUBCOMMAND}" = "completions" ]; then
   trap - EXIT
   [ "${OUTPUT_STATUS}" -eq 141 ] && exit 0
   exit "${OUTPUT_STATUS}"
+fi
+
+if [ "${DROPS_VOLUME_TOKEN}" -eq 1 ]; then
+  if "${DOCKER}" "${HELPER_ARGS[@]}"; then
+    rm -f "${VOLUME_TOKEN_FILE}"
+    exit 0
+  else
+    exit $?
+  fi
 fi
 
 exec "${DOCKER}" "${HELPER_ARGS[@]}"
