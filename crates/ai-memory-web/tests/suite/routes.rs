@@ -842,6 +842,57 @@ async fn web_search_without_a_term_lists_recent_pages() {
     assert!(!empty.contains("most recently updated pages"), "{empty}");
 }
 
+#[tokio::test]
+async fn web_search_without_a_term_filters_recent_pages_before_the_limit() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let project = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let mut matching = new_page(ws, project, "keep.md", "Matching decision", "body");
+    matching.frontmatter_json = serde_json::json!({"kind": "decision"});
+    store.writer.upsert_page(matching).await.unwrap();
+
+    // The ten newest pages each match one of the two filters.
+    for i in 0..10 {
+        let mut newer = new_page(
+            ws,
+            project,
+            &format!("recent-{i}.md"),
+            "Other recent page",
+            "body",
+        );
+        if i % 2 == 0 {
+            newer.frontmatter_json = serde_json::json!({"kind": "decision"});
+            newer.tier = Tier::Episodic;
+        }
+        store.writer.upsert_page(newer).await.unwrap();
+    }
+
+    let web = router(store.reader, wiki);
+    for uri in [
+        "/search?kind=decision&tier=semantic",
+        "/search?scope=default/scratch&kind=decision&tier=semantic",
+    ] {
+        let (status, html) = get_text(&web, uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("Matching decision"),
+            "{uri} omitted the matching page"
+        );
+        assert!(
+            !html.contains("Other recent page"),
+            "{uri} included an unrelated page"
+        );
+    }
+}
+
 async fn search_body_with_pages_at(n: usize, uri: &str) -> String {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
@@ -6745,8 +6796,8 @@ async fn namespace_title_sort_breaks_ties_by_recency() {
         .await
         .unwrap();
     for (path, title) in [
-        ("notes/a-old.md", "Same"),
-        ("notes/z-new.md", "Same"),
+        ("notes/a-old.md", "Äpfel"),
+        ("notes/z-new.md", "äPFEL"),
         ("notes/m-first.md", "Alpha"),
     ] {
         store
@@ -6759,8 +6810,11 @@ async fn namespace_title_sort_breaks_ties_by_recency() {
 
     let (_, body) = get_body(&app, "/w/default/scratch/p/notes/?sort=title").await;
     let at = |p: &str| body.find(p).unwrap_or_else(|| panic!("{p} missing"));
-    assert!(at("m-first.md") < at("z-new.md"), "Alpha before Same");
-    assert!(at("z-new.md") < at("a-old.md"), "newer duplicate first");
+    assert!(at("m-first.md") < at("z-new.md"), "Alpha before Äpfel");
+    assert!(
+        at("z-new.md") < at("a-old.md"),
+        "titles that are equal after Unicode lowercasing sort by recency"
+    );
     assert!(body.contains("aria-current=\"true\""));
 }
 
@@ -7268,12 +7322,17 @@ async fn header_search_carries_the_current_project() {
     }
 }
 
-/// Projects come back newest first; the selector still shows one group per
-/// workspace, in name order, even when recency interleaves the workspaces.
+/// The selector groups and orders projects by name, including projects
+/// with no activity.
 #[tokio::test]
 async fn search_page_scope_selector_groups_each_workspace_once() {
     let (_tmp, store, wiki) = setup().await;
-    for (workspace, project) in [("aaa", "one"), ("zzz", "two"), ("aaa", "three")] {
+    for (workspace, project, has_page) in [
+        ("aaa", "one", true),
+        ("zzz", "two", true),
+        ("aaa", "two", false),
+        ("aaa", "three", true),
+    ] {
         let ws = store
             .writer
             .get_or_create_workspace(workspace)
@@ -7284,9 +7343,11 @@ async fn search_page_scope_selector_groups_each_workspace_once() {
             .get_or_create_project(ws, project, None)
             .await
             .unwrap();
-        wiki.write_page(wiki_req(ws, proj, "notes/a.md", "# A\n\nbody"))
-            .await
-            .unwrap();
+        if has_page {
+            wiki.write_page(wiki_req(ws, proj, "notes/a.md", "# A\n\nbody"))
+                .await
+                .unwrap();
+        }
     }
     let app = router(store.reader.clone(), wiki.clone());
 
@@ -7308,7 +7369,8 @@ async fn search_page_scope_selector_groups_each_workspace_once() {
     };
     assert!(pos(r#"label="aaa""#) < pos(r#"label="zzz""#));
     assert!(pos(r#"value="aaa/one""#) < pos(r#"value="aaa/three""#));
-    assert!(pos(r#"value="aaa/three""#) < pos(r#"label="zzz""#));
+    assert!(pos(r#"value="aaa/three""#) < pos(r#"value="aaa/two""#));
+    assert!(pos(r#"value="aaa/two""#) < pos(r#"label="zzz""#));
 }
 
 #[tokio::test]
