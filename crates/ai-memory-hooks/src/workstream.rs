@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
 use ai_memory_core::{
-    AgentKind, AuthLevel, Capability, FinishManagedRunRequest, FinishManagedRunResponse,
-    LinkManagedRunRequest, ListManagedWorkstreamsRequest, ManagedProjectCandidatesRequest,
+    AgentKind, AuthLevel, CancelManagedRunsByLeaseRequest, CancelManagedRunsByLeaseResponse,
+    Capability, FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
+    ListManagedWorkstreamsRequest, ManagedProjectCandidatesRequest,
     ManagedProjectCandidatesResponse, ManagedProjectScope, ManagedRunContextResponse, ManagedRunId,
     ManagedRunStatus, ManagedWorkstreamSummary, NativeSessionIdentity, NewWorkstreamEvent,
     PrepareManagedRunRequest, PrepareManagedRunResponse, RenameManagedWorkstreamRequest,
@@ -79,6 +80,10 @@ pub(crate) async fn managed_run_owner_stamp(
 pub fn workstream_router(state: WorkstreamState) -> Router {
     Router::new()
         .route("/workstream/runs", post(prepare_run))
+        .route(
+            "/workstream/runs/cancel-by-lease",
+            post(cancel_runs_by_lease),
+        )
         .route("/workstream/runs/{run_id}", get(run_status))
         .route("/workstream/runs/{run_id}/heartbeat", post(heartbeat_run))
         .route("/workstream/runs/{run_id}/cancel", post(cancel_run))
@@ -349,15 +354,25 @@ async fn prepare_run(
             "project_id and repository_identity are mutually exclusive",
         );
     }
+    let trimmed_lease_owner = request.lease_owner.trim();
     if request.workspace.trim().is_empty()
         || request.cwd.trim().is_empty()
         || request.repo_fingerprint.trim().is_empty()
         || request.worktree_fingerprint.trim().is_empty()
-        || request.lease_owner.trim().is_empty()
+        || trimmed_lease_owner.is_empty()
     {
         return error(
             StatusCode::BAD_REQUEST,
             "managed run fields cannot be empty",
+        );
+    }
+    if trimmed_lease_owner
+        .to_ascii_lowercase()
+        .starts_with("hook-attach:")
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "lease_owner prefix hook-attach: is reserved for hook-attached sessions",
         );
     }
     if request.cwd.len() > MAX_CWD_BYTES {
@@ -653,6 +668,139 @@ async fn cancel_run(
     }
 }
 
+async fn cancel_runs_by_lease(
+    State(state): State<WorkstreamState>,
+    level: Option<Extension<AuthLevel>>,
+    viewer: Option<Extension<ai_memory_core::AuthorizedViewer>>,
+    actor: Option<Extension<ai_memory_core::ActorContext>>,
+    user_id: Option<Extension<ai_memory_core::UserId>>,
+    Json(request): Json<CancelManagedRunsByLeaseRequest>,
+) -> Response {
+    if let Err(response) = authorize(level, Capability::NormalWrite) {
+        return response.into_response();
+    }
+    let workspace = request.workspace.trim();
+    let project = request.project.trim();
+    let trimmed_lease = request.lease_owner.trim();
+    if workspace.is_empty() || trimmed_lease.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "workspace and lease_owner cannot be empty",
+        );
+    }
+    for (label, value) in [
+        ("workspace", request.workspace.as_str()),
+        ("project", request.project.as_str()),
+        ("lease_owner", request.lease_owner.as_str()),
+    ] {
+        if value.len() > MAX_NAME_BYTES {
+            return error(StatusCode::BAD_REQUEST, format!("{label} is too long"));
+        }
+    }
+    if request.lease_owner.chars().any(char::is_control) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "lease_owner cannot contain control characters",
+        );
+    }
+    if trimmed_lease.eq_ignore_ascii_case("hook-attach")
+        || trimmed_lease
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hook-attach:"))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "lease_owner prefix hook-attach: is reserved for hook-attached sessions",
+        );
+    }
+    match (request.project_id.is_some(), project.is_empty()) {
+        (true, false) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "project and project_id are mutually exclusive",
+            );
+        }
+        (false, true) => {
+            return error(StatusCode::BAD_REQUEST, "project cannot be empty");
+        }
+        _ => {}
+    }
+    let caller = scope_caller(level, viewer);
+    let resolved_scope = if let Some(project_id) = request.project_id {
+        lookup_project_id_guarded_for_caller(
+            &state.reader,
+            workspace,
+            project_id,
+            caller,
+            ai_memory_store::ProjectAccess::Write,
+        )
+        .await
+    } else {
+        lookup_existing_scope_guarded_for_caller(
+            &state.reader,
+            workspace,
+            project,
+            caller,
+            ai_memory_store::ProjectAccess::Write,
+        )
+        .await
+    };
+    let scope = match resolved_scope {
+        Ok(scope) => scope,
+        Err(failure) if failure.is_forbidden() => {
+            return error(StatusCode::FORBIDDEN, failure.to_string());
+        }
+        Err(failure) if failure.is_not_found() => {
+            return error(StatusCode::NOT_FOUND, failure.to_string());
+        }
+        Err(failure) if failure.is_bad_request() => {
+            return error(StatusCode::BAD_REQUEST, failure.to_string());
+        }
+        Err(ScopeResolutionError::Store(message)) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, message);
+        }
+        Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+    };
+    let actor_context = actor.map_or_else(
+        ai_memory_core::ActorContext::anonymous,
+        |Extension(actor)| actor,
+    );
+    let authority = ai_memory_store::ManagedRunAuthority::from_auth(
+        level.map_or(AuthLevel::Anonymous, |Extension(level)| level),
+        viewer.map(|Extension(viewer)| viewer),
+        user_id.map(|Extension(user_id)| user_id),
+        &actor_context,
+        state.trusted_proxy_identity,
+    );
+    let identity = actor_context.identity_key();
+    let owner_user = match managed_run_owner_stamp(
+        &state.reader,
+        identity.as_ref(),
+        state.trusted_proxy_identity,
+    )
+    .await
+    {
+        Ok(owner) => owner,
+        Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+    };
+    match state
+        .writer
+        .cancel_managed_runs_by_lease_owner(
+            Some(authority),
+            scope.workspace_id,
+            scope.project_id,
+            owner_user,
+            request.lease_owner,
+        )
+        .await
+    {
+        Ok(cancelled_runs) => {
+            Json(CancelManagedRunsByLeaseResponse { cancelled_runs }).into_response()
+        }
+        Err(failure) => store_error_response(failure),
+    }
+}
+
 async fn run_context(
     State(state): State<WorkstreamState>,
     level: Option<Extension<AuthLevel>>,
@@ -743,6 +891,8 @@ struct EventQuery {
     q: String,
     #[serde(default = "default_event_limit")]
     limit: usize,
+    #[serde(default)]
+    before_sequence: Option<i64>,
 }
 
 const fn default_event_limit() -> usize {
@@ -1133,16 +1283,28 @@ async fn search_events(
             return scope_refusal(failure);
         }
     }
-    match state
-        .reader
-        .search_workstream_events(
-            workstream_id,
-            query.q,
-            query.limit.clamp(1, 100),
-            state.sanitizer.clone(),
-        )
-        .await
-    {
+    if query.before_sequence.is_some() && !query.q.trim().is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "before_sequence cannot be combined with a text query",
+        );
+    }
+    let limit = query.limit.clamp(1, 100);
+    let read = match query.before_sequence {
+        Some(cursor) => {
+            state
+                .reader
+                .workstream_events_before(workstream_id, cursor, limit, state.sanitizer.clone())
+                .await
+        }
+        None => {
+            state
+                .reader
+                .search_workstream_events(workstream_id, query.q, limit, state.sanitizer.clone())
+                .await
+        }
+    };
+    match read {
         Ok(mut events) => {
             for event in &mut events {
                 event.native_session_id =
@@ -5898,5 +6060,563 @@ mod tests {
                 "control: AuthLevel::Root must succeed on prepare_run for default/{reserved}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn search_events_before_sequence_pages_validates_and_enforces_scope() {
+        use ai_memory_core::{AuthorizedViewer, NewUser, UserRole, WorkstreamEvent};
+
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let state = test_state(&store, temp.path());
+        store
+            .writer
+            .set_new_project_mode(ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let (ws, project) = seed_scope(&store).await;
+        let run = store
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: false,
+                workspace_id: ws,
+                project_id: project,
+                repo_fingerprint: "repo-before-seq".into(),
+                worktree_fingerprint: "wt-before-seq".into(),
+                cwd: "/repo".into(),
+                agent: AgentKind::Codex,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "launcher".into(),
+            })
+            .await
+            .unwrap();
+        let seeded: Vec<NewWorkstreamEvent> = (1..=5)
+            .map(|idx| NewWorkstreamEvent {
+                event_id: format!("before-seq-{idx}"),
+                agent: AgentKind::Codex,
+                native_session_id: "native-before-seq".into(),
+                source_record_id: Some(format!("rec-{idx}")),
+                kind: WorkstreamEventKind::Message,
+                role: Some("assistant".into()),
+                content: format!("event payload {idx} needle"),
+                occurred_at: None,
+                metadata: serde_json::Value::Null,
+            })
+            .collect();
+        let finish_resp = finish_run(
+            State(state.clone()),
+            None,
+            None,
+            None,
+            None,
+            AxumPath(run.run_id.to_string()),
+            Json(FinishManagedRunRequest {
+                native_session_id: Some("native-before-seq".into()),
+                source_cursor: None,
+                events: seeded,
+                complete: true,
+                checkpoint: Default::default(),
+                exit_code: Some(0),
+                losses: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(finish_resp.status(), StatusCode::OK);
+
+        // (a) Happy path: page backwards by sequence without `q` (newest first).
+        let page1 = search_events(
+            State(state.clone()),
+            None,
+            None,
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: String::new(),
+                limit: 2,
+                before_sequence: Some(5),
+            }),
+        )
+        .await;
+        assert_eq!(page1.status(), StatusCode::OK);
+        let body = to_bytes(page1.into_body(), 64 * 1024).await.unwrap();
+        let events: Vec<WorkstreamEvent> = serde_json::from_slice(&body).unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![4, 3]);
+
+        let page2 = search_events(
+            State(state.clone()),
+            None,
+            None,
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: String::new(),
+                limit: 2,
+                before_sequence: Some(3),
+            }),
+        )
+        .await;
+        assert_eq!(page2.status(), StatusCode::OK);
+        let body = to_bytes(page2.into_body(), 64 * 1024).await.unwrap();
+        let events: Vec<WorkstreamEvent> = serde_json::from_slice(&body).unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![2, 1]);
+
+        // (b) 400 on `before_sequence` combined with a non-blank `q`.
+        let conflict = search_events(
+            State(state.clone()),
+            None,
+            None,
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: "needle".into(),
+                limit: 20,
+                before_sequence: Some(5),
+            }),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(conflict.into_body(), 64 * 1024).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains("before_sequence cannot be combined with a text query"),
+            "unexpected conflict body: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // (c) `before_sequence` with whitespace-only `q` succeeds.
+        let whitespace = search_events(
+            State(state.clone()),
+            None,
+            None,
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: "  \t\n ".into(),
+                limit: 2,
+                before_sequence: Some(4),
+            }),
+        )
+        .await;
+        assert_eq!(whitespace.status(), StatusCode::OK);
+        let body = to_bytes(whitespace.into_body(), 64 * 1024).await.unwrap();
+        let events: Vec<WorkstreamEvent> = serde_json::from_slice(&body).unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![3, 2]);
+
+        // (d) Scope/auth refusal still blocks when `before_sequence` is set.
+        let human = |name: &'static str| {
+            let writer = store.writer.clone();
+            async move {
+                writer
+                    .create_human_user(
+                        NewUser {
+                            username: name.into(),
+                            name: None,
+                            email: None,
+                        },
+                        UserRole::User,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let alice = human("alice").await;
+        let bob = human("bob").await;
+        let carol = human("carol").await;
+        store
+            .writer
+            .grant_memory(alice, project, ai_memory_store::GrantLevel::Write, None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .grant_memory(carol, project, ai_memory_store::GrantLevel::Read, None)
+            .await
+            .unwrap();
+
+        let refused = search_events(
+            State(state.clone()),
+            None,
+            Some(Extension(AuthorizedViewer(bob))),
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: String::new(),
+                limit: 2,
+                before_sequence: Some(5),
+            }),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(refused.into_body(), 64 * 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("event payload"));
+
+        let allowed = search_events(
+            State(state),
+            None,
+            Some(Extension(AuthorizedViewer(carol))),
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: String::new(),
+                limit: 2,
+                before_sequence: Some(5),
+            }),
+        )
+        .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let body = to_bytes(allowed.into_body(), 64 * 1024).await.unwrap();
+        let events: Vec<WorkstreamEvent> = serde_json::from_slice(&body).unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![4, 3]);
+    }
+
+    #[tokio::test]
+    async fn prepare_run_refuses_reserved_hook_attach_lease_owner_prefix() {
+        use tower::ServiceExt as _;
+
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let make_request = |lease_owner: &str| PrepareManagedRunRequest {
+            project_id: None,
+            workspace: "default".into(),
+            project: "acme-api".into(),
+            cwd: "/repo".into(),
+            repo_fingerprint: "a".repeat(64),
+            worktree_fingerprint: "b".repeat(64),
+            legacy_repo_fingerprint: None,
+            legacy_worktree_fingerprint: None,
+            agent: AgentKind::ClaudeCode,
+            automatic_harness: false,
+            available_agents: Vec::new(),
+            workstream: None,
+            new_workstream: None,
+            force_unlock: false,
+            fresh: false,
+            lease_owner: lease_owner.into(),
+            repository_identity: None,
+        };
+
+        for spoofed in [
+            "hook-attach:spoof",
+            "HOOK-ATTACH:spoof",
+            "  hook-attach:spoof  ",
+        ] {
+            let body = serde_json::to_string(&make_request(spoofed)).unwrap();
+            let response = workstream_router(test_state(&store, temp.path()))
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/workstream/runs")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "POST /workstream/runs must refuse reserved hook-attach lease_owner {spoofed:?}"
+            );
+        }
+        let count_after_spoofs: i64 = store
+            .reader
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM managed_runs", [], |r| r.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count_after_spoofs, 0);
+
+        // Legitimate control: non-reserved `launcher:claude` succeeds with 200 OK.
+        let control_body = serde_json::to_string(&make_request("launcher:claude")).unwrap();
+        let control = workstream_router(test_state(&store, temp.path()))
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/workstream/runs")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(control_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(control.status(), StatusCode::OK);
+        let control_bytes = to_bytes(control.into_body(), 64 * 1024).await.unwrap();
+        let prepared: PrepareManagedRunResponse = serde_json::from_slice(&control_bytes).unwrap();
+        assert_eq!(prepared.workstream_name, "default");
+        let stored_owner: String = store
+            .reader
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT lease_owner FROM managed_runs WHERE id = ?1",
+                    [prepared.run_id.as_bytes()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_owner, "launcher:claude");
+    }
+
+    #[tokio::test]
+    async fn cancel_by_lease_enforces_write_grant_operator_scope_and_refuses_hook_attach() {
+        use ai_memory_core::{ActorContext, AuthorizedViewer, IdentityKey, NewUser, UserRole};
+        use ai_memory_store::{AccessMode, GrantLevel};
+        use tower::ServiceExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "restricted-proj", None)
+            .await
+            .unwrap();
+        let other_proj = store
+            .writer
+            .get_or_create_project(ws, "other-proj", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .set_access_mode(proj, AccessMode::Restricted)
+            .await
+            .unwrap();
+
+        let make_user = |name: &str| {
+            let store = &store;
+            let name = name.to_owned();
+            async move {
+                store
+                    .writer
+                    .create_human_user(
+                        NewUser {
+                            username: name,
+                            name: None,
+                            email: None,
+                        },
+                        UserRole::User,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let alice_id = make_user("alice").await;
+        let bob_id = make_user("bob").await;
+        let reader_id = make_user("carol").await;
+        for (uid, role) in [
+            (alice_id, GrantLevel::Write),
+            (bob_id, GrantLevel::Write),
+            (reader_id, GrantLevel::Read),
+        ] {
+            store
+                .writer
+                .grant_memory(uid, proj, role, None)
+                .await
+                .unwrap();
+        }
+        store
+            .writer
+            .grant_memory(alice_id, other_proj, GrantLevel::Write, None)
+            .await
+            .unwrap();
+
+        let alice_owner = IdentityKey::User("alice".into()).storage_key();
+        let bob_owner = IdentityKey::User("bob".into()).storage_key();
+        let jail_a = "host:10:jail-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let jail_b = "host:11:jail-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+        let open_run = |project_id, name: &str, lease: &str, owner: String| {
+            let store = &store;
+            let name = name.to_owned();
+            let lease = lease.to_owned();
+            async move {
+                store
+                    .writer
+                    .prepare_workstream_run_owned(
+                        PrepareWorkstreamRun {
+                            scope_by_id: false,
+                            workspace_id: ws,
+                            project_id,
+                            repo_fingerprint: format!("fp-{name}"),
+                            worktree_fingerprint: format!("wt-{name}"),
+                            cwd: "/repo".into(),
+                            agent: AgentKind::ClaudeCode,
+                            automatic_harness: false,
+                            available_agents: Vec::new(),
+                            selection: WorkstreamSelection::New(name),
+                            lease_owner: lease,
+                        },
+                        Some(owner),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let run_a = open_run(proj, "ws-a", jail_a, alice_owner.clone()).await;
+        let run_sibling = open_run(proj, "ws-sib", jail_b, alice_owner.clone()).await;
+        let run_bob = open_run(proj, "ws-bob", jail_a, bob_owner.clone()).await;
+        let run_other_proj = open_run(other_proj, "ws-other", jail_a, alice_owner.clone()).await;
+
+        let state = test_state(&store, temp.path());
+        let call = |level: AuthLevel,
+                    viewer: Option<ai_memory_core::UserId>,
+                    actor_name: Option<&str>,
+                    project: &str,
+                    lease_owner: &str| {
+            let state = state.clone();
+            let body = serde_json::to_string(&CancelManagedRunsByLeaseRequest {
+                workspace: "default".into(),
+                project: project.into(),
+                project_id: None,
+                lease_owner: lease_owner.into(),
+            })
+            .unwrap();
+            let actor = actor_name.map(|u| ActorContext {
+                user: Some(u.into()),
+                ..ActorContext::anonymous()
+            });
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/workstream/runs/cancel-by-lease")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                req.extensions_mut().insert(level);
+                if let Some(uid) = viewer {
+                    req.extensions_mut().insert(AuthorizedViewer(uid));
+                }
+                if let Some(actor) = actor {
+                    req.extensions_mut().insert(actor);
+                }
+                workstream_router(state).oneshot(req).await.unwrap()
+            }
+        };
+
+        // Anonymous on a restricted project is refused (403 inside the router, matching
+        // `cancel_run`/`heartbeat_run`; bearer middleware answers 401 before the router);
+        // Read-only viewer is 403; bad/hook-attach lease_owner is 400.
+        assert_eq!(
+            call(AuthLevel::Anonymous, None, None, "restricted-proj", jail_a)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                AuthLevel::User,
+                Some(reader_id),
+                Some("carol"),
+                "restricted-proj",
+                jail_a
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        for bad in ["", "  ", "hook-attach:spoof", "HOOK-ATTACH:spoof", "a\nb"] {
+            assert_eq!(
+                call(
+                    AuthLevel::User,
+                    Some(alice_id),
+                    Some("alice"),
+                    "restricted-proj",
+                    bad
+                )
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST,
+                "bad={bad:?}"
+            );
+        }
+
+        // Bob calling cancel-by-lease with `jail_a` cancels ONLY Bob's own run (`run_bob`),
+        // leaving Alice's `run_a` active!
+        let bob_resp = call(
+            AuthLevel::User,
+            Some(bob_id),
+            Some("bob"),
+            "restricted-proj",
+            jail_a,
+        )
+        .await;
+        assert_eq!(bob_resp.status(), StatusCode::OK);
+        let bob_json: CancelManagedRunsByLeaseResponse =
+            serde_json::from_slice(&to_bytes(bob_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(bob_json.cancelled_runs, 1);
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_bob.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "expired"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_a.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+
+        // Alice cancelling `jail_a` in `restricted-proj` expires ONLY `run_a`, leaving
+        // `run_sibling` and `run_other_proj` active!
+        let alice_resp = call(
+            AuthLevel::User,
+            Some(alice_id),
+            Some("alice"),
+            "restricted-proj",
+            jail_a,
+        )
+        .await;
+        assert_eq!(alice_resp.status(), StatusCode::OK);
+        let alice_json: CancelManagedRunsByLeaseResponse =
+            serde_json::from_slice(&to_bytes(alice_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(alice_json.cancelled_runs, 1);
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_a.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "expired"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_sibling.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_other_proj.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
     }
 }

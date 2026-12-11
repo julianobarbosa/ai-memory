@@ -220,6 +220,88 @@ fn api_history_uri(web: &str) -> String {
 // V1: page history and diff
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn history_compare_form_keeps_selected_versions_from_other_pages() {
+    let f = Fixture::new().await;
+    let scope = f.scope("default", "app").await;
+    let path = "notes/paginated.md";
+    let oldest = f
+        .write(scope, path, "# Plan\n\nfirst revision\n", None)
+        .await;
+    let previous = f
+        .write(scope, path, "# Plan\n\nsecond revision\n", None)
+        .await;
+    let latest = f
+        .write(scope, path, "# Plan\n\nthird revision\n", None)
+        .await;
+    let app = f.web();
+    let route = format!("/w/default/app/h/{path}?offset=2&limit=1");
+    let (status, html) = get(&app, &format!("{route}&from={previous}&to={latest}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(html.matches("data-version=").count(), 1);
+    assert!(html.contains(&format!("data-version=\"{oldest}\"")));
+
+    let assert_selected = |html: &str, side: &str, selected: PageId| {
+        let mut checked = html
+            .split("<input ")
+            .filter_map(|tag| tag.split_once('>').map(|(attrs, _)| attrs))
+            .filter(|attrs| {
+                attrs.contains(&format!("name=\"{side}\"")) && attrs.ends_with(" checked")
+            });
+        let attrs = checked
+            .next()
+            .unwrap_or_else(|| panic!("no selected {side} version"));
+        assert!(attrs.contains(&format!("value=\"{selected}\"")));
+        assert!(checked.next().is_none(), "duplicate checked {side} radios");
+    };
+    assert_selected(&html, "from", previous);
+    assert_selected(&html, "to", latest);
+    assert!(html.contains("type=\"hidden\" name=\"offset\" value=\"2\""));
+
+    let (status, html) = get(&app, &format!("{route}&from={oldest}&to={latest}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_selected(&html, "from", oldest);
+    assert_selected(&html, "to", latest);
+    assert!(html.contains("-first revision"));
+    assert!(html.contains("+third revision"));
+}
+
+/// Following a row's comparison keeps that row on screen even when it is on
+/// an older page of the version listing.
+#[tokio::test]
+async fn history_compare_link_keeps_the_current_listing_page() {
+    let f = Fixture::new().await;
+    let scope = f.scope("default", "app").await;
+    let path = "notes/plan.md";
+    f.write(scope, path, "first revision\n", None).await;
+    let middle = f.write(scope, path, "second revision\n", None).await;
+    f.write(scope, path, "third revision\n", None).await;
+
+    let app = f.web();
+    let (status, listing) = get(&app, &format!("/w/default/app/h/{path}?offset=1&limit=1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = listing
+        .split_once(&format!("data-version=\"{middle}\""))
+        .unwrap()
+        .1;
+    let (href, _) = row
+        .split_once("href=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap();
+    let (status, compared) = get(
+        &app,
+        &format!("/{}", href.replace("&amp;", "&").replace("&#38;", "&")),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(compared.contains("-first revision") && compared.contains("+second revision"));
+    assert_eq!(compared.matches("data-version=").count(), 1);
+    assert!(compared.contains(&format!("data-version=\"{middle}\"")));
+}
+
 /// K supersessions leave K+1 versions, listed newest first in both views, and
 /// the default diff is the latest against the version it replaced.
 #[tokio::test]

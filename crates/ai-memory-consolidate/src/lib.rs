@@ -31,6 +31,7 @@ pub mod profile;
 pub mod projection;
 mod prompt_template;
 mod slug_digest;
+pub mod source_files;
 pub mod sweep;
 pub mod types;
 
@@ -52,6 +53,7 @@ pub use auto_improve::{
 pub use auto_improve_schedule::{
     ScheduledAutoImproveSettings, ScheduledAutoImproveTickOutcome,
     initialize_auto_improve_scheduler_scopes, run_auto_improve_scheduler_tick,
+    run_auto_improve_scheduler_tick_until,
 };
 pub use auto_improve_telemetry::{
     AutoImproveTelemetryFinding, AutoImproveTelemetryParams, AutoImproveTelemetryReport,
@@ -74,7 +76,7 @@ pub use consolidator::{
     DEFAULT_CONSOLIDATION_MAX_OUTPUT_TOKENS, MIN_CONSOLIDATION_MAX_INPUT_TOKENS,
     MIN_CONSOLIDATION_MAX_OUTPUT_TOKENS, SessionPageConsolidation, build_batch_request,
     disambiguate_colliding_session_title, effective_input_chars, existing_session_page_titles,
-    redacted_error_summary,
+    min_chunk_input_chars, redacted_error_summary,
 };
 pub use curator::{
     CuratorFinding, CuratorParams, CuratorReport, render_curator_report_markdown,
@@ -96,11 +98,15 @@ pub use lint::{
     LintOptions, LintReport, run_lint, stale_days_for,
 };
 pub use output_language::with_output_language;
+pub use source_files::{
+    CodeStaleDrift, CodeStaleStatus, RepoDiffError, changed_files_in_repo, has_git_repository,
+    inspect_source_files_in_repo,
+};
 pub use sweep::{
     ColdClusterDedup, CompactedPage, DEFAULT_OBSERVATION_PRUNE_BATCH, EmbeddingCoord, EvictedPage,
     LedgerRetention, MergedCluster, ObservationRetention, SweepError, SweepReport, run_sweep,
     run_sweep_with_breadth, run_sweep_with_compaction, run_sweep_with_hygiene,
-    run_sweep_with_ledgers, run_sweep_with_options,
+    run_sweep_with_ledgers, run_sweep_with_options, run_sweep_with_token_tool_retention,
 };
 pub use types::{
     ConsolidatedBatch, ConsolidatedPage, ConsolidatedPageUpdate, ConsolidationOutcome, PageKind,

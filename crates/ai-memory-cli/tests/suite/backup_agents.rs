@@ -48,6 +48,102 @@ fn command_with_env(home: &Path, cwd: &Path) -> Command {
     command
 }
 
+#[test]
+fn empty_agent_backup_reports_reserved_status_only_when_requested() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let destination = home.path().join("agents.tar.gz");
+    let status_env = "AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS";
+    let run_backup = |wrapper_status, dry_run| {
+        let mut command = command_with_env(home.path(), project.path());
+        command
+            .args([
+                "--language",
+                "en",
+                "backup-agents",
+                "--agents",
+                "claude",
+                "--scope",
+                "project",
+                "--to",
+            ])
+            .arg(&destination)
+            .env_remove(status_env);
+        if wrapper_status {
+            command.env(status_env, "1");
+        }
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.output().unwrap()
+    };
+
+    assert!(run_backup(false, false).status.success());
+    let empty = run_backup(true, false);
+    assert_eq!(empty.status.code(), Some(42));
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("No AI agent assets detected"));
+    assert!(run_backup(true, true).status.success());
+    assert!(!destination.exists());
+
+    fs::write(&destination, b"previous archive bytes").unwrap();
+    assert_eq!(run_backup(true, false).status.code(), Some(42));
+    assert_eq!(fs::read(&destination).unwrap(), b"previous archive bytes");
+
+    fs::write(project.path().join("CLAUDE.md"), "# Test instructions").unwrap();
+    let written = run_backup(true, false);
+    assert!(written.status.success(), "{written:?}");
+    assert!(fs::read(&destination).unwrap().starts_with(&[0x1f, 0x8b]));
+}
+
+// Sparse files keep this cheap: the selection is refused from metadata
+// before any asset is read, so the 525 MiB are never touched.
+#[cfg(unix)]
+#[test]
+fn oversized_agent_backup_keeps_the_previous_archive() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let destination = home.path().join("agents.tar.gz");
+    let backup = || {
+        command_with_env(home.path(), project.path())
+            .args([
+                "--language",
+                "en",
+                "backup-agents",
+                "--agents",
+                "claude",
+                "--scope",
+                "project",
+                "--to",
+            ])
+            .arg(&destination)
+            .output()
+            .unwrap()
+    };
+
+    fs::write(project.path().join("CLAUDE.md"), "# Test instructions").unwrap();
+    assert!(backup().status.success());
+    let previous_archive = fs::read(&destination).unwrap();
+
+    let skills = project.path().join(".claude/skills/example");
+    fs::create_dir_all(&skills).unwrap();
+    // Each sparse file fits the per-asset limit, but the payload as a
+    // whole exceeds the restore limit even though gzip makes it small.
+    for index in 0..5 {
+        fs::File::create(skills.join(format!("resource-{index}.bin")))
+            .unwrap()
+            .set_len(105 * 1024 * 1024)
+            .unwrap();
+    }
+
+    let rejected = backup();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("restore payload limit"));
+    assert!(!String::from_utf8_lossy(&rejected.stdout).contains("Backed up"));
+    assert_eq!(fs::read(&destination).unwrap(), previous_archive);
+}
+
 fn claude_desktop_config_in(home: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {

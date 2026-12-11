@@ -100,9 +100,15 @@ pub async fn run(config: &Config, config_path: Option<&Path>, args: UpgradeArgs)
 
 /// Refresh staged and generated integrations from the replacement process.
 /// This is reached only through the hidden `upgrade-refresh-hooks` command.
+///
+/// The refresh rewrites persisted hook credentials, so it reads them through
+/// [`Config::for_persistent_wiring`]: an ambient `AI_MEMORY_AUTH_TOKEN` cannot
+/// replace a configured `[auth].bearer_token_file`, while an env-only install
+/// still refreshes with its env token (#2762).
 pub(crate) fn refresh_after_replace(config: &Config) -> Result<()> {
-    refresh_staged_hooks(config)?;
-    refresh_generated_integrations(config);
+    let config = config.for_persistent_wiring();
+    refresh_staged_hooks(&config)?;
+    refresh_generated_integrations(&config);
     Ok(())
 }
 
@@ -357,14 +363,16 @@ fn package_managed_refusal(exe: &Path) -> Option<String> {
         ));
     }
     let path_str = exe.to_string_lossy();
-    for prefix in package_managed_prefixes() {
-        if path_str.starts_with(prefix) {
-            return Some(format!(
-                "refusing to self-upgrade a package-managed install at {}; \
-                 use your package manager (Homebrew, AUR, apt, …) instead",
-                exe.display()
-            ));
-        }
+    if crate::install_layout::is_homebrew_cellar_path(exe)
+        || package_managed_prefixes()
+            .iter()
+            .any(|prefix| path_str.starts_with(prefix))
+    {
+        return Some(format!(
+            "refusing to self-upgrade a package-managed install at {}; \
+             use your package manager (Homebrew, AUR, apt, …) instead",
+            exe.display()
+        ));
     }
     None
 }
@@ -1920,6 +1928,25 @@ mod tests {
         );
     }
 
+    /// #2762: the replacement process inherits the caller's environment
+    /// untouched. Which token it persists is decided once, by
+    /// `Config::for_persistent_wiring` in `refresh_after_replace`; clearing
+    /// `AI_MEMORY_AUTH_TOKEN` here would also drop it for an install whose only
+    /// credential it is, so a rotated env token would never reach the hooks.
+    #[test]
+    fn replacement_refresh_command_forwards_the_callers_auth_token() {
+        let exe = Path::new("/opt/ai-memory/bin/ai-memory");
+        let data = Path::new("/srv/memory-data");
+        let command = replacement_refresh_command(exe, data, None);
+
+        let overridden: Vec<_> = command.get_envs().map(|(key, _)| key.to_owned()).collect();
+        assert!(
+            overridden.is_empty(),
+            "the refresh command must not add, change or clear environment variables: \
+             {overridden:?}"
+        );
+    }
+
     /// The rerun hint must be the command that ran, pasteable as is: every
     /// argument it was given (`--config` included), each quoted for the
     /// native shell, and canonical Windows paths without the `\\?\` prefix.
@@ -2081,8 +2108,14 @@ mod tests {
 
     #[test]
     fn homebrew_is_package_managed() {
-        let exe = Path::new("/opt/homebrew/bin/ai-memory");
-        assert!(package_managed_refusal(exe).is_some());
+        for exe in [
+            "/opt/homebrew/bin/ai-memory",
+            "/opt/homebrew/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+            "/usr/local/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+            "/srv/custom-homebrew/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+        ] {
+            assert!(package_managed_refusal(Path::new(exe)).is_some(), "{exe}");
+        }
     }
 
     #[test]

@@ -3,7 +3,9 @@
 `ai-memory run` is an opt-in launcher that lets one logical coding session move
 between Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro
 CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI, and Gemini CLI. Direct agent launches
-keep their existing ai-memory behavior. There is no global mode toggle and no
+keep their existing ai-memory behavior unless a repository opts into
+[hook-driven workstream attach](#hook-driven-attach-for-direct-claude-launches)
+in `.ai-memory.toml`. There is no global mode toggle and no
 `switch` command: using `run` selects the current workstream and transparently
 creates or resumes the correct native session for the requested harness.
 
@@ -85,6 +87,55 @@ native argv, which keeps OMP's own profile selector unambiguous:
 ```bash
 ai-memory run --profile work omp --profile omp-work
 ```
+
+## Hook-driven attach for direct Claude launches
+
+GUI and IDE hosts that spawn Claude Code directly — the Claude desktop app
+(Code tab), VS Code / JetBrains extensions, and `claude.ai/code` Remote Control
+— have no wrapper executable setting for `ai-memory run`. A repository can opt
+direct Claude Code launches into managed workstreams through `.ai-memory.toml`:
+
+```toml
+[workstream]
+attach_direct_launches = true
+# select = "newest"       # "newest" (default) | "new" | "<name>"
+# lease_idle_secs = 900   # clamped to 60..=86400 seconds
+```
+
+Without `attach_direct_launches = true`, direct launches stay unmanaged. When
+enabled (and no `AI_MEMORY_RUN_ID` wrapper lease is present — `ai-memory run`
+always wins):
+
+- **`SessionStart` attaches and injects unseen ledger context:** the host hook
+  computes the checkout's `repo_fingerprint` and `worktree_fingerprint` and
+  requests attachment on `GET /handoff`. By default (`select = "newest"`), the
+  session joins the newest workstream in that exact checkout and operator scope
+  if its lease is free; if another active session holds that lease, ai-memory
+  never steals it — it opens a fresh `attach-<id>` workstream and notes that in
+  the startup context. `select = "new"` always opens a fresh per-session
+  workstream; `select = "<name>"` selects or creates that named workstream.
+- **Per-event lease renewal and idle lapse:** every hook event (`UserPromptSubmit`,
+  `PreToolUse`, `PostToolUse`, `Stop`) renews the attached lease by
+  `lease_idle_secs` (default `900`, 15 minutes). If a desktop session sits idle
+  past `lease_idle_secs` and another session claims the workstream, the next
+  `UserPromptSubmit` in the old session surfaces a one-time notice that the
+  workstream moved on and continues cleanly as an unattached direct session; if
+  nothing else claimed the workstream during the pause, the session resumes its
+  workstream seamlessly.
+- **Incremental `Stop` import and optional `SessionEnd` release:** after each
+  turn (`Stop`), the host hook exports only the unseen tail of the local Claude
+  transcript (tracked via `source_cursor`, filtered through `[capture]
+  ignore_paths`, and scrubbed before persistence) into the workstream ledger, so
+  continuity never depends on `SessionEnd` firing when a desktop tab is archived.
+  When `SessionEnd` does fire, it imports any remaining delta, records the Git
+  checkpoint, releases the lease immediately, and suppresses a duplicate legacy
+  handoff baton.
+- **Bidirectional cross-harness continuity:** a later `ai-memory run codex` (or
+  any supported `run` harness) in the same checkout receives the desktop Claude
+  session's portable turns, and a direct Claude desktop session receives turns
+  written by an earlier `ai-memory run` session. Attachment requires
+  `ProjectAccess::Write` on the resolved project and refuses non-root proxy
+  writes to reserved scopes (`_global`, `_profile`).
 
 **Multiple Claude accounts (e.g. Corporate and Personal).** Any harness name
 starting with `claude` is accepted (`claude-corp`, `claude-personal`, ...)
@@ -247,7 +298,7 @@ ai-memory run [--workspace NAME] [--project NAME]
               [--workstream NAME [--or-new] | --new NAME] [--executable PATH]
               [--yolo] [--fresh] [--force-unlock] [--no-exit-prompt] [--profile NAME]
               [--env KEY=VALUE]... [--env-file PATH] [--require-server]
-              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity|copilot]
+              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity|copilot|gemini]
               [native arguments...]
 ```
 
@@ -612,6 +663,18 @@ that session is linked instead. The launcher never picks it on its own, and
 it cannot tell whether that session is open in another terminal or linked to
 another workstream; adoption stays a bootstrap operation.
 
+If you fork a Codex session and the original is still linked to the
+workstream, `ai-memory run codex` still resumes the original. To switch the
+same workstream to the fork, run this from the same checkout:
+
+```bash
+ai-memory run codex resume <fork-session-id>
+```
+
+When the managed run finishes successfully, the fork becomes the workstream's
+current Codex session. Later runs without a session ID resume the fork. The
+workstream keeps the history it already imported from the original.
+
 ## What happens on each run
 
 1. The host client resolves the normal workspace/project scope and a stable
@@ -725,10 +788,14 @@ searchable from inside a managed agent process:
 ```bash
 ai-memory workstream-search "scope resolver decision"
 ai-memory workstream-search --limit 50 --json "failed migration"
+ai-memory workstream-search --before-sequence 42 --limit 20
 ```
 
 `AI_MEMORY_WORKSTREAM_ID` supplies the id automatically inside the child. From
-another shell, pass `--workstream-id <uuid>` explicitly. Search results preserve
+another shell, pass `--workstream-id <uuid>` explicitly. Pass
+`--before-sequence <seq>` without a text query to page backwards through events
+older than `<seq>` (combining `--before-sequence` with a non-blank text query is
+rejected). Search results preserve
 the source harness, role, event sequence, and content. Historical tool activity
 is labelled completed evidence and must never be replayed as a pending call.
 
@@ -942,7 +1009,7 @@ change does not add an atomic disk/SQL seal or change lease/retry policy.
 | Kimi Code | native default creation | `--session <id>` | `$KIMI_CODE_HOME/sessions/*/*/agents/main/wire.jsonl` |
 | Command Code | native default creation | `--session <uuid>` | `~/.commandcode/projects/*/<uuid>.jsonl` |
 | Kiro CLI v2 | native default creation | `--resume-id <uuid>` | `$KIRO_HOME/sessions/cli/<uuid>.jsonl` (+ sibling `<uuid>.json` metadata) |
-| Kiro CLI v3 | native default creation with `--v3` | `--v3 --resume-id <sess_uuid>` | `$KIRO_HOME/sessions/<checkout-bucket>/<sess_uuid>/messages.jsonl` (+ sibling `session.json` metadata) |
+| Kiro CLI v3 | native default creation with `--v3` | `--v3 --resume-id <v3_id>` | `$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/messages.jsonl` (+ sibling `session.json` metadata; `<v3_id>` is `sess_<uuid>` or v2-migrated `cli_<uuid>_<suffix>`) |
 | OMP | native default creation | `--resume=<id>` | `<agent dir>/sessions/**/*.jsonl`, or the XDG session directory described below |
 | Grok Build CLI | generated `--session-id` | `--resume <id>` | `$GROK_HOME/sessions/*/*/chat_history.jsonl` |
 | Antigravity CLI | native default creation | `--conversation <id>` | `~/.gemini/antigravity-cli/conversations/<id>.db` metadata; user prompts from `history.jsonl`, falling back to that conversation's bounded `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` for print mode (assistant and tool steps come from lifecycle-hook capture) |
@@ -1118,7 +1185,7 @@ OMP currently needs no added flag. ai-memory does not add a duplicate when the
 translated native flag is already present.
 
 Managed support is intentionally narrower than the general integration matrix.
-IBM Bob, Gemini CLI, Devin CLI, Cursor, and other agents may
+IBM Bob, Devin CLI, Cursor, and other agents may
 have MCP or lifecycle-hook support without native managed resume. Contributors
 adding another managed harness must follow the [managed-harness contribution
 protocol](managed-harness-contributions.md), including read-only extraction,
@@ -1200,8 +1267,9 @@ Kiro's version-aware adapter was live-tested with authenticated Kiro CLI
 2.16.2 in both engines. V2 uses UUID session IDs and the flat
 `$KIRO_HOME/sessions/cli/<uuid>.json` plus `<uuid>.jsonl` store with v1
 `Prompt`, `AssistantMessage`, and `ToolResults` events. V3 uses incompatible
-`sess_<uuid>` IDs and nested
-`$KIRO_HOME/sessions/<checkout-bucket>/<sess_uuid>/session.json` plus
+`sess_<uuid>` IDs (or `cli_<uuid>_<suffix>` for v2 sessions migrated by the v3
+engine) and nested
+`$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/session.json` plus
 `messages.jsonl`; accepted metadata is limited to `schemaVersion = 1.0.0`,
 `dataModelVersion = 1`, an exact directory/id match, and a `workspacePaths`
 entry resolving to the current checkout. The v3 visible-event allowlist is
@@ -1214,8 +1282,10 @@ linked `--resume-id` is injected, and the incompatible engine flavor is also
 stored in the opaque incremental cursor. Explicit `--v3`, v3-only `--mode`,
 or `--agent-engine v3` selects v3. Both `--v2` and `--agent-engine v2` select
 v2, even when the workstream last used v3. An unknown engine value remains
-passthrough. Once a v3 session is linked, a later plain `ai-memory run kiro`
-recovers that engine transparently. Kiro CLI 2.16.2 wrote v3 sessions below the default
+passthrough. Once a v3 session is linked (or when Kiro's `chat.agentEngine = "v3"` setting
+creates a v3 session or migrates a linked v2 `<uuid>` into a checkout-verified
+`cli_<uuid>_<suffix>` copy), a later plain `ai-memory run kiro` recovers that
+v3 engine and migrated session ID transparently. Kiro CLI 2.16.2 wrote v3 sessions below the default
 `~/.kiro/sessions` even when `KIRO_HOME` redirected other state, so ai-memory
 checks the configured v3 root first and that default root as a compatibility
 fallback. If a linked session exists only in the fallback, ai-memory removes
@@ -1372,9 +1442,13 @@ the conflict remains and concurrent writers are still rejected.
 
 ### Lease recovery
 
-A launcher that dies without releasing its lease (killed, its terminal
-closed, or a sandbox such as ai-jail torn down) leaves the workstream held
-until that lease lapses. An interactive relaunch (stdin and stderr are
+A launcher that dies abruptly without releasing its lease (`SIGKILL` or a host
+crash) leaves the workstream held until that lease lapses. Normal terminal
+interrupts and termination signals (`SIGINT`, `SIGTERM`, `SIGHUP`) release the
+lease immediately in both `--no-jail` and `--jail` modes: under `--jail`, the
+outer host process supervises `ai-jail` with a per-launch lease identifier and
+expires any still-active lease for that launch if the sandbox tears down the
+inner process before `/finish` can run. An interactive relaunch (stdin and stderr are
 terminals) no longer fails on that: the conflict reports the lease's expiry, so
 ai-memory says who holds it and waits for it to lapse (at most one lease,
 ~90 seconds; `Ctrl+C` aborts), then starts normally. If the holder renews the

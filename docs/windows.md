@@ -343,6 +343,35 @@ Without `ai-memory setup`, the server runs only while a terminal is open. To
 keep it up, run `setup` or continue to [Scenario
 E](#scenario-e-keep-the-server-running-native-windows-service).
 
+### If Smart App Control blocks `ai-memory.exe`
+
+Release binaries are not Authenticode-signed yet (see the code-signing item
+under [the exit criteria](#support-tier-experimental--supported-exit-criteria)).
+Smart App Control decides on an unsigned executable from Microsoft's cloud
+reputation for that file, so it can start blocking a binary that ran the day
+before. The block shows up as Code Integrity events 3033 and 3077 under
+`Microsoft-Windows-CodeIntegrity/Operational` with status `0xC0E90002`. A
+server that is already running keeps serving; every new `ai-memory.exe`
+process (the CLI, native hooks, a scheduled `backup`) fails to start.
+
+There is no publisher to check on an unsigned file. What you can check is
+that the zip is the one the release published:
+
+```powershell
+$Zip = "$env:TEMP\ai-memory.zip"   # the ai-memory-windows-x86_64.zip you installed from
+Invoke-WebRequest `
+    -Uri "https://github.com/akitaonrails/ai-memory/releases/download/<tag>/ai-memory-windows-x86_64.zip.sha256" `
+    -OutFile "$Zip.sha256"
+$Expected = ((Get-Content "$Zip.sha256" -Raw) -split '\s+')[0]
+(Get-FileHash $Zip -Algorithm SHA256).Hash -eq $Expected
+```
+
+Smart App Control has no per-app exception. Short of turning it off, run
+ai-memory inside WSL2 ([Scenario A](#scenario-a-everything-inside-wsl2)),
+where the Linux binary is not evaluated by Windows Code Integrity. Signed
+Windows releases are tracked in
+[#2772](https://github.com/akitaonrails/ai-memory/issues/2772).
+
 ## Scenario D: Native Windows Source Build
 
 Use this when developing ai-memory itself on Windows or when you do not
@@ -547,19 +576,25 @@ product updates, so an agent that works today can start failing after one.
 One agent failing while another on the same machine works points at this
 cause rather than at the server.
 
-**Symptoms.** `ai-memory mcp-bridge` or `ai-memory hook` fails with an HTTP
-decoding error such as `Invalid chunk size line: missing size digit`. The
-response arrives with `Transfer-Encoding: chunked` in place of
-`Content-Length`, but the body is not chunk-encoded. The same request from a
-terminal you opened yourself succeeds. MCP tools and hook capture stop
-together, and only for the agent the product protects.
+**Symptoms.** `ai-memory mcp-bridge`, `ai-memory call`, `ai-memory setup`, or
+`ai-memory hook` fails with an HTTP decoding error such as
+`Invalid chunk size line: missing size digit`. The response arrives with
+`Transfer-Encoding: chunked` in place of `Content-Length`, but the body is not
+chunk-encoded. Small or empty responses — such as `GET /healthz` or an empty
+`202 Accepted` reply from `POST /hook` — can keep working while `POST /mcp`
+fails, so health checks and fire-and-forget hook capture may look healthy even
+while MCP initialization breaks. The same request from a terminal you opened
+yourself succeeds.
 
 **How to tell.** Look for the agent in the product's list of protected AI
-tools (in Norton: Safe AI, the tab listing your AI tools). If the error goes away after you turn the
+tools (in Norton: **Safe AI**, the tab listing your AI tools). If the error goes away after you turn the
 feature off and restart the agent, the product was the cause.
 
-**What to do.** Turn the feature off (in Norton, switch off Safe AI), then
-restart the agent so the bridge reconnects. This is a different problem from
+**What to do.** Turn the feature off (in Norton, switch off **Safe AI**), then
+restart the agent so the bridge reconnects. Adding an Antivirus file or folder
+exclusion for `ai-memory.exe` does **not** disable **Safe AI**, because the
+filter intercepts network traffic of the parent AI application rather than
+scanning `ai-memory.exe` on disk. This is also a different problem from
 the untrusted interception root in
 [HTTPS via a reverse proxy](https-via-proxy.md#outbound-llm-calls-fail-behind-a-tls-inspecting-firewall):
 it happens on plain HTTP as well, and installing the product's root

@@ -49,7 +49,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, ServerProbe, probe_server};
-use crate::install_layout::scoop_current_links;
+use crate::install_layout::{homebrew_links, is_homebrew_cellar_path, scoop_current_links};
 
 /// How long `setup` waits for a service it just started to answer.
 const SERVICE_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -505,32 +505,8 @@ fn service_exe(invoked: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> PathBu
 fn is_versioned_package_path(path: &Path) -> bool {
     let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
     parts.windows(2).any(|pair| pair == ["nix", "store"])
-        || cellar_index(&parts).is_some()
+        || is_homebrew_cellar_path(path)
         || !scoop_current_links(path).is_empty()
-}
-
-/// The index of a `Cellar` component followed by `<formula>/<version>/...`.
-fn cellar_index(parts: &[&std::ffi::OsStr]) -> Option<usize> {
-    parts
-        .iter()
-        .position(|part| *part == "Cellar")
-        .filter(|index| parts.len() > index + 3)
-}
-
-/// Homebrew's version-independent links to a `<prefix>/Cellar/<formula>/
-/// <version>/<rest>` file: `<prefix>/opt/<formula>/<rest>` (what Homebrew's
-/// own services use) and `<prefix>/<rest>`.
-fn homebrew_links(resolved: &Path) -> Vec<PathBuf> {
-    let parts: Vec<_> = resolved.components().map(|part| part.as_os_str()).collect();
-    let Some(index) = cellar_index(&parts) else {
-        return Vec::new();
-    };
-    let prefix: PathBuf = parts[..index].iter().collect();
-    let rest: PathBuf = parts[index + 3..].iter().collect();
-    vec![
-        prefix.join("opt").join(parts[index + 1]).join(&rest),
-        prefix.join(rest),
-    ]
 }
 
 /// Decide the service step. An ai-memory server answering with no unit of ours
@@ -1171,6 +1147,7 @@ fn wire_mcp_and_hooks(
                 config_file: None,
                 session_aware: false,
                 flavor: None,
+                tool_profile: None,
                 token_env_var: false,
                 stdio_bridge: false,
                 bridge_data_dir: None,
@@ -1258,7 +1235,6 @@ async fn probe_setup_server(endpoint: &ServerEndpoint) -> SetupProbe {
 /// than in the agent's first session.
 async fn memory_status(config: &Config) -> Result<()> {
     let i18n = &config.i18n;
-    use rmcp::ServiceExt as _;
     use rmcp::model::CallToolRequestParams;
 
     let url = install_mcp::mcp_server_url_from_base(&config.server_url);
@@ -1268,10 +1244,12 @@ async fn memory_status(config: &Config) -> Result<()> {
         config.auth.bearer_token.as_deref(),
         None,
     )?;
-    let client = ()
-        .serve(transport)
-        .await
-        .with_context(|| format!("connecting to {}", crate::http_client::display_url(&url)))?;
+    let client = super::mcp_bridge::connect_upstream_mcp(
+        transport,
+        || format!("connecting to {}", crate::http_client::display_url(&url)),
+        None,
+    )
+    .await?;
     let result = client
         .peer()
         .call_tool(CallToolRequestParams::new("memory_status"))
