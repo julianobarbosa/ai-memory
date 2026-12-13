@@ -23,7 +23,7 @@ sync:
     set -euo pipefail
 
     echo "==> Checking working tree status..."
-    DIRTY_CHANGES=$(git status --porcelain | grep -v -E '^[?]{2} (justfile|mise\.toml)$' || true)
+    DIRTY_CHANGES=$(git status --porcelain | grep -v -E '^[?]{2} (justfile|mise\.toml|skills-lock\.json)$|^ M \.gitignore$' || true)
     if [ -n "$DIRTY_CHANGES" ]; then
         echo "Error: Working directory has uncommitted tracked changes or untracked files:" >&2
         echo "$DIRTY_CHANGES" >&2
