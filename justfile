@@ -21,9 +21,10 @@ default:
 sync:
     #!/usr/bin/env bash
     set -euo pipefail
+    source "{{justfile_directory()}}/scripts/just-sync-helpers.sh"
 
     echo "==> Checking working tree status..."
-    DIRTY_CHANGES=$(git status --porcelain | grep -v -E '^[?]{2} (justfile|mise\.toml)$' || true)
+    DIRTY_CHANGES=$(just_sync_dirty_changes)
     if [ -n "$DIRTY_CHANGES" ]; then
         echo "Error: Working directory has uncommitted tracked changes or untracked files:" >&2
         echo "$DIRTY_CHANGES" >&2
@@ -34,7 +35,7 @@ sync:
     CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
     if [ "$CURRENT_BRANCH" != "{{ branch }}" ]; then
         echo "==> Switching branch: $CURRENT_BRANCH -> {{ branch }}"
-        git checkout {{ branch }}
+        just_sync_checkout {{ branch }}
     fi
 
     echo "==> Fetching remotes ({{ origin }} and {{ upstream }})..."
@@ -44,7 +45,7 @@ sync:
     BEHIND_ORIGIN=$(git rev-list --count HEAD..{{ origin }}/{{ branch }})
     if [ "$BEHIND_ORIGIN" -gt 0 ]; then
         echo "==> Fast-forwarding local '{{ branch }}' to '{{ origin }}/{{ branch }}' ($BEHIND_ORIGIN commits behind)..."
-        git merge --ff-only {{ origin }}/{{ branch }}
+        just_sync_merge {{ origin }}/{{ branch }} --ff-only
     fi
 
     BEHIND_UPSTREAM=$(git rev-list --count HEAD..{{ upstream }}/{{ branch }})
@@ -52,11 +53,15 @@ sync:
         echo "==> Local '{{ branch }}' is already up to date with '{{ upstream }}/{{ branch }}'."
     else
         echo "==> Merging '{{ upstream }}/{{ branch }}' ($BEHIND_UPSTREAM commits behind)..."
-        if ! git merge {{ upstream }}/{{ branch }}; then
-            echo "" >&2
-            echo "==> Merge conflict detected!" >&2
-            echo "    Fix the conflicts and run 'git commit' to complete the merge," >&2
-            echo "    or run 'just abort' to cancel and return to previous state." >&2
+        if ! just_sync_merge {{ upstream }}/{{ branch }}; then
+            if just_sync_merge_in_progress; then
+                echo "" >&2
+                echo "==> Merge conflict detected!" >&2
+                echo "    Fix the conflicts and run 'git commit' to complete the merge," >&2
+                echo "    or run 'just abort' to cancel and return to previous state." >&2
+            else
+                echo "==> Git refused to start the merge. See its error above; no merge is in progress." >&2
+            fi
             exit 1
         fi
         echo "==> Successfully merged '{{ upstream }}/{{ branch }}'."
@@ -84,7 +89,8 @@ fetch:
 abort:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ -f .git/MERGE_HEAD ]; then
+    source "{{justfile_directory()}}/scripts/just-sync-helpers.sh"
+    if just_sync_merge_in_progress; then
         echo "==> Aborting in-progress merge..."
         git merge --abort
         echo "==> Merge aborted."

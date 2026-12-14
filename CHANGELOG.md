@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Allowed local `.gitignore` edits and an untracked `skills-lock.json` during
+  `just sync`, while protecting ignored files from checkout or merge overwrite
+  and distinguishing a refused merge from an active conflict. (#6)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
