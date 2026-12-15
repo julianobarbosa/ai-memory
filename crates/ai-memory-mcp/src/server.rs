@@ -1097,6 +1097,21 @@ fn bounded_query_filter<'a>(
     )
 }
 
+/// A `path_prefix` is matched literally, as `memory_recent` matches it: a
+/// nonblank value keeps its spaces, so `"reports/weekly "` never also admits
+/// `reports/weekly-summary.md`. Only an all-blank value means no filter (#2876).
+fn literal_query_filter<'a>(
+    name: &str,
+    value: Option<&'a str>,
+    max_len: usize,
+) -> Result<Option<&'a str>, McpError> {
+    validate_query_filter(
+        name,
+        value.filter(|value| !value.trim().is_empty()),
+        max_len,
+    )
+}
+
 fn validate_query_filter<'a>(
     name: &str,
     value: Option<&'a str>,
@@ -1136,8 +1151,14 @@ fn retrieval_filters_json(
     };
     set("kind", args.kind.as_deref());
     set("tier", args.tier.as_deref());
-    set("path_prefix", args.path_prefix.as_deref());
     set("tag", args.tag.as_deref());
+    // Recorded as matched: literally, not trimmed (#2876).
+    if let Some(prefix) = args.path_prefix.as_deref().filter(|v| !v.trim().is_empty()) {
+        map.insert(
+            "path_prefix".to_string(),
+            serde_json::Value::String(prefix.to_string()),
+        );
+    }
     if include_expired {
         map.insert("include_expired".to_string(), serde_json::Value::Bool(true));
     }
@@ -1159,7 +1180,7 @@ fn query_page_filter(args: &QueryArgs) -> Result<ai_memory_store::PageFilter<'_>
         args.kind.as_deref(),
         ai_memory_core::page::MAX_PAGE_KIND_LEN,
     )?;
-    let path_prefix = bounded_query_filter(
+    let path_prefix = literal_query_filter(
         "path_prefix",
         args.path_prefix.as_deref(),
         MAX_QUERY_PATH_PREFIX_LEN,
@@ -7102,11 +7123,18 @@ impl AiMemoryServer {
                         let frontmatter: serde_json::Value =
                             serde_json::from_str(&stored.frontmatter_json)
                                 .unwrap_or(serde_json::Value::Null);
-                        let title = frontmatter
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .or(Some(stored.title));
+                        let title = [
+                            frontmatter.get("title").and_then(|v| v.as_str()),
+                            Some(stored.title.as_str()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(str::trim)
+                        .find(|t| !t.is_empty())
+                        .map_or_else(
+                            || ai_memory_wiki::derive_title(&frontmatter, &stored.body, &page_path),
+                            str::to_string,
+                        );
                         let (sections, sections_truncated) =
                             crate::page_patch::section_hashes(&stored.body);
                         let total_chars = stored.body.chars().count();
@@ -19094,6 +19122,178 @@ mod tests {
         );
     }
 
+    /// #2889: the database fallback derives the title the way the disk read
+    /// does, so a blank frontmatter `title` (#599's page shape) reads back as
+    /// the body's H1, not `""`.
+    #[tokio::test]
+    async fn memory_read_page_db_fallback_derives_a_blank_title_from_the_heading() {
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        store
+            .writer
+            .upsert_page(NewPage {
+                workspace_id: ws,
+                project_id: proj,
+                path: PagePath::new("notes/blank.md").unwrap(),
+                title: "Real Heading".into(),
+                body: "# Real Heading\n\nbody".into(),
+                tier: Tier::Semantic,
+                frontmatter_json: serde_json::json!({"title": ""}),
+                pinned: false,
+                links: Vec::new(),
+                author_id: None,
+                expires_at: None,
+                entities: Vec::new(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/on-disk.md").unwrap(),
+            frontmatter: serde_json::json!({"title": ""}),
+            body: "# Real Heading\n\nbody".to_string(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+        let server = server.with_wiki(wiki);
+        let mut reads = Vec::new();
+        for path in ["notes/blank.md", "notes/on-disk.md"] {
+            let result = server
+                .memory_read_page(
+                    Parameters(ReadPageArgs {
+                        query: None,
+                        path: Some(path.into()),
+                        project: None,
+                        project_id: None,
+                        workspace: None,
+                        scope: None,
+                        include_related: false,
+                        related_depth: None,
+                        max_chars: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap();
+            let text = result.content[0].as_text().unwrap().text.clone();
+            reads.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+        }
+        let [fallback, disk] = &reads[..] else {
+            unreachable!()
+        };
+        assert_eq!(fallback["served_from"], "db-fallback", "{fallback}");
+        assert_eq!(fallback["title"], "Real Heading", "{fallback}");
+        // Control: the disk branch already answered this way (#599).
+        assert!(disk.get("served_from").is_none(), "{disk}");
+        assert_eq!(disk["title"], fallback["title"], "{disk}");
+    }
+
+    #[tokio::test]
+    async fn memory_read_page_db_fallback_derives_a_blank_title_like_the_disk_read() {
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let server = server.with_wiki(Wiki::new(tmp.path(), store.writer.clone()).unwrap());
+        let cases = [
+            (
+                "notes/blank.md",
+                "",
+                "Real Heading",
+                "# Real Heading\n\nbody",
+            ),
+            ("notes/spaces.md", "  ", "", "# From The Body\n\nbody"),
+            ("notes/stem-only.md", "", "", "no heading here"),
+            (
+                "notes/explicit.md",
+                "Explicit",
+                "Explicit",
+                "# Other\n\nbody",
+            ),
+        ];
+        for (path, fm_title, stored_title, body) in cases {
+            store
+                .writer
+                .upsert_page(NewPage {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path: PagePath::new(path).unwrap(),
+                    title: stored_title.into(),
+                    body: body.into(),
+                    tier: Tier::Semantic,
+                    frontmatter_json: serde_json::json!({"title": fm_title}),
+                    pinned: false,
+                    links: Vec::new(),
+                    author_id: None,
+                    expires_at: None,
+                    entities: Vec::new(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+        }
+        let no_frontmatter_title = "notes/stored-only.md";
+        store
+            .writer
+            .upsert_page(NewPage {
+                workspace_id: ws,
+                project_id: proj,
+                path: PagePath::new(no_frontmatter_title).unwrap(),
+                title: "Stored Title".into(),
+                body: "# Body Heading".into(),
+                tier: Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: Vec::new(),
+                author_id: None,
+                expires_at: None,
+                entities: Vec::new(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+
+        for (path, expected) in [
+            ("notes/blank.md", "Real Heading"),
+            ("notes/spaces.md", "From The Body"),
+            ("notes/stem-only.md", "stem-only"),
+            ("notes/explicit.md", "Explicit"),
+            (no_frontmatter_title, "Stored Title"),
+        ] {
+            let result = server
+                .memory_read_page(
+                    Parameters(ReadPageArgs {
+                        query: None,
+                        path: Some(path.into()),
+                        project: None,
+                        project_id: None,
+                        workspace: None,
+                        scope: None,
+                        include_related: false,
+                        related_depth: None,
+                        max_chars: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap();
+            let v = call_tool_json(result);
+            assert_eq!(v["served_from"], "db-fallback", "{path}: {v}");
+            assert_eq!(v["title"], expected, "{path}: {v}");
+        }
+    }
+
     /// A body under `max_chars` is returned whole, and `truncated`/
     /// `total_chars` still report the real (untruncated) size — the caller
     /// should not have to guess whether a short page was cut.
@@ -22027,6 +22227,67 @@ mod tests {
         );
     }
 
+    /// `memory_query` matches `path_prefix` literally, as `memory_recent`
+    /// does: the trailing space in `reports/weekly ` must not be trimmed away
+    /// to also admit `reports/weekly-summary.md`, and the retrieval history
+    /// records the prefix as matched. A blank prefix still means no filter
+    /// (#2876).
+    #[tokio::test]
+    async fn memory_query_path_prefix_keeps_a_trailing_space_like_recent() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        seed_recent_pages(
+            &store,
+            ws,
+            proj,
+            &["reports/weekly news.md", "reports/weekly-summary.md"],
+        )
+        .await;
+        let query_paths = |prefix: Option<&str>| {
+            let mut args = query_in("scratch", "recent body");
+            args.limit = Some(10);
+            args.path_prefix = prefix.map(str::to_owned);
+            let server = &server;
+            async move {
+                let result = server
+                    .memory_query(Parameters(args), OptionalParts(test_parts_default()))
+                    .await
+                    .unwrap();
+                let mut paths = recent_paths(&tool_json(&result), "hits");
+                paths.sort();
+                paths
+            }
+        };
+
+        let recent = recent_with_prefix(&server, 10, Some("reports/weekly "))
+            .await
+            .unwrap();
+        assert_eq!(
+            recent_paths(&recent, "hits"),
+            vec!["reports/weekly news.md"]
+        );
+        assert_eq!(
+            query_paths(Some("reports/weekly ")).await,
+            vec!["reports/weekly news.md"],
+            "query must keep the trailing space recent keeps"
+        );
+        assert_eq!(
+            query_paths(Some(" \t ")).await,
+            vec!["reports/weekly news.md", "reports/weekly-summary.md"],
+            "a blank prefix must read as omitted"
+        );
+
+        let mut args = query_in("scratch", "recent body");
+        args.path_prefix = Some("reports/weekly ".into());
+        args.tag = Some(" release ".into());
+        let filters: serde_json::Value =
+            serde_json::from_str(&retrieval_filters_json(&args, false, false).unwrap()).unwrap();
+        assert_eq!(filters["path_prefix"], "reports/weekly ");
+        assert_eq!(filters["tag"], "release", "tag handling is unchanged");
+        args.path_prefix = Some("   ".into());
+        args.tag = None;
+        assert_eq!(retrieval_filters_json(&args, false, false), None);
+    }
+
     /// A repository that opted into `[recall] default_global` lists recent
     /// pages across projects; the prefix narrows that listing too instead of
     /// being dropped on the global branch.
@@ -22140,6 +22401,88 @@ mod tests {
             expected_page_id: expected_page_id.map(str::to_owned),
             create_only,
         }
+    }
+
+    #[tokio::test]
+    async fn page_tools_never_overwrite_or_remove_the_scope_manifest() {
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let manifest = wiki.project_root(ws, proj).join("_meta.md");
+        let server = server.with_wiki(wiki);
+        let args = |path: &str, body: &str| WritePageArgs {
+            metadata: Default::default(),
+            path: path.into(),
+            body: body.into(),
+            title: None,
+            tier: None,
+            tags: vec![],
+            pinned: false,
+            project: None,
+            project_id: None,
+            workspace: None,
+            scope: None,
+            expires_at: None,
+            session_id: None,
+            expected_page_id: None,
+            create_only: false,
+        };
+
+        let control = server
+            .memory_write_page(
+                Parameters(args("notes/a.md", "# A\n\nordinary page")),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        assert!(call_tool_json(control)["page_id"].is_string());
+        let before = std::fs::read_to_string(&manifest).unwrap();
+
+        let refused = server
+            .memory_write_page(
+                Parameters(args("_meta.md", "# not a manifest\n\nagent text")),
+                OptionalParts(test_parts_default()),
+            )
+            .await;
+        assert!(refused.is_err(), "writing _meta.md must be refused");
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        let batch = server
+            .memory_write_pages_batch(
+                Parameters(BatchWritePagesArgs {
+                    workspace: "default".into(),
+                    project: None,
+                    project_id: Some(proj.to_string()),
+                    pages: vec![
+                        batch_entry("imported/a.md", "# A", true, None),
+                        batch_entry("_META.md", "# not a manifest", true, None),
+                    ],
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await;
+        assert!(
+            batch.is_err(),
+            "a batch naming the manifest must be refused"
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        // Deleting the manifest path is acknowledged and leaves the file.
+        server
+            .memory_delete_page(
+                Parameters(DeletePageArgs {
+                    scope: None,
+                    path: "_meta.md".into(),
+                    project: None,
+                    workspace: None,
+                    expected_page_id: None,
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
     }
 
     #[tokio::test]
