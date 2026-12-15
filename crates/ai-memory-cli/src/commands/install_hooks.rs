@@ -3919,6 +3919,15 @@ fn apply_to_antigravity_settings(
     Ok(())
 }
 
+/// Whether a hook command string names an ai-memory binary: `ai-memory`, the
+/// crate's `ai_memory` spelling, or the Windows 8.3 short name `AI-MEM~N` that
+/// Antigravity's unquoted `cmd /c` commands use for a spaced path (#2353).
+/// Callers still gate on the hook argv signature; this only names the binary.
+pub(crate) fn command_names_ai_memory_binary(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    lower.contains("ai-memory") || lower.contains("ai_memory") || lower.contains("ai-mem~")
+}
+
 /// Recognize an ai-memory Antigravity CLI `statusLine.command` string.
 ///
 /// Returns `None` if `command` is not an ai-memory statusline wrapper.
@@ -3927,7 +3936,7 @@ fn apply_to_antigravity_settings(
 /// pre-existing user `statusLine` command via `--chain-command-b64`.
 pub(crate) fn parse_antigravity_statusline_command(command: &str) -> Option<Option<String>> {
     use base64::Engine as _;
-    let is_ours = command.contains("ai-memory")
+    let is_ours = command_names_ai_memory_binary(command)
         && command.contains("hook")
         && (command.contains("--event statusline --agent antigravity-cli")
             || command.contains("--agent antigravity-cli --event statusline"));
@@ -9053,8 +9062,11 @@ pub(crate) fn hermes_hook_set_notes(hook_set: HermesHookSet, plugin_dir: Option<
              #       on_session_end marks a turn\n\
              #       (Hermes fires it after every turn) and on_session_finalize\n\
              #       ends the session.\n\
-             # NOTE: a gateway session that expires idle is never finalized;\n\
-             #       close it with `ai-memory finalize-session --agent hermes`.\n\
+             # NOTE: Hermes sends no final event on gateway idle expiry.\n\
+             #       `ai-memory finalize-session --agent hermes` closes the\n\
+             #       latest match. Add `--session-id <id>` to select one.\n\
+             #       For automatic closure across all agents, configure\n\
+             #       `[sessions] idle_end_after_hours` on the server.\n\
              # NOTE: if you install the ai-memory memory-provider plugin\n\
              #       ({plugin}), keep only pre_tool_call and\n\
              #       post_tool_call: the plugin covers the rest. A plugin\n\
@@ -13250,6 +13262,9 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
         assert!(out.contains("--event session-end "));
         assert!(out.contains("--event user-prompt-submit "));
         assert!(out.contains("finalize-session --agent hermes"));
+        assert!(out.contains("--session-id <id>"));
+        assert!(out.contains("[sessions] idle_end_after_hours"));
+        assert!(out.contains("across all agents"));
         // The operator learns what to drop if the plugin arrives later.
         assert!(out.contains(&plugin.display().to_string()));
         // The check cannot see a plugin installed under another profile.
@@ -20229,6 +20244,22 @@ process.stdout.write(JSON.stringify(tools.map((t) => ({
                 rewrapped["statusLine"]["command"].as_str().unwrap()
             ),
             Some(Some(user_cmd.to_string()))
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_recognizes_a_short_path_binary() {
+        let short = concat!(
+            r"C:\PROGRA~1\AI-MEM~1\AI-MEM~1.EXE --data-dir C:\Users\JANEDO~1\AppData\Local\AI-MEM~1",
+            " hook --event statusline --agent antigravity-cli --chain-command-b64 ZWNobyBvaw==",
+        );
+        assert_eq!(
+            parse_antigravity_statusline_command(short),
+            Some(Some("echo ok".to_string()))
+        );
+        assert_eq!(
+            parse_antigravity_statusline_command("my-status hook --event statusline"),
+            None
         );
     }
 

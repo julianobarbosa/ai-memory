@@ -11,17 +11,199 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
-### Added
+### Fixed
 
-- The backup example can publish a GPG AES-256 encrypted online snapshot to a
-  locally synced OneDrive directory using `ONEDRIVE_DIR` and an owner-only
-  passphrase file or scheduler-injected secret. It keeps the local snapshot
-  first, rejects plaintext/secret path overlaps with synced and mirrored trees,
-  serializes overlapping runs, publishes through private atomic staging, and
-  applies separate local/encrypted retention windows. See `docs/backup.md` and
-  `docs/examples/backup/README.md`.
+- Escaped link syntax in finding text written to `_lint/report.md`. A
+  feedback reason or LLM finding that quoted a `[[project:path]]` or
+  `[label](path)` link was indexed as a link from the report, so the next
+  `memory_lint` run reported the report itself as a broken link and each run
+  returned one more finding than the last. The finding kind, severity and
+  page list an LLM returns are escaped the same way. (#2886)
+- Titled a page read from the database fallback the way the disk read does.
+  When the page file was missing, `memory_read_page` returned a blank
+  frontmatter `title` as `""` instead of the body's H1, and `/admin/read-page`
+  (behind `ai-memory read-page`) did the same on both its disk and fallback
+  branches. Both now skip a blank title: the database fallback uses the
+  indexed title, then the H1, then the path stem, and the admin route uses the
+  H1, then the path stem. (#2889, #2891)
+- Routed Antigravity hook events by `workspacePaths[0]` instead of `cwd`.
+  Antigravity documents `cwd` as the agent's default command directory, and a
+  tool call on a file outside the repository (a schema directory, a
+  `.system_generated/steps/<N>` output) moved it there, so those events created
+  projects named after that directory (`10`, `102`, ...) or, when that name
+  matched more than one project, failed and sat in the hook spool. The server,
+  the native hook, and the shell and PowerShell bundles now prefer the first
+  non-empty `workspacePaths` entry and fall back to `cwd` only when there is
+  none. (#2888)
+- Counted messages held for editing toward the 256-message inbox limit. A
+  held message left the pending count, so a sender could fill the freed slot,
+  and saving or discarding the edit then put the inbox over the limit, with no
+  bound when repeated. (#2884)
+- Refused page writes at the project's `_meta.md` scope manifest. A
+  `memory_write_page` call with `path: "_meta.md"` replaced the manifest with
+  an ordinary page, and `reindex` then failed for the whole wiki because the
+  manifest no longer named its project. Single and batch writes, patches,
+  auto-improve approvals and checkpoint and version restores now refuse
+  `_meta.md`, its case variants (the same file on macOS and Windows) and a
+  nested `_meta.md`, which the indexer never reads; a project merge refuses a
+  source page at the manifest path. Deleting or expiring a `_meta.md` page an
+  earlier version wrote removes only its index row and keeps the manifest
+  file. A manifest that was already overwritten is rewritten the next time the
+  server starts. (#2882)
+- Documented how to point a memory page at a project ledger kept outside Git
+  and check the reviewed SHA-256 digest on recall, in `docs/usage.md`. (#2875)
+- Bounded the hook's stdin read at the spool entry cap instead of reading the
+  whole event into memory before parsing it. A payload past 10 MiB could be
+  written to the spool but never read back out of it, so the front door now
+  refuses to allocate for it, on both the native payload path and the
+  Antigravity `statusline` path. (#2858)
+- Refused a symlinked or junctioned transcript on Windows. The opener now
+  opens the reparse point itself and rejects a symbolic link or junction,
+  which closes the check-to-open window the Unix device/inode comparison
+  already covered. Other reparse points, such as OneDrive placeholders, still
+  open normally. (#2859)
+- Fixed false Hermes hook approval warnings in `ai-memory doctor` after PyYAML
+  rewrote commands containing non-ASCII paths with escapes and line breaks.
+  Duplicate keys keep the last value, as PyYAML does. (#2827, #2852)
+- Resolved ordinary Markdown links on a nested page the same way in the web
+  view and in the link index. A link starting with `./` or `../` resolves from
+  the page's directory. A bare link such as `b.md` or `concepts/b.md` opens the
+  project-root page when it exists, else the page beside the linking page when
+  that one exists, and otherwise the project-root page as before. An exported
+  OKF page such as `concepts/a.md` linking `../decisions/my%20note.md` now
+  opens `decisions/my note.md` under the web mount instead of a 404 outside
+  it, and `export-okf` writes a link to a page in the same directory or below
+  with a leading `./`. `[[wikilinks]]` still resolve from the project root.
+  (#2839)
+- Preserved literal `[[...]]` in nested and indented code blocks and
+  multiline code spans during agentmemory vault imports. Reimporting
+  an unedited page repairs examples rewritten by earlier versions. (#2748, #2861)
+- Fixed `list-projects` listing every workspace when `--workspace` was
+  empty or contained only whitespace. Omit the flag to list all
+  workspaces. (#1774, #2879)
+- Kept project dashboard filters, sort order, and pagination when switching
+  tabs so the next refresh still shows the selected results. (#2864)
+- Stopped `export-okf` from linking to absent directories in the bundle
+  index after their last page was deleted. (#2866)
+- Kept the optional wiki deletion check from skipping real deletions when
+  live pages with non-Markdown or temporary filenames counted toward its
+  missing-page threshold. (#929, #2865)
+- Kept the binary path in the Antigravity CLI `statusLine.command` when
+  `ai-memory upgrade` refreshes it, resolving it the way the lifecycle hooks
+  in the same refresh do. Upgrades rewrote it to a bare `ai-memory.exe` (or
+  `ai-memory`), which fails to start when the binary is not on `PATH` and
+  stops Antigravity token usage from being recorded. `uninstall` now also
+  recognizes Antigravity hooks and the status line when Windows wrote their
+  binary by its 8.3 short name (`AI-MEM~1.EXE`, used for a path with a space),
+  instead of leaving them behind. (#2870)
+- Included project-relative paths alongside existing titles in consolidation
+  prompts so the model can link to a known page even when its title
+  differs from the filename. When the model still links a page by its title,
+  consolidation and auto-improve now point the link at that page's path and
+  keep the title as its label, so `[[Rotate service logs]]` becomes
+  `[[procedures/rotate-logs.md|Rotate service logs]]` instead of a link to a
+  page that never exists. A target that is already a page path is left alone,
+  and so is a title that no page or several pages carry. Other pages written in
+  the same batch or proposed in the same review count, so links between them
+  resolve too. (#2869)
+
+- Refused an `export-okf` of a project with a page ending in `.MD` or `.Md`
+  instead of succeeding without it. OKF treats only a lowercase `.md` name as a
+  concept, so the export now names the page to rename, as it does for a concept
+  at a reserved filename. (#2863)
+
+- Matched `path_prefix` literally in `memory_query` and `/api/v1/search`, as
+  `memory_recent` already did. Both used to trim the value, so a prefix such as
+  `reports/weekly ` also matched `reports/weekly-summary.md` and, with a small
+  `limit`, could push the only literal match out of the results. A blank
+  prefix still means no filter. (#2876)
+- Kept public tool results when a paged transcript import ends between a tool
+  call and its result. A hook-attached `Stop` reads one page, so a page that
+  ended on a call left the result to the next `Stop` or `SessionEnd`, which
+  could not pair it with its call and, under `[capture] ignore_paths`,
+  silently dropped it. Hook-attached and managed-run imports now read up to
+  two more pages to finish an open tool turn. If the window still ends inside
+  one, a `SessionEnd` or managed-run import records a loss note, so the drop
+  is no longer silent. (#2880)
+
+## [3.7.5] - 2026-12-12
 
 ### Fixed
+
+- Bounded the API key file read by the 16 KiB cap itself, through a capped
+  reader instead of a length check that a file growing between the check and
+  the read could invalidate. (#2830)
+
+- Recognised every loopback spelling the Rust companions already accept in the
+  TypeScript SDK's plain-http token guard: any `*.localhost` name, and IPv6
+  loopback including the `::ffff:7f00:1` form `URL` serializes, instead of only
+  `localhost`, `[::1]` and `127.x.x.x`. (#2832)
+
+- Kept `AI_MEMORY_AUTH_TOKEN` out of curl's argv in the POSIX shell hooks, at
+  both the lifecycle capture POST and the handoff GET, by staging it as a 0600
+  `Authorization:` header file in the data directory and reading it with the
+  `-H @file` form the installed `auth-header` branch already used. (#2833)
+
+- Held the local embedding model download to a per-file ceiling instead of
+  buffering whatever the host sent before the pinned checksum ran, mirroring
+  the ceiling the reranker already applies. (#2834)
+
+- Held the POSIX and PowerShell hook spool writers to the documented
+  10,000-entry cap that the native writer already enforced. With the server
+  unreachable, the script hooks kept adding entries to
+  `<data_dir>/hook-spool/` without bound. A full spool now drops the new
+  undelivered event, as the native writer does. (#2822)
+
+- Fixed `ai-memory doctor` reporting no Hermes hooks when PyYAML aligned
+  the list markers with their event names in `config.yaml`. (#2841)
+
+- Redacted credentials written with a `=>` separator, such as a Ruby or
+  Elixir hash's `{"password" => "…"}`, a Ruby symbol key's `:password =>`, or a
+  PHP or Perl array's `'password' => '…'`, in the server sanitizer's
+  `auth_header` and bare `token` rules. The env-variable rules and the client
+  companion's scrub already accepted `=>`, so lowercase keys such as
+  `password`, `apiKey` and `clientSecret` were stored in clear while
+  `DB_PASSWORD => …` was redacted. (#2823)
+
+- Kept WebVTT captions whose cue identifiers look like comments, styles,
+  or regions. The document importer previously dropped those captions. (#2838)
+
+- Paged managed-run and hook-attached transcript imports across JSONL and
+  SQLite native stores (`Claude`, `Codex`, `Kimi`, `Gemini`, `Kiro`, `Grok`,
+  `Copilot`, `Pi`, `OMP`, `Command Code`, `OpenCode`, `OpenCode 2`, and `Crush`)
+  so intervals exceeding 4,096 events, 32 MiB of serialized events, 32,768
+  source records, or 64 MiB of source bytes stream in bounded pages, advance
+  `source_cursor` monotonically on both current and `3.4.7` servers, preserve
+  `[capture] ignore_paths` tool-call exclusions and Codex memory-agent filtering
+  across page splits, and fail closed when a single record breaches a page cap.
+  (#2814)
+
+- Preserved FTS5 proximity searches such as `NEAR(alpha beta, 2)`. Search
+  previously returned pages with only one term or with the terms too far
+  apart, including matches from the CJK and Arabic indexes. (#2840)
+
+- Matched unspaced CJK queries of three or more characters against a bounded,
+  deduplicated set of overlapping bigram `OR` terms alongside the contiguous
+  bigram phrase in `pages_cjk_fts` and `observations_cjk_fts`, so
+  natural-language Chinese, Japanese, and Korean questions score lexical BM25
+  hits across `memory_query`, `global=true`, `as_of`, `similar_existing_pages`,
+  observation search, session-page votes, and `/web` search while exact phrases
+  continue to outrank partial matches and quoted phrases stay exact on the
+  primary stream. (#2817)
+- Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
+  the newest top-level local Antigravity conversation in the current checkout
+  so conversations opened through a symlinked path still resume after directory
+  canonicalization, pre-linking and finalizing the resumed session on exit;
+  excluded Antigravity subagent databases (`parent_conversation_id` and
+  `nesting_depth` in `trajectory_metadata_blob`) from session discovery and
+  adoption, ordered candidates using regular `.db-wal` sidecar write times, and
+  passed Antigravity CLI 1.5.28 utility subcommands (`acp`, `conversations`,
+  `login`, `logout`, `mcp`, `mic-serve`, `remote-control`, `usage`) through
+  without injecting `--conversation`. (#2845)
+
+- Corrected the Hermes hook installer and guide to explain how to close
+  one idle gateway session by ID or enable the server-wide idle sweep.
+  Documented the shared gateway directory reported on Hermes 1.0.1. (#2827)
 
 - Refused renaming the `default` workspace through `/admin/rename-workspace`.
   Hook capture for a checkout without a workspace marker, the global
@@ -51,6 +233,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Restored the Windows CLI build with warnings denied by compiling the
   managed launcher's Unix signal variants and deadlines only on Unix. (#2813)
 
+- Fixed `setup-agent --agent dsh` to point all seven bridge commands at
+  the scripts copied to the host by default. With `--host-prefix`, the
+  commands previously referenced the container's executable even when
+  the host had no native installation. (#2425)
+
 - Accepted Kiro CLI v3 `cli_<uuid>_<suffix>` sessions migrated from the v2
   engine across `ai-memory run`, managed-run hook admission, transcript export,
   and hookless session finalization, upgrading a linked `<uuid>` run to its
@@ -79,6 +266,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept wikisync from replacing a custom OKF type with the default for its
   page family when importing a repository edit. (#2799)
 
+- Kept sessions open when a new prompt or lifecycle event arrived after
+  the idle sweep selected them, even if the summary already included the
+  new activity. This also keeps a resumed session's handoff claimed. (#2843)
+
 - Closed the outgoing OMP session on a successful `/new` so its wiki summary
   is written while OMP stays open. (#2792)
 
@@ -94,6 +285,9 @@ version in [`docs/changelog/`](docs/changelog/):
   connections and closing the SQLite store. (#2803)
 
 - Documented Nodecode as an endpoint for the existing `openai-compat` provider. (#2804)
+
+- Documented Atlara as an endpoint for the existing `openai-compat` provider.
+  (#2837)
 
 - Documented AssetFeed as an endpoint for the existing `openai-compat` embedder.
   (#2721)
@@ -194,13 +388,6 @@ version in [`docs/changelog/`](docs/changelog/):
   a different `AI_MEMORY_AUTH_TOKEN`. An install whose only credential is the
   env token still refreshes with it, so a rotated token reaches the hooks.
   (#2762)
-
-### Security
-
-- Excluded private per-operator profiles from global search, recent-page listings,
-  and related-page results for non-root trusted-proxy callers while preserving
-  their documented access to ordinary projects. Reserved profile prefixes remain
-  case-sensitive, so ordinary names such as `_Profile.notes` stay visible. (#5)
 
 ## [3.7.4] - 2026-12-07
 
@@ -7750,7 +7937,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.5...HEAD
+[3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5
 [3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
 [3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
 [3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2

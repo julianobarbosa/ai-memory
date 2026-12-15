@@ -233,6 +233,22 @@ PAYLOAD_NESTED='{"session_id":"x","cwd":"/home/u/root","tool_input":{"cwd":"/tmp
 assert_eq "extract cwd prefers first match" "/home/u/root" "$(ai_memory_extract_cwd "$PAYLOAD_NESTED")"
 PAYLOAD_AGY='{"conversationId":"x","workspacePaths":["/home/u/agy","/tmp/other"]}'
 assert_eq "extract cwd from antigravity workspacePaths" "/home/u/agy" "$(ai_memory_extract_cwd "$PAYLOAD_AGY")"
+# Antigravity documents `cwd` as the agent's default command directory and
+# `workspacePaths` as the mounted workspaces; a tool call on a file outside
+# the repository moves `cwd` to that file's directory, so `workspacePaths[0]`
+# wins and `cwd` is only the fallback (#2888).
+PAYLOAD_AGY_OUTSIDE='{"conversationId":"x","cwd":"/home/u/.gemini/antigravity-cli/brain/x/.system_generated/steps/102","workspacePaths":["/home/u/agy"],"toolCall":{"name":"read_file","args":{"Path":"/home/u/.gemini/antigravity-cli/brain/x/.system_generated/steps/102/output.txt"}}}'
+assert_eq "extract cwd prefers antigravity workspacePaths over tool cwd" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_OUTSIDE")"
+PAYLOAD_AGY_EMPTY_PATHS='{"conversationId":"x","cwd":"/home/u/agy","workspacePaths":[]}'
+assert_eq "extract cwd falls back to cwd when antigravity workspacePaths is empty" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_EMPTY_PATHS")"
+PAYLOAD_AGY_BLANK_PATH='{"conversationId":"x","cwd":"/home/u/agy","workspacePaths":[""]}'
+assert_eq "extract cwd falls back to cwd when antigravity workspacePaths[0] is blank" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_BLANK_PATH")"
+PAYLOAD_AGY_NO_WORKSPACE='{"conversationId":"x","cwd":""}'
+assert_eq "extract cwd is empty for an antigravity conversation with no workspace" "" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_NO_WORKSPACE")"
 PAYLOAD_WINDOWS='{"session_id":"x","cwd":"C:\\dev\\myproject"}'
 assert_eq "extract cwd unescapes Windows JSON path" 'C:\dev\myproject' \
     "$(ai_memory_extract_cwd "$PAYLOAD_WINDOWS")"
@@ -1018,6 +1034,25 @@ assert_eq "spool entry is 0600" "600" \
 assert_eq "spool filename is <ms>-<pid>-<seq>.json" "ok" \
     "$(basename "$SPOOL_FILE" | grep -Eq '^[0-9]{13}-[0-9]+-[0-9a-f]{16}\.json$' && printf ok || printf bad)"
 
+# The spool cap SECURITY.md documents (at most 10,000 entries, the same cap
+# `hook_spool.rs` enforces for the native writer through `MAX_SPOOL_FILES`)
+# holds for the script writer too: a spool already at the cap drops the new
+# event instead of growing without bound while the server stays unreachable.
+# Expiry stays the drain's job, so nothing here touches a queued entry.
+AI_MEMORY_DATA_DIR="$TMP/spool-capped"
+export AI_MEMORY_DATA_DIR
+AI_MEMORY_SPOOL_MAX_FILES=2
+export AI_MEMORY_SPOOL_MAX_FILES
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":1}'
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":2}'
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":3}'
+assert_eq "a spool at the cap refuses the new event" "2" \
+    "$(ls "$TMP/spool-capped/hook-spool/"*.json 2>/dev/null | wc -l | tr -d ' ')"
+unset AI_MEMORY_SPOOL_MAX_FILES
+
+AI_MEMORY_DATA_DIR="$TMP/spool-data"
+export AI_MEMORY_DATA_DIR
+
 # A `\uXXXX` escape means a richer serializer wrote the entry (the native
 # binary). The shell reader declines it rather than mangling the payload, so
 # `ai-memory hook-drain` still delivers it.
@@ -1595,6 +1630,9 @@ if command -v pwsh >/dev/null 2>&1; then
     PS_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_grok_ps.ps1" "$PS_LIB" 2>&1) \
         && PASS=$((PASS + $(printf '%s\n' "$PS_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p') )) \
         || { FAIL=$((FAIL + 1)); printf '  FAIL grok ps behavioral probe\n%s\n' "$PS_OUT"; }
+    PS_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_cwd_ps.ps1" "$PS_LIB" 2>&1) \
+        && PASS=$((PASS + $(printf '%s\n' "$PS_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p') )) \
+        || { FAIL=$((FAIL + 1)); printf '  FAIL cwd ps behavioral probe\n%s\n' "$PS_OUT"; }
 else
     printf '  skip grok ps behavioral probe (pwsh unavailable)\n'
 fi
@@ -2387,6 +2425,52 @@ print("ok")
 PY
 )
 assert_eq "powershell hooks use Write-AiMemoryStdout without raw Console::Out.Write, BOM, or CRLF" "ok" "$PS_UTF8_STATIC"
+
+# --- invariant #5: the capture deadlines the boundary inventory cites ------
+# `docs/security-boundaries.md` row 11c cites these exact budgets and recorded
+# "none" in its test column, so nothing failed when one of them moved. The
+# POSIX capture path is 0.2s; the 1.0s context fetch and the 2.0s detached
+# drain are the separate, larger-budget paths the row names. The PowerShell
+# bundle is the recorded Windows-only exception at 3s (capture POST, spool
+# drain) and 2s (briefing, handoff).
+count_in() {
+    # `-c` counts lines, and `|| true` keeps a budget that disappeared a
+    # reported failure under `set -e` instead of a silent exit.
+    grep -c -F -- "$2" "$1" 2>/dev/null || true
+}
+LIB_SH="$(dirname "$0")/../../hooks/_lib.sh"
+LIB_PS="$(dirname "$0")/../../hooks/lib/ai-memory-hook.ps1"
+assert_eq "posix capture POST budget stays 0.2s" "3" "$(count_in "$LIB_SH" '--max-time 0.2')"
+assert_eq "posix context-fetch budget stays 1.0s" "3" "$(count_in "$LIB_SH" '--max-time 1.0')"
+assert_eq "posix detached drain budget stays 2.0s" "2" "$(count_in "$LIB_SH" '--max-time 2.0')"
+assert_eq "powershell capture and spool-drain budget stays 3s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 3')"
+assert_eq "powershell briefing and handoff budget stays 2s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 2')"
+
+# --- invariant: the env-token bearer never becomes a curl argv ------------
+# `AI_MEMORY_AUTH_TOKEN` used to be interpolated into an inline
+# `-H "Authorization: Bearer ..."`, which `ps` shows for the life of the POST.
+# Both capture sites now stage the bearer in a 0600 file that the `-H @file`
+# branch reads (#552); only a read-only data dir keeps an inline header.
+assert_eq "no capture call passes an inline bearer" "0" "$(count_in "$LIB_SH" '-H "Authorization: Bearer')"
+assert_eq "both capture sites stage a bearer header" "2" "$(count_in "$LIB_SH" 'Authorization: Bearer %s')"
+assert_eq "both capture sites reuse the staged file" "2" "$(count_in "$LIB_SH" '_aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"')"
+
+ENVTOK_DIR="$TMP/env-token"
+mkdir -p "$ENVTOK_DIR"
+AI_MEMORY_DATA_DIR="$ENVTOK_DIR"
+export AI_MEMORY_DATA_DIR
+AI_MEMORY_AUTH_TOKEN="argv-fixture"
+export AI_MEMORY_AUTH_TOKEN
+ENVTOK_STAGED=$(ai_memory_env_token_header_file)
+assert_eq "the env token stages a header path" "1" "$([ -n "$ENVTOK_STAGED" ] && printf 1 || printf 0)"
+assert_eq "the staged header carries the bearer" "Authorization: Bearer argv-fixture" "$(cat "$ENVTOK_STAGED" 2>/dev/null || printf missing)"
+# Git Bash maps NTFS ACLs onto a synthetic mode, so `ls -l` cannot show 0600.
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) assert_eq "the staged header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_STAGED" 2>/dev/null | cut -c1-10)" ;;
+esac
+rm -f "$ENVTOK_STAGED"
+unset AI_MEMORY_DATA_DIR AI_MEMORY_AUTH_TOKEN
 
 # --- summary ----------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

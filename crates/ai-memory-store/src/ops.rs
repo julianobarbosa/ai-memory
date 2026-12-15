@@ -4852,8 +4852,9 @@ pub enum IdleEndAction {
         /// auto-improvement discovery, which is ordered by `ended_at`, finds
         /// auto-ended sessions in the order they were ended.
         now_us: i64,
-        /// The session's last activity, in Unix microseconds. Recorded in
-        /// the audit detail next to the tick's clock.
+        /// Last activity at selection, in Unix microseconds. Reject newer
+        /// observations even if they already made it into the digest.
+        /// Also recorded in the audit detail next to the tick's clock.
         last_activity_us: i64,
     },
     /// A boundary-only session: end it without a page or a consolidation
@@ -4877,7 +4878,8 @@ pub enum IdleEndResult {
     EndedLifecycleOnly,
     /// The session could no longer be ended: a real `SessionEnd` won the
     /// race (the CAS saw `ended_at` set), the candidate no longer matches
-    /// its row's scope, the observation count or the latest page version
+    /// its row's scope, the session resumed after selection, the
+    /// observation count or the latest page version
     /// moved after the tick read it, or substantive work arrived before the
     /// lifecycle-only atomic re-check. The row is untouched.
     Lost,
@@ -5009,6 +5011,10 @@ fn idle_end_sessions_inner(
                          ) \
                      WHERE id = ?3 AND workspace_id = ?4 AND project_id = ?5 \
                        AND ended_at IS NULL \
+                       AND NOT EXISTS ( \
+                             SELECT 1 FROM observations \
+                             WHERE session_id = ?3 AND created_at > ?8 \
+                         ) \
                        AND ( \
                              SELECT COUNT(*) FROM observations \
                              WHERE session_id = ?3 \
@@ -5025,7 +5031,8 @@ fn idle_end_sessions_inner(
                         candidate.workspace_id.as_bytes(),
                         candidate.project_id.as_bytes(),
                         *observation_count,
-                        format!("sessions/{}.md", candidate.session_id)
+                        format!("sessions/{}.md", candidate.session_id),
+                        *last_activity_us
                     ],
                 )?;
                 if changed == 0 {
@@ -5073,17 +5080,22 @@ fn idle_end_sessions_inner(
                 let tx = conn.transaction()?;
                 // The same guards as the substantive arm, before any
                 // mutation or handoff release: the candidate's scope must
-                // match the row and the row must still be open. Anything
+                // match the row and it must still be open and idle. Anything
                 // else is a stale or foreign candidate: `Lost`, nothing
                 // written.
                 let open: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM sessions \
                      WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
-                       AND ended_at IS NULL",
+                       AND ended_at IS NULL \
+                       AND NOT EXISTS ( \
+                             SELECT 1 FROM observations \
+                             WHERE session_id = ?1 AND created_at > ?4 \
+                         )",
                     params![
                         candidate.session_id.as_bytes(),
                         candidate.workspace_id.as_bytes(),
-                        candidate.project_id.as_bytes()
+                        candidate.project_id.as_bytes(),
+                        *last_activity_us
                     ],
                     |row| row.get(0),
                 )?;
@@ -7340,8 +7352,9 @@ pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id
 /// Send a message into a recipient project's inbox.
 ///
 /// Fails closed with [`StoreError::InvalidState`] when the recipient inbox is
-/// already at [`MAX_PENDING_INBOX_MESSAGES`] pending — the caller surfaces this
-/// as a full-inbox rejection rather than flooding the recipient.
+/// already at [`MAX_PENDING_INBOX_MESSAGES`] pending or held messages — the
+/// caller surfaces this as a full-inbox rejection rather than flooding the
+/// recipient.
 pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult<MessageId> {
     validate_identity_storage_key(m.from_owner_user.as_deref(), "message sender")?;
     if m.nature == ai_memory_core::MessageNature::Measured
@@ -7354,18 +7367,22 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         ));
     }
     let tx = conn.transaction()?;
-    // Backpressure: bound the recipient's pending depth. Counting inside the
-    // transaction (single-writer actor) makes the check-then-insert atomic.
+    // Backpressure: bound the recipient's pending depth. A message held for
+    // editing counts too, because saving or discarding the edit always returns
+    // it to `pending`. Claim paths and notice counts keep selecting `pending`
+    // only, so counting it here never makes held mail claimable. Counting
+    // inside the transaction (single-writer actor) makes the check-then-insert
+    // atomic.
     let pending: i64 = tx.query_row(
         "SELECT COUNT(*) FROM agent_messages \
-         WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending'",
+         WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state IN ('pending', 'editing')",
         params![m.to_workspace_id.as_bytes(), m.to_project_id.as_bytes()],
         |row| row.get(0),
     )?;
     if pending as u64 >= MAX_PENDING_INBOX_MESSAGES {
         return Err(StoreError::InvalidState(format!(
-            "recipient inbox is full ({MAX_PENDING_INBOX_MESSAGES} pending messages); \
-             the recipient must pop or the sender cancel before more can be sent"
+            "recipient inbox is full ({MAX_PENDING_INBOX_MESSAGES} pending or held messages); \
+             the recipient must pop or finish editing, or the sender cancel, before more can be sent"
         )));
     }
     let id = MessageId::new();
@@ -24237,11 +24254,11 @@ pub(crate) mod tests {
             ),
         )
         .unwrap();
-        let count: i64 = conn
+        let (count, last_activity_us) = conn
             .query_row(
-                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+                "SELECT COUNT(*), MAX(created_at) FROM observations WHERE session_id = ?1",
                 params![session.id.as_bytes()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         let results = idle_end_sessions(
@@ -24255,7 +24272,7 @@ pub(crate) mod tests {
                     expected_page_id: page_id,
                     observation_count: count,
                     now_us: now,
-                    last_activity_us: now - hour,
+                    last_activity_us,
                 },
             }],
             true,
@@ -24339,11 +24356,11 @@ pub(crate) mod tests {
             ),
         )
         .unwrap();
-        let count: i64 = conn
+        let (count, last_activity_us) = conn
             .query_row(
-                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+                "SELECT COUNT(*), MAX(created_at) FROM observations WHERE session_id = ?1",
                 params![session.id.as_bytes()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         let results = idle_end_sessions(
@@ -24357,7 +24374,7 @@ pub(crate) mod tests {
                     expected_page_id: page_id,
                     observation_count: count,
                     now_us: now,
-                    last_activity_us: now - hour,
+                    last_activity_us,
                 },
             }],
             true,
