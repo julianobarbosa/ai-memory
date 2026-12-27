@@ -864,6 +864,8 @@ Additional boundary rules:
   first. To ship the minor, merge `release/X.Y` into `main`, run the release
   gates on that SHA and tag from `main`; the old `release/X.Y` then goes
   dormant. Fixes to code that exists only on `release/X.Y` target that branch.
+- **PR destination.** When this checkout has an `upstream` remote, open PRs
+  only against `origin`; never open them against `upstream`.
 - Keep `CLAUDE.md` as a pointer to this file.
 - **A new config key is documented in the same change, in two places.** Any key ai-memory accepts from `config.toml` (a `Config` field or a settings struct, whichever crate owns it) lands with (1) a commented entry in `crates/ai-memory-cli/templates/config.default.toml`, following the template's grammar (top-level keys above the first table, indented examples for credential or Option-typed keys, `[auth]` last; the two `the_shipped_default_config*` tests must pass), and (2) a row in `docs/config-properties.md`: key, default, env equivalent, one-line purpose. Env-only settings stay out of both; the `[auth]` keys `ai-memory init` appends itself stay out of the template and appear in `docs/config-properties.md` marked as init-managed. A config change that skips either file is incomplete.
 
