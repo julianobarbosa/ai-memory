@@ -31,10 +31,12 @@ pub(crate) struct NamespaceQuery {
     page: Option<String>,
 }
 
+type PageState = (Arc<WebState>, Arc<tokio::sync::Semaphore>);
+
 /// Handler for `GET /w/:workspace/:project/p/*path`.
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
-    State(state): State<Arc<WebState>>,
+    State((state, diagram_slots)): State<PageState>,
     level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
@@ -45,9 +47,11 @@ pub(crate) async fn handler(
     // too: every page URL takes this extractor, not only namespaces.
     let query = query.map(|Query(q)| q).unwrap_or_default();
     let caller = super::caller_from_auth(level, viewer);
-    if let Err(refusal) = super::authorize_read(&state, caller, &workspace, &project).await {
-        return localized_refusal_response(&i18n, &refusal);
-    }
+    let authorized = match super::authorize_read(&state, caller, &workspace, &project).await {
+        Ok(authorized) => authorized,
+        Err(refusal) => return localized_refusal_response(&i18n, &refusal),
+    };
+    let project = super::stored_project_name(&state, &workspace, project, authorized).await;
     let meta = match state.reader.page_meta(&workspace, &project, &path).await {
         Ok(Some(m)) => m,
         // Not a page — it may be a namespace (directory) link, e.g. the OKF
@@ -65,28 +69,39 @@ pub(crate) async fn handler(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    let markdown_doc = match state
-        .wiki
-        .read_page(meta.workspace_id, meta.project_id, &page_path)
-    {
-        Ok(doc) => doc,
-        Err(_) => return not_found_response(&i18n),
+    // The read and the per-link existence checks touch the filesystem, and a
+    // long page can check hundreds of links; keep them off the async workers.
+    let render = {
+        let wiki = state.wiki.clone();
+        let (ws, proj) = (meta.workspace_id, meta.project_id);
+        let title = meta.title.clone();
+        let locale = i18n.clone();
+        let (workspace, project) = (workspace.clone(), project.clone());
+        move || {
+            let doc = wiki.read_page(ws, proj, &page_path).ok()?;
+            // Hold the permit on the worker, even if the request is cancelled.
+            let diagram_permit = doc
+                .body
+                .contains("mermaid")
+                .then(|| diagram_slots.try_acquire_owned().ok())
+                .flatten();
+            let rendered = markdown::render_document(
+                &doc.body,
+                Some(&title),
+                &workspace,
+                &project,
+                &page_path,
+                &|link| wiki.page_file_exists(ws, proj, link),
+                diagram_permit.is_some().then_some(&locale),
+            );
+            Some((doc.body, rendered))
+        }
     };
-
-    // Drop a leading H1 that repeats the title — the template already
-    // renders the title in its header, so leaving it in the body
-    // duplicates it.
-    let rendered = markdown::render_document(
-        markdown::strip_leading_h1(&markdown_doc.body, &meta.title),
-        &workspace,
-        &project,
-        &page_path,
-        &|link| {
-            state
-                .wiki
-                .page_file_exists(meta.workspace_id, meta.project_id, link)
-        },
-    );
+    let (source, rendered) = match tokio::task::spawn_blocking(render).await {
+        Ok(Some(page)) => page,
+        Ok(None) => return not_found_response(&i18n),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
 
     // The far end of each link is filtered by what the viewer may read, so a
     // backlink from a restricted project never reaches the sidebar.
@@ -168,6 +183,7 @@ pub(crate) async fn handler(
         project_href,
         path: meta.path,
         title: meta.title,
+        title_id: rendered.title_id,
         kind: meta.kind,
         tier: meta.tier,
         pinned: meta.pinned,
@@ -179,6 +195,7 @@ pub(crate) async fn handler(
         supersedes_path,
         supersedes_href,
         body_html: rendered.html,
+        markdown: source,
         history_href,
         outline,
         cited_by,

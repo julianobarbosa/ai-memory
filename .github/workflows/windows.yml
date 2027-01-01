@@ -97,13 +97,16 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           # Path handling, file locking, git plumbing, and the hook bundle —
-          # the areas AGENTS.md calls out as needing Windows coverage.
+          # the areas docs/development.md calls out as needing Windows coverage.
           filters: |
             platform:
               - 'crates/ai-memory-wiki/**'
               - 'crates/ai-memory-store/**'
               - 'crates/ai-memory-hooks/**'
               - 'crates/ai-memory-cli/src/commands/install_hooks.rs'
+              - 'crates/ai-memory-cli/src/commands/disconnect_profile.rs'
+              - 'crates/ai-memory-cli/src/commands/disconnect_profile/**'
+              - 'crates/ai-memory-cli/tests/suite/disconnect_profile.rs'
               - 'crates/ai-memory-cli/src/commands/render_shared.rs'
               - 'crates/ai-memory-cli/src/commands/service_host.rs'
               - 'crates/ai-memory-cli/src/commands/user_service.rs'
@@ -152,7 +155,7 @@ jobs:
           persist-credentials: false
       # Installs what rust-toolchain.toml names, with the rustup the runner ships.
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: companions/ai-memory-wikisync
@@ -176,7 +179,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --all-targets

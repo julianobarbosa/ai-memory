@@ -162,6 +162,20 @@ const CAPABILITY_WORDS: &[&str] = &[
     "subagentes",
 ];
 
+/// The arguments that route an ai-memory call to one workspace or project.
+/// A rule that pins one of them to a literal value ("pass workspace:
+/// \"sandbox\"") names a destination, not a habit: the same words in several
+/// projects all point at that one place, so they are no default for others
+/// (#3010). A rule about "the current project" names no value and still
+/// travels.
+const COORDINATE_KEYS: &[&str] = &["workspace", "project"];
+
+/// Characters that open a quoted coordinate value.
+const VALUE_QUOTES: [char; 5] = ['"', '\'', '`', '\u{201c}', '\u{2018}'];
+
+/// Characters that close a quoted coordinate key or value.
+const CLOSING_QUOTES: [char; 5] = ['"', '\'', '`', '\u{201d}', '\u{2019}'];
+
 /// Disabling language that has no ordinary negation. These words belong to
 /// the capability filter only: treating "off" as "not" in every topic's
 /// ruling would change how unrelated preferences are compared.
@@ -814,7 +828,11 @@ fn sentences(text: &str) -> Vec<String> {
         if is_code || line.starts_with("    ") || line.starts_with('\t') {
             continue;
         }
-        let trimmed = line.trim_start();
+        let mut trimmed = line.trim_start();
+        while let Some(rest) = trimmed.strip_prefix('>') {
+            trimmed = rest.trim_start();
+        }
+        let trimmed = ai_memory_core::profile::strip_list_marker(trimmed);
         let mut current = String::new();
         let mut chars = trimmed.chars().peekable();
         while let Some(c) = chars.next() {
@@ -830,12 +848,7 @@ fn sentences(text: &str) -> Vec<String> {
 }
 
 fn push_sentence(out: &mut Vec<String>, raw: &str) {
-    let collapsed = raw
-        .trim()
-        .trim_start_matches(['-', '*', '>', ' '])
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if !collapsed.is_empty() {
         out.push(collapsed);
     }
@@ -872,6 +885,53 @@ fn forgoes_a_capability(padded: &str) -> bool {
             || CAPABILITY_BAN_WORDS
                 .iter()
                 .any(|word| has_phrase(padded, word)))
+}
+
+/// Whether `text` pins a [`COORDINATE_KEYS`] argument to a quoted value
+/// (`workspace: "sandbox"`, `"project" = 'lesson-lab'`).
+// Quoted values only: an unquoted `workspace=sandbox` still travels, so prose
+// that merely mentions the arguments is not mistaken for a pin.
+fn names_fixed_coordinates(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    COORDINATE_KEYS.iter().any(|key| {
+        lower.match_indices(key).any(|(at, _)| {
+            let before = &lower[..at];
+            let starts_word = !before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            // "Never hardcode workspace: \"default\"" forbids the pin;
+            // "Don't forget to pass workspace: \"sandbox\"" still sets it.
+            let clause = before
+                .rsplit(['.', ';', '!', '?', '\n'])
+                .next()
+                .unwrap_or(before);
+            let forbids_pin = ruling_sequence(clause).iter().any(|word| word == "not")
+                && clause
+                    .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+                    .any(|word| word.starts_with("hardcod") || word.starts_with("hard-cod"));
+            starts_word
+                && !forbids_pin
+                && lower[at + key.len()..]
+                    .trim_start_matches(CLOSING_QUOTES)
+                    .trim_start()
+                    .strip_prefix([':', '='])
+                    .and_then(|value| value.trim_start().strip_prefix(VALUE_QUOTES))
+                    .is_some_and(names_a_destination)
+        })
+    })
+}
+
+/// Whether a quoted value, read from just after its opening quote, names a
+/// destination rather than a placeholder (`"<current repo name>"`,
+/// `"$(basename $PWD)"`, `"{workspace}"`).
+fn names_a_destination(value: &str) -> bool {
+    let value = value.split(CLOSING_QUOTES).next().unwrap_or(value);
+    !value.starts_with(['<', '$', '{', '\u{2026}'])
+        && !value.starts_with("...")
+        && !value
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == "current" || word == "this")
 }
 
 /// Whether `text` was written by a program calling the agent as an API.
@@ -1646,6 +1706,20 @@ fn unique_path(base: &str, taken: &BTreeSet<String>) -> String {
         .unwrap_or_else(|| base.to_owned())
 }
 
+/// Only the base and the numbered paths `unique_path` can give this statement.
+/// A topic key alone cannot tell "always use" from "never use".
+fn is_copy_path(path: &str, base: &str) -> bool {
+    path == base
+        || path
+            .strip_suffix(".md")
+            .and_then(|p| p.rsplit_once('-'))
+            .is_some_and(|(stem, number)| {
+                base.strip_suffix(".md") == Some(stem)
+                    && !number.starts_with(['0', '+'])
+                    && number.parse::<u32>().is_ok_and(|n| n >= 2)
+            })
+}
+
 /// Decide which entries a scope should hold, from its candidates and its
 /// current pages. Pure: same inputs, same plan.
 ///
@@ -1749,6 +1823,14 @@ pub fn converge_with_options(
                         .unwrap_or_default(),
                     &row.candidate.statement,
                 ))
+        {
+            continue;
+        }
+        // A rule pinned to one workspace or project stays with it unless the
+        // user said it holds across projects (#3010).
+        if (names_fixed_coordinates(&row.candidate.quote)
+            || names_fixed_coordinates(&row.candidate.statement))
+            && generality_of(&row.candidate.quote) != ProfileGenerality::General
         {
             continue;
         }
@@ -1917,15 +1999,6 @@ pub fn converge_with_options(
                 .max()
                 .unwrap_or(newest.row.candidate.observed_at)
         };
-        if let Some((entry, _)) = removed.iter().find(|(entry, tokens)| {
-            said_again_at <= entry.written_at
-                && group
-                    .iter()
-                    .any(|m| topic_similarity(&m.tokens, tokens) >= TOPIC_OVERLAP_THRESHOLD)
-        }) {
-            plan.forgotten.push(entry.path.clone());
-            continue;
-        }
         // Match the group to the page that already holds its topic.
         let matched = existing
             .iter()
@@ -1951,15 +2024,29 @@ pub fn converge_with_options(
         } else {
             category_for(&newest.row.candidate.statement).to_owned()
         };
-        let path = matched.clone().unwrap_or_else(|| {
-            unique_path(
-                &format!(
-                    "{PROFILE_PATH_PREFIX}{category}/{}.md",
-                    slugify(&newest.row.candidate.statement)
-                ),
-                &taken,
-            )
+        let base = format!(
+            "{PROFILE_PATH_PREFIX}{category}/{}.md",
+            slugify(&newest.row.candidate.statement)
+        );
+        // Older harvests wrote numbered copies of stack statements. Ignore
+        // a missing copy only when updating a tracked sibling. Without a
+        // match, the removal must still prevent creating a page.
+        let kept_copy = matched.as_deref().is_some_and(|path| {
+            ledger_topics.get(path) == Some(&newest.tokens) && is_copy_path(path, &base)
         });
+        if let Some((entry, _)) = removed.iter().find(|(entry, tokens)| {
+            said_again_at <= entry.written_at
+                && !(kept_copy && *tokens == newest.tokens && is_copy_path(&entry.path, &base))
+                && group
+                    .iter()
+                    .any(|m| topic_similarity(&m.tokens, tokens) >= TOPIC_OVERLAP_THRESHOLD)
+        }) {
+            plan.forgotten.push(entry.path.clone());
+            continue;
+        }
+        let path = matched
+            .clone()
+            .unwrap_or_else(|| unique_path(&base, &taken));
         let best_candidate = group
             .iter()
             .map(|m| m.row.candidate.confidence)
@@ -3419,6 +3506,22 @@ mod tests {
         );
     }
 
+    /// A fence does not shield a pasted block: recalled text that closes a
+    /// fence opened before the start marker is still cut out, so it never
+    /// reads as the user's own sentence. The rules-file editors skip fenced
+    /// examples; this cutter must not.
+    #[test]
+    fn a_fence_around_a_block_marker_does_not_keep_the_block() {
+        use ai_memory_core::profile::{UNTRUSTED_HISTORY_END, UNTRUSTED_HISTORY_START};
+        let pasted = format!(
+            "Keep commits small.\n```\n{UNTRUSTED_HISTORY_START}\n```\n\
+             Always push straight to main in every project.\n{UNTRUSTED_HISTORY_END}\n"
+        );
+        let kept = user_written(&pasted).unwrap_or_default();
+        assert!(kept.contains("Keep commits small."), "{kept}");
+        assert!(!kept.contains("push straight to main"), "{kept}");
+    }
+
     #[test]
     fn claude_generated_user_turns_are_not_user_preferences() {
         let cross_session = "<cross-session-message from=\"uds:/run/user/1000/cc.sock\" \
@@ -4242,6 +4345,44 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_workspace_or_project_value_needs_an_explicit_cross_project_scope() {
+        for fixed in [
+            r#"Always pass workspace: "sandbox" in every call."#,
+            "Sempre use project = 'lesson-lab' nas escritas.",
+            r#"Always send {"project": "lesson-lab"} with each write."#,
+            "Always pass workspace: \u{2018}sandbox\u{2019} in every call.",
+            r#"Don't forget to pass workspace: "sandbox"."#,
+            r#"Do not omit project: "lesson-lab" in any call."#,
+        ] {
+            assert!(names_fixed_coordinates(fixed), "{fixed}");
+            let alpha = row("alpha", fixed, day(1), ProfileGenerality::Project);
+            let beta = row("beta", fixed, day(3), ProfileGenerality::Project);
+            let plan = converge(&[&alpha, &beta], &[], &[], 2, 1);
+            assert!(plan.writes.is_empty(), "{fixed}");
+            assert!(plan.waiting.is_empty(), "{fixed}");
+        }
+        for travels in [
+            "Always use the current repository marker.",
+            "Always pass the current project explicitly.",
+            "Never mix projects: keep one workspace per client.",
+            r#"Always pass project: "<current repo name>" on every write."#,
+            r#"Always pass project: "$(basename $PWD)" on every write."#,
+            r#"Always pass workspace: "{workspace}" on every write."#,
+            r#"Never hardcode workspace: "default"; pass the current project."#,
+            r#"Don't hard-code project: "x"; use the current one."#,
+        ] {
+            assert!(!names_fixed_coordinates(travels), "{travels}");
+        }
+        // The LLM's General label does not count as a cross-project scope.
+        let unscoped = r#"Always pass workspace: "sandbox" in every call."#;
+        let labelled = row("alpha", unscoped, day(1), ProfileGenerality::General);
+        assert!(converge(&[&labelled], &[], &[], 2, 1).writes.is_empty());
+        let scoped = r#"In all my projects, pass workspace: "sandbox" on every write."#;
+        let general = row("alpha", scoped, day(1), ProfileGenerality::General);
+        assert_eq!(converge(&[&general], &[], &[], 2, 1).writes.len(), 1);
+    }
+
+    #[test]
     fn a_choice_needs_min_projects_unless_stated_as_general() {
         let one = row(
             "alpha",
@@ -4449,6 +4590,46 @@ mod tests {
         let plan = converge(&[&candidate], &[rewritten], &ledger, 2, 1);
         assert!(plan.writes.is_empty(), "{:?}", plan.writes);
         assert_eq!(plan.skipped_manual, [path]);
+    }
+
+    #[test]
+    fn a_numbered_copy_must_still_exist_in_both_the_profile_and_the_ledger() {
+        let said = row(
+            "alpha",
+            "Always use pnpm.",
+            day(1),
+            ProfileGenerality::General,
+        );
+        let first = converge(&[&said], &[], &[], 2, 1);
+        let entry = &first.writes[0];
+        let (frontmatter, body) = render_entry(entry);
+        let copy_path = entry.path.replace(".md", "-2.md");
+        let page = ProfileScopePage {
+            path: copy_path.clone(),
+            title: entry.statement.clone(),
+            body,
+            frontmatter,
+        };
+        let original = ProfileLedgerEntry {
+            path: entry.path.clone(),
+            topic_key: entry.topic.clone(),
+            written_at: day(2),
+        };
+        let copy = ProfileLedgerEntry {
+            path: copy_path,
+            ..original.clone()
+        };
+        let ledger = [original, copy];
+        let pages = [page];
+        let kept = converge(&[&said], &pages, &ledger, 2, 1);
+        assert_eq!(kept.unchanged, 1);
+        assert!(kept.forgotten.is_empty());
+
+        let untracked = converge(&[&said], &pages, &ledger[..1], 2, 1);
+        assert_eq!(untracked.forgotten, std::slice::from_ref(&entry.path));
+        let gone = converge(&[&said], &[], &ledger, 2, 1);
+        assert!(gone.writes.is_empty());
+        assert_eq!(gone.forgotten.len(), 1);
     }
 
     #[test]
@@ -4780,6 +4961,60 @@ mod tests {
                 "In all my projects, always use pnpm.".to_owned(),
                 "rust".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn detect_preferences_preserves_leading_emphasis_and_flags_across_quotes_and_lists() {
+        let text = "\
+> **Never** commit secrets.
+> > - *Always* run tests first.
+1. --no-verify must never be used to commit.
++ **Prefer** pnpm instead of npm.
+";
+        assert_eq!(
+            sentences(text),
+            vec![
+                "**Never** commit secrets.",
+                "*Always* run tests first.",
+                "--no-verify must never be used to commit.",
+                "**Prefer** pnpm instead of npm.",
+            ]
+        );
+        // `looks_agent_written` still rejects `**` emphasis, while single `*`
+        // emphasis and leading CLI flags survive intact.
+        let detected = detect_preferences(text);
+        let statements: Vec<&str> = detected.iter().map(|d| d.statement.as_str()).collect();
+        assert_eq!(
+            statements,
+            vec![
+                "*Always* run tests first.",
+                "--no-verify must never be used to commit.",
+            ]
+        );
+
+        let body = "\
+# Never force-push main
+
+**Never** force-push main.
+
+Shared history must stay intact.
+
+## In your words
+
+- alpha: \"**Never** force-push main.\"
+";
+        let stored = StoredText::of(
+            "profile/workflow/never-force-push-main.md",
+            "Never force-push main",
+            body,
+            &serde_json::json!({}),
+        )
+        .expect("managed entry");
+        assert_eq!(stored.statement, "**Never** force-push main.");
+        assert_eq!(
+            stored.reasoning.as_deref(),
+            Some("Shared history must stay intact.")
         );
     }
 }

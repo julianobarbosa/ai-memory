@@ -24,7 +24,8 @@ checksum-pinned 384-dim models:
 `embedding_provider` configured gets local embeddings (`all-MiniLM-L6-v2`)
 automatically, on a best-effort basis. The model downloads in the
 background on the first start (hybrid search enables on the next restart)
-and existing pages are backfilled automatically. A host that cannot fetch
+and existing pages are backfilled automatically. `ai-memory setup` and
+`ai-memory init` announce the download before that start. A host that cannot fetch
 the model (or a slim build without the feature) keeps the FTS-only
 behaviour with a warning. Opt out with `embedding_provider = "none"`; an
 explicitly configured provider is never overridden.
@@ -146,6 +147,12 @@ provider vectors you already have — and switching between local models
 triggers the same mismatch guard, because the stored `model` identity differs. Run
 `ai-memory embed --force` to re-embed a project immediately under the new
 model (or wait for scheduled backfill).
+
+The live `ai-memory embed` report counts body vectors written in
+`embedded` and frontmatter `abstract:` vectors written in
+`abstracts_embedded`, so a page that needed only its abstract vector shows
+up in the second count alone. A dry run's `would_embed` counts pages that
+need either vector.
 
 Existing installs keep their configured provider; `local` is opt-in.
 Fresh-install defaults are decided by benchmark numbers.

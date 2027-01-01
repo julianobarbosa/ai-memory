@@ -119,6 +119,15 @@ pub(super) fn render(
             "{}", i18n.text("cli-presentation-note-a-shell-powershell-hook-install-does-not-enforce-capture-policy-v1-excl")));
     }
 
+    // Memory is discovered at the repo root, while coverage is specific to
+    // the current directory. A store can therefore have no row to attach to.
+    for memory in &report.native_memory {
+        if !report.rows.iter().any(|row| row.agent == memory.agent) {
+            terminal.line(format_args!("  {}", terminal_text(&memory.agent)));
+            render_native_memory(i18n, memory, terminal);
+        }
+    }
+
     if report.rows.is_empty() {
         if report.capture_coverage_problem.is_some() {
             terminal.line(format_args!(
@@ -161,6 +170,15 @@ pub(super) fn render(
             } else {
                 terminal.line(format_args!(
                     "{}", i18n.format("cli-presentation-ran-here-but-nothing-was-captured-install-its-hook-ai-memory-install-hooks-a", &[("value0", row.agent.to_string())])));
+                // An SDK/ACP host (OpenBot, ACP) that launches Claude Code with
+                // `--setting-sources` excluding `user` loads neither the
+                // user-level hooks nor the plugin, so `--apply` into the user
+                // settings never fires. Point those hosts at a project-scope
+                // install in the launch folder (#2670).
+                if row.agent == ai_memory_core::AgentKind::ClaudeCode.as_str() {
+                    terminal.line(format_args!(
+                        "{}", i18n.text("cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources")));
+                }
             }
         }
         if let Some(count) = row.mixed_capture_sessions.filter(|count| *count > 0) {
@@ -168,24 +186,7 @@ pub(super) fn render(
                 "{}", i18n.format("cli-presentation-count-session-s-contain-events-from-multiple-capture-sources-backfill-can-al", &[("value0", format!("{}", count))])));
         }
         if let Some(memory) = report.native_memory.iter().find(|m| m.agent == row.agent) {
-            terminal.line(format_args!(
-                "{}",
-                i18n.message(
-                    "cli-presentation-native-memory-file",
-                    &[
-                        ("value0", (memory.path.to_string()).into()),
-                        ("value1", (format!("{}", memory.file_count)).into()),
-                        ("value2", (memory.file_count).into())
-                    ]
-                )
-            ));
-            terminal.line(format_args!(
-                "{}",
-                i18n.format(
-                    "cli-presentation-capture",
-                    &[("value0", memory.status.to_string())]
-                )
-            ));
+            render_native_memory(i18n, memory, terminal);
         }
     }
 
@@ -213,4 +214,29 @@ pub(super) fn render(
             )
         ));
     }
+}
+
+fn render_native_memory(
+    i18n: &ai_memory_core::i18n::Localizer,
+    memory: &NativeMemoryReport,
+    terminal: &mut crate::terminal::Terminal,
+) {
+    terminal.line(format_args!(
+        "{}",
+        i18n.message(
+            "cli-presentation-native-memory-file",
+            &[
+                ("value0", terminal_text(&memory.path).into()),
+                ("value1", memory.file_count.to_string().into()),
+                ("value2", memory.file_count.into())
+            ]
+        )
+    ));
+    terminal.line(format_args!(
+        "{}",
+        i18n.format(
+            "cli-presentation-capture",
+            &[("value0", terminal_text(&memory.status))]
+        )
+    ));
 }

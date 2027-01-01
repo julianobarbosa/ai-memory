@@ -288,15 +288,36 @@ impl GoogleAdcTokenSource {
 }
 
 fn read_credentials(path: &Path) -> LlmResult<AdcCredentials> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        LlmError::Auth(format!(
-            "read google credentials {}: {e}; {RELOGIN_HINT}",
-            path.display()
-        ))
-    })?;
+    let bytes = match crate::auth_file::read_capped(path) {
+        Ok(bytes) => bytes,
+        Err(crate::auth_file::CappedReadError::TooLarge) => {
+            return Err(LlmError::Auth(format!(
+                "google credentials {} exceeds {} bytes; {RELOGIN_HINT}",
+                path.display(),
+                crate::auth_file::MAX_CREDENTIAL_FILE_BYTES
+            )));
+        }
+        Err(crate::auth_file::CappedReadError::Io(e)) => {
+            return Err(LlmError::Auth(format!(
+                "read google credentials {}: {e}; {RELOGIN_HINT}",
+                path.display()
+            )));
+        }
+    };
     parse_credentials(&bytes).map_err(|reason| {
         LlmError::Auth(format!("google credentials {}: {reason}", path.display()))
     })
+}
+
+/// Resolve the token endpoint named by an ADC file, defaulting to Google's
+/// when the file names none. The refresh grant or signed assertion is POSTed
+/// there, so plain `http` is refused outside loopback for the same reason
+/// OIDC refuses its token endpoint in clear text.
+fn token_endpoint(token_uri: Option<String>) -> Result<String, String> {
+    let token_uri = token_uri.unwrap_or_else(|| DEFAULT_TOKEN_URI.to_owned());
+    crate::stored_token::credential_endpoint("Google ADC token_uri", &token_uri)
+        .map_err(|e| e.to_string())?;
+    Ok(token_uri)
 }
 
 fn parse_credentials(bytes: &[u8]) -> Result<AdcCredentials, String> {
@@ -309,9 +330,7 @@ fn parse_credentials(bytes: &[u8]) -> Result<AdcCredentials, String> {
             Ok(AdcCredentials::ServiceAccount {
                 client_email: file.client_email,
                 key_pair: Box::new(parse_private_key(&file.private_key)?),
-                token_uri: file
-                    .token_uri
-                    .unwrap_or_else(|| DEFAULT_TOKEN_URI.to_owned()),
+                token_uri: token_endpoint(file.token_uri)?,
                 project_id: file.project_id.filter(|p| !p.trim().is_empty()),
             })
         }
@@ -322,9 +341,7 @@ fn parse_credentials(bytes: &[u8]) -> Result<AdcCredentials, String> {
                 client_id: file.client_id,
                 client_secret: SecretString::from(file.client_secret),
                 refresh_token: SecretString::from(file.refresh_token),
-                token_uri: file
-                    .token_uri
-                    .unwrap_or_else(|| DEFAULT_TOKEN_URI.to_owned()),
+                token_uri: token_endpoint(file.token_uri)?,
                 quota_project_id: file.quota_project_id.filter(|p| !p.trim().is_empty()),
             })
         }
@@ -388,6 +405,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_credentials_file_is_rejected_by_size_not_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        std::fs::write(&path, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        let error = read_credentials(&path)
+            .err()
+            .expect("oversized credentials file");
+        let shown = error.to_string();
+        assert!(shown.contains("exceeds"), "expected size refusal: {shown}");
+    }
+
+    /// `GOOGLE_APPLICATION_CREDENTIALS` can name a file saved by Notepad or
+    /// Windows PowerShell 5.1, which write UTF-8 with a byte-order mark.
+    #[test]
+    fn a_credentials_file_saved_with_a_bom_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(
+            br#"{"type":"authorized_user","client_id":"id","client_secret":"secret",
+                "refresh_token":"refresh","quota_project_id":"my-project"}"#,
+        );
+        std::fs::write(&path, bytes).unwrap();
+        let credentials = read_credentials(&path).expect("a BOM is not part of the JSON");
+        assert_eq!(credentials.project(), Some("my-project"));
+    }
+
+    #[test]
     fn unsupported_credential_types_name_the_type() {
         let error = parse_credentials(br#"{"type":"external_account"}"#)
             .err()
@@ -412,6 +457,62 @@ mod tests {
             panic!("expected authorized_user");
         };
         assert_eq!(token_uri, DEFAULT_TOKEN_URI);
+    }
+
+    #[test]
+    fn a_cleartext_token_uri_off_loopback_is_refused() {
+        // Host names that only look like loopback, and a scheme other than
+        // http or https, are refused like any remote cleartext host.
+        for token_uri in [
+            "http://accounts.example/token",
+            "http://localhost.evil.example/token",
+            "http://127.0.0.1.nip.io/token",
+            "http://10.0.0.5/token",
+            "ftp://127.0.0.1/token",
+            "not a url",
+        ] {
+            for kind in ["authorized_user", "service_account"] {
+                let file = serde_json::json!({
+                    "type": kind,
+                    "client_id": "id",
+                    "client_secret": "secret",
+                    "refresh_token": "refresh",
+                    "client_email": "a@b.example",
+                    "private_key": include_str!("../tests/support/vertex_test_service_account_key.pem"),
+                    "token_uri": token_uri,
+                })
+                .to_string();
+                let error = parse_credentials(file.as_bytes())
+                    .err()
+                    .unwrap_or_else(|| panic!("{kind} {token_uri} must be refused"));
+                assert!(error.contains("token_uri"), "{kind} {token_uri}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_https_or_loopback_token_uri_is_accepted() {
+        for token_uri in [
+            "https://oauth2.googleapis.com/token",
+            "http://127.0.0.1:8080/token",
+            "http://127.0.0.2:8080/token",
+            "http://[::1]:8080/token",
+            "http://localhost:8080/token",
+        ] {
+            let file = format!(
+                r#"{{"type":"authorized_user","client_id":"id","client_secret":"secret",
+                  "refresh_token":"refresh","token_uri":"{token_uri}"}}"#
+            );
+            let credentials =
+                parse_credentials(file.as_bytes()).unwrap_or_else(|e| panic!("{token_uri}: {e}"));
+            let AdcCredentials::AuthorizedUser {
+                token_uri: parsed, ..
+            } = credentials
+            else {
+                panic!("expected authorized_user");
+            };
+            assert_eq!(parsed, token_uri);
+        }
     }
 
     #[test]

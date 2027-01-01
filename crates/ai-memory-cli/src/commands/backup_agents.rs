@@ -9,7 +9,10 @@ use ai_memory_core::agent_backup::{
     AgentAssetKind, AgentAssetScope, AgentBackupEntry, AgentBackupManifest, HostInfo,
 };
 use ai_memory_core::ids::AgentKind;
-use ai_memory_core::routing_skills::{COPILOT_SKILL_DIR, GITHUB_SKILL_DIR, SKILLS_DIR};
+use ai_memory_core::lower_hex;
+use ai_memory_core::routing_skills::{
+    COPILOT_SKILL_DIR, GITHUB_SKILL_DIR, HERMES_SKILL_DIR, SKILLS_DIR, WORKBUDDY_SKILL_DIR,
+};
 use ai_memory_core::sanitize::{SanitizeConfig, Sanitizer};
 use anyhow::{Context, Result};
 use flate2::Compression;
@@ -217,8 +220,13 @@ pub fn discover_assets(
     // 1. Claude Code / Desktop
     if filter_agent(AgentKind::ClaudeCode) {
         if want_global {
-            let claude_dir = claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"))
-                .unwrap_or_else(|| home.join(".claude"));
+            let claude_override = claude_config_dir(env.var_os("CLAUDE_CONFIG_DIR"));
+            // Without an override, .claude.json sits beside the .claude directory.
+            let claude_mcp = claude_override
+                .as_deref()
+                .unwrap_or(home)
+                .join(".claude.json");
+            let claude_dir = claude_override.unwrap_or_else(|| home.join(".claude"));
             // Global MCP / Settings
             push_if_file(
                 &mut assets,
@@ -234,7 +242,7 @@ pub fn discover_assets(
                 AgentKind::ClaudeCode,
                 AgentAssetKind::McpConfig,
                 AgentAssetScope::Global,
-                home.join(".claude.json"),
+                claude_mcp,
                 ".claude.json",
                 "claude/mcp/claude.json",
             );
@@ -508,7 +516,7 @@ pub fn discover_assets(
 
     // 4b. Qwen Code
     if filter_agent(AgentKind::QwenCode) {
-        let qwen_dir = home.join(".qwen");
+        let qwen_dir = crate::commands::install_mcp::qwen_home_at(home, env.var_os("QWEN_HOME"));
         if want_global {
             push_if_file(
                 &mut assets,
@@ -603,6 +611,184 @@ pub fn discover_assets(
                 "AGENTS.md",
                 "project/qoder/AGENTS.md",
             );
+        }
+    }
+
+    // 4d. MiniMax Code (`mcode`)
+    if filter_agent(AgentKind::MinimaxCode) {
+        let mcode_dir = crate::commands::install_mcp::minimax_data_dir_at(
+            home,
+            env.var_os(crate::commands::install_mcp::MINIMAX_DATA_DIR_ENV),
+        );
+        if want_global {
+            push_if_file(
+                &mut assets,
+                AgentKind::MinimaxCode,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                mcode_dir.join("mcp.json"),
+                ".minimax/mcp.json",
+                "mcode/mcp.json",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::MinimaxCode,
+                AgentAssetKind::Plugin,
+                AgentAssetScope::Global,
+                &mcode_dir.join("plugins"),
+                ".minimax/plugins",
+                "mcode/plugins",
+            )?;
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+            {
+                collect_dir_assets(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Skill,
+                    AgentAssetScope::Global,
+                    &home.join(".agents").join("skills"),
+                    ".agents/skills",
+                    "mcode/skills/agents",
+                )?;
+            }
+        }
+        if want_project {
+            if !filter_agent(AgentKind::Codex) && !filter_agent(AgentKind::AntigravityCli) {
+                collect_dir_assets(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Skill,
+                    AgentAssetScope::Project,
+                    &cwd.join(".agents").join("skills"),
+                    ".agents/skills",
+                    "project/mcode/skills",
+                )?;
+            }
+            if !filter_agent(AgentKind::ClaudeCode) {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("CLAUDE.md"),
+                    "CLAUDE.md",
+                    "project/mcode/CLAUDE.md",
+                );
+            }
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/mcode/AGENTS.md",
+                );
+            }
+        }
+    }
+    // 4d. JetBrains Junie CLI
+    if filter_agent(AgentKind::Junie) {
+        let junie_dir = crate::commands::path_util::agent_config_home(env.var_os("JUNIE_HOME"))
+            .unwrap_or_else(|| home.join(".junie"));
+        if want_global {
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                junie_dir.join("config.json"),
+                ".junie/config.json",
+                "junie/config.json",
+            );
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                junie_dir.join("mcp").join("mcp.json"),
+                ".junie/mcp/mcp.json",
+                "junie/mcp/mcp.json",
+            );
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Instruction,
+                AgentAssetScope::Global,
+                junie_dir.join("AGENTS.md"),
+                ".junie/AGENTS.md",
+                "junie/AGENTS.md",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Global,
+                &junie_dir.join("skills"),
+                ".junie/skills",
+                "junie/skills",
+            )?;
+        }
+        if want_project {
+            // Leave the shared file with its existing owner in mixed backups.
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+                && !filter_agent(AgentKind::MinimaxCode)
+                && !filter_agent(AgentKind::OpenCode)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::Junie,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/AGENTS.md",
+                );
+            }
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Instruction,
+                AgentAssetScope::Project,
+                cwd.join(".junie").join("AGENTS.md"),
+                ".junie/AGENTS.md",
+                "project/junie/AGENTS.md",
+            );
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Project,
+                cwd.join(".junie").join("mcp").join("mcp.json"),
+                ".junie/mcp/mcp.json",
+                "project/junie/mcp/mcp.json",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Project,
+                &cwd.join(".junie").join("skills"),
+                ".junie/skills",
+                "project/junie/skills",
+            )?;
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Instruction,
+                AgentAssetScope::Project,
+                &cwd.join(".junie").join("rules"),
+                ".junie/rules",
+                "project/junie/rules",
+            )?;
         }
     }
 
@@ -715,6 +901,23 @@ pub fn discover_assets(
                 "opencode.jsonc",
                 "project/opencode/opencode.jsonc",
             );
+            // Keep the existing owner of AGENTS.md in mixed archives so
+            // restore never sees two entries for the same project file.
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+                && !filter_agent(AgentKind::MinimaxCode)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::OpenCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/opencode/AGENTS.md",
+                );
+            }
         }
     }
 
@@ -876,7 +1079,7 @@ pub fn discover_assets(
     // 11. Kimi Code
     if filter_agent(AgentKind::KimiCode) && want_global {
         let kimi_dir = cwd.join(crate::commands::install_mcp::kimi_code_home(
-            std::env::var_os("KIMI_CODE_HOME"),
+            env.var_os("KIMI_CODE_HOME"),
         )?);
         push_if_file(
             &mut assets,
@@ -924,7 +1127,7 @@ pub fn discover_assets(
     if filter_agent(AgentKind::CopilotCli) {
         if want_global {
             let copilot_dir =
-                crate::commands::path_util::agent_config_home(std::env::var_os("COPILOT_HOME"))
+                crate::commands::path_util::agent_config_home(env.var_os("COPILOT_HOME"))
                     .unwrap_or_else(|| home.join(COPILOT_SKILL_DIR));
             collect_dir_assets(
                 &mut assets,
@@ -950,8 +1153,47 @@ pub fn discover_assets(
         }
     }
 
+    // Keep portable skill paths even when Hermes uses a different home.
+    for (agent, root) in [
+        (AgentKind::Hermes, HERMES_SKILL_DIR),
+        (AgentKind::WorkBuddy, WORKBUDDY_SKILL_DIR),
+    ] {
+        if !filter_agent(agent) {
+            continue;
+        }
+        let target = format!("{root}/{SKILLS_DIR}");
+        if want_global {
+            let dir = if agent == AgentKind::Hermes {
+                crate::commands::path_util::hermes_home(env, Some(home))
+                    .unwrap_or_else(|| home.join(root))
+            } else {
+                home.join(root)
+            };
+            collect_dir_assets(
+                &mut assets,
+                agent,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Global,
+                &dir.join(SKILLS_DIR),
+                &target,
+                &format!("{}/skills", agent.as_str()),
+            )?;
+        }
+        if want_project {
+            collect_dir_assets(
+                &mut assets,
+                agent,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Project,
+                &cwd.join(&target),
+                &target,
+                &format!("project/{}/skills", agent.as_str()),
+            )?;
+        }
+    }
+
     // 13. VS Code / Copilot
-    if want_project {
+    if want_project && filter_agent(AgentKind::Other) {
         push_if_file(
             &mut assets,
             AgentKind::Other,
@@ -1003,43 +1245,59 @@ fn collect_dir_assets(
         let entry = entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
         if file_type.is_dir() {
-            let dir_name = entry.file_name();
-            let dir_name_str = dir_name.to_string_lossy();
             // A plugin's manifest directory is the one dot-directory a
             // restored plugin or marketplace cannot load without.
-            if (dir_name_str.starts_with('.')
-                && dir_name_str != ".claude-plugin"
-                && dir_name_str != ".codex-plugin")
-                || dir_name_str == "cache"
-                || dir_name_str == "node_modules"
-                || dir_name_str == "target"
-                || dir_name_str == "venv"
-                || dir_name_str == "__pycache__"
-                || dir_name_str == "site-packages"
+            if (bytes.starts_with(b".") && name != ".claude-plugin" && name != ".codex-plugin")
+                || name == "cache"
+                || name == "node_modules"
+                || name == "target"
+                || name == "venv"
+                || name == "__pycache__"
+                || name == "site-packages"
             {
                 continue;
             }
-            let sub_target = format!("{target_prefix}/{dir_name_str}");
-            let sub_archive = format!("{archive_prefix}/{dir_name_str}");
-            collect_dir_assets(assets, agent, kind, scope, &path, &sub_target, &sub_archive)?;
-        } else if file_type.is_file() {
-            let file_name = entry.file_name();
-            let file_name_str = file_name.to_string_lossy();
-            if file_name_str == ".DS_Store"
-                || file_name_str.ends_with(".pyc")
-                || file_name_str.ends_with(".pyo")
-            {
-                continue;
-            }
-            let target_rel = format!("{target_prefix}/{file_name_str}");
-            let archive_path = format!("{archive_prefix}/{file_name_str}");
+        } else if !file_type.is_file()
+            || name == ".DS_Store"
+            || bytes.ends_with(b".pyc")
+            || bytes.ends_with(b".pyo")
+        {
+            continue;
+        }
+
+        // Lossy conversion can merge distinct filenames. Restore also rejects
+        // literal backslashes even on hosts where they are legal in a name.
+        let name = name
+            .to_str()
+            .filter(|name| !name.contains('\\'))
+            .with_context(|| {
+                format!(
+                    "cannot archive {:?}. Use UTF-8 names without backslashes.",
+                    path
+                )
+            })?;
+        let target_relative = format!("{target_prefix}/{name}");
+        let archive_path = format!("{archive_prefix}/{name}");
+        if file_type.is_dir() {
+            collect_dir_assets(
+                assets,
+                agent,
+                kind,
+                scope,
+                &path,
+                &target_relative,
+                &archive_path,
+            )?;
+        } else {
             assets.push(DiscoveredAsset {
                 agent,
                 kind,
                 scope,
                 source_path: path,
-                target_relative: target_rel,
+                target_relative,
                 archive_path,
             });
         }
@@ -1115,7 +1373,7 @@ fn build_archive(
 
         let mut hasher = Sha256::new();
         hasher.update(&final_bytes);
-        let sha256 = format!("{:x}", hasher.finalize());
+        let sha256 = lower_hex(hasher.finalize());
 
         let mut header = Header::new_gnu();
         header.set_size(size);

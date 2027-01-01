@@ -364,12 +364,17 @@ fn shared_sanitizer_vectors_hold() {
         "../../../../tests/fixtures/sanitizer_vectors.json"
     ))
     .unwrap();
+    // An entry may be an array of parts joined at run time, so a registry
+    // token shape never sits in the fixture as one credential-shaped literal.
     let strings = |key: &str| -> Vec<String> {
         vectors[key]
             .as_array()
             .unwrap()
             .iter()
-            .map(|value| value.as_str().unwrap().to_string())
+            .map(|value| match value.as_array() {
+                Some(parts) => parts.iter().map(|part| part.as_str().unwrap()).collect(),
+                None => value.as_str().unwrap().to_string(),
+            })
             .collect()
     };
     for secret in strings("credentials") {
@@ -408,6 +413,35 @@ fn shared_sanitizer_vectors_hold() {
     }
     for text in strings("unchanged") {
         assert_eq!(sanitize_external_text(&text), text);
+    }
+}
+
+/// The auth-word names mirror the server's `auth_header` rule with a flat
+/// character class, and `regex` is backtracking-free: an adversarial hyphen
+/// run still redacts the secret after it and leaves a harmless header alone.
+#[test]
+fn auth_word_names_handle_adversarial_hyphen_runs() {
+    let long_name = format!("X{}", "-a".repeat(4_000));
+    let secret = "F".repeat(40);
+    let matching = format!("{long_name}-auth-token: {secret}");
+    let out = sanitize_external_text(&matching);
+    assert!(out.contains("[REDACTED") && !out.contains(&secret), "{out}");
+    let harmless = format!("{long_name}-harmless: {secret}");
+    assert_eq!(sanitize_external_text(&harmless), harmless);
+}
+
+/// The relay and importer refuse a request URL the scrub would change, so
+/// their `ingest_key=<sha256>` idempotency hash must stay as written while
+/// an uppercase `*_KEY` assignment and a lowercase `*_token` are redacted.
+#[test]
+fn env_style_key_names_spare_the_ingest_key_query_parameter() {
+    let hash = "0123456789abcdef".repeat(4);
+    let url = format!("http://127.0.0.1:49374/hook?event=Stop&agent=codex&ingest_key={hash}");
+    assert!(reject_sensitive(&json!(url)).is_ok());
+    assert_eq!(sanitize_external_text(&url), url);
+    for secret in [format!("INGEST_KEY={hash}"), format!("ingest_token={hash}")] {
+        assert!(reject_sensitive(&json!(secret)).is_err(), "{secret}");
+        assert!(!sanitize_external_text(&secret).contains(&hash), "{secret}");
     }
 }
 
@@ -599,4 +633,191 @@ fn scrubs_gitlab_npm_and_pypi_tokens_and_leaves_lookalikes_alone() {
         assert_eq!(sanitize_external_text(control), control, "{control}");
         assert!(reject_sensitive(&json!(control)).is_ok(), "{control}");
     }
+}
+
+/// A redacted JSON fragment at the end of a value used to change again on a
+/// second scrub, so `check_body` refused what the scrub had just produced and
+/// the relay and importer rejected the whole input file.
+#[test]
+fn a_scrubbed_body_always_passes_the_delivery_check() {
+    for text in [
+        r#"{"password":"hunter2hunter2"}"#,
+        r#"cfg {"db_password":"hunter2hunter2"}"#,
+        r#"{"a":{"clientSecret":"hunter2hunter2"}}"#,
+        "export DB_PASSWORD='hunter2hunter2'; next",
+    ] {
+        let mut body = json!({"session_id": "s", "cwd": "/w", "prompt": text});
+        assert!(check_body(&body).is_err(), "raw body must be refused");
+        sanitize_external_value(&mut body).unwrap();
+        check_body(&body).unwrap();
+        assert!(!body.to_string().contains("hunter2"), "{body}");
+        assert_eq!(body["session_id"], "s");
+    }
+}
+
+/// Outputs recorded from the 3.7.5 binary. The relay hashes this function's
+/// result to recognize a body that release recorded, so it must not follow
+/// later rule changes.
+#[test]
+fn the_3_7_5_scrub_reproduces_what_that_release_recorded() {
+    let url = ["postgres", "://app:pw12345@db/app"].concat();
+    for (raw, recorded) in [
+        ("DB_PASSWORD=hunter2hunter2", "DB_PASSWORD=hunter2hunter2"),
+        (url.as_str(), url.as_str()),
+        ("password=hunter2hunter2 ok", "password=[REDACTED] ok"),
+        ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+        ("which test fails?", "which test fails?"),
+    ] {
+        assert_eq!(
+            sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap(),
+            json!({"prompt": recorded})
+        );
+    }
+    // The current rules redact the first two; that gap is why this exists.
+    for raw in ["DB_PASSWORD=hunter2hunter2", url.as_str()] {
+        assert_ne!(sanitize_external_text(raw), raw);
+    }
+    assert!(sanitize_as_v3_7_5(&json!({"Bearer abcdefghijklmnop": 1})).is_none());
+}
+
+/// Issue #3321: a removed control character or escape sequence is a word
+/// boundary, like on the server: a credential glued to a word by one is
+/// redacted, also when another removed character sits inside it, and the
+/// ordinary text around it is kept.
+#[test]
+fn a_removed_character_is_a_word_boundary_like_on_the_server() {
+    for (input, secret, kept) in [
+        (
+            "cfg\u{7}API_KEY=abc\u{7}defghi rest",
+            "defghi",
+            vec!["cfg", " rest"],
+        ),
+        (
+            "x\u{7}DB_PA\u{7}SS=FAKEfake0123 y",
+            "FAKEfake0123",
+            vec!["x", " y"],
+        ),
+        (
+            "q\u{1b}[0mAKIAFAKE\u{7}FAKEFAKEFAKE end",
+            "FAKEFAKE",
+            vec!["q", " end"],
+        ),
+        (
+            "a \u{7}AKIAFAKEFAKE\u{7}FAKEFAKE\u{1b}[0mtail",
+            "FAKEFAKE",
+            vec!["tail"],
+        ),
+        (
+            "run\u{7}curl -u admin:FAKEfake0123 https://x.test",
+            "FAKEfake0123",
+            vec!["run"],
+        ),
+        (
+            "pwd=\"has two words\"\u{1b}[0mnext",
+            "two words",
+            vec!["next"],
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\nAAAAAAAAAAAAAAAAAAAAAAAA\u{1b}[0m_rest",
+            "AAAAAAAAAAAAAAAAAAAAAAAA",
+            vec![],
+        ),
+    ] {
+        let out = sanitize_external_text(input);
+        assert!(
+            out.contains("[REDACTED") && !out.contains(secret),
+            "{input:?} -> {out:?}"
+        );
+        for kept in kept {
+            assert!(out.contains(kept), "{input:?} -> {out:?}");
+        }
+    }
+    // Controls: escape sequences go whole, and text with no credential keeps
+    // every visible character.
+    assert_eq!(
+        sanitize_external_text("status \u{1b}[32mOK\u{1b}[0m, word\u{7}play"),
+        "status OK, wordplay"
+    );
+    // The 3.7.5 rules keep that release's output: only the ESC goes.
+    assert_eq!(
+        sanitize_as_v3_7_5(&json!({"p": "a\u{1b}[0mb"})).unwrap(),
+        json!({"p": "a[0mb"})
+    );
+}
+
+/// Issue #3321: the boundary pass stays linear on one long line full of
+/// removed characters. A 16x longer line must cost well under 16x16 the time;
+/// the ratio, not wall time, is asserted.
+#[test]
+fn boundary_scrub_is_linear_on_one_long_line() {
+    for (unit, tail) in [
+        ("a\u{1b}[0m", "=FAKEfake0123456789"),
+        ("A\u{7}", "_PASS=/srv/data"),
+        ("a\"\u{1b}[0m", ""),
+        ("x\u{7}--password=\"", ""),
+        ("q\u{7}AKIA", ""),
+        ("PWD\u{7}", "_PASS=/srv/data"),
+        ("k-\u{7}", "=FAKEfake0123456789"),
+        ("\u{1b}[AKIAFAKEFAKEFAKEFAKE \u{1b}PASSWORD=x ", ""),
+        // `.netrc` entries that never reach a password, and `_auth` runs
+        // without an encoded `:`.
+        ("machine a.example\n  # c\n login d ", ""),
+        ("\u{7}default login c password word ", ""),
+        ("_auth=\"auth\":QUFB", ""),
+    ] {
+        let time = |bytes: usize, runs: usize| {
+            let payload = format!("{}{tail}", unit.repeat(bytes / unit.len()));
+            (0..runs)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = sanitize_external_text(&payload);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        // Both sides take the best of three runs, so one slow run on a
+        // loaded CI machine does not decide the ratio.
+        let small = time(8 * 1024, 3);
+        let large = time(128 * 1024, 3);
+        assert!(
+            large < small * 32,
+            "{unit:?}+{tail:?} grew super-linearly: {small:?} -> {large:?}"
+        );
+    }
+}
+
+/// #3346: every input the 3.8.4 server or client scrub redacted, recorded in
+/// the fixture core's copy of this test reads too, stays redacted here,
+/// including credentials glued directly after a terminal escape sequence
+/// (`\x1bPASSWORD=…`, `\x1b[AKIA…`) whose last byte the escape used to take.
+#[test]
+fn nothing_the_3_8_4_release_redacted_is_left_visible() {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/sanitizer_baseline_3_8_4.json"
+    ))
+    .unwrap();
+    let join = |value: &Value| -> String {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part.as_str().unwrap())
+            .collect()
+    };
+    let mut checked = 0;
+    for case in doc["cases"].as_array().unwrap() {
+        let name = case["case"].as_str().unwrap();
+        // Operator patterns exist on the server only.
+        if name.starts_with("custom")
+            || !(case["server"].as_bool().unwrap() || case["client"].as_bool().unwrap())
+        {
+            continue;
+        }
+        let (input, fragment) = (join(&case["input"]), join(&case["fragment"]));
+        let out = sanitize_external_text(&input);
+        assert!(!out.contains(&fragment), "{name}: {input:?} -> {out:?}");
+        checked += 1;
+    }
+    assert!(checked > 350, "only {checked} recorded cases");
 }

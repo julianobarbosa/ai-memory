@@ -248,7 +248,7 @@ async fn documentation_translated_links_resolve_like_the_english_guides() {
 #[tokio::test]
 async fn installation_guide_links_reach_their_rendered_headings() {
     let (_tmp, web, _) = setup();
-    for language in ["en", "pt-BR"] {
+    for language in ["en", "pt-BR", "es-AR"] {
         let (status, html) = get_in(&web, "/docs/install", language).await;
         assert_eq!(status, StatusCode::OK, "{language}");
         assert!(html.contains(r#"id="nix-nixos""#), "{language}");
@@ -346,5 +346,41 @@ async fn documentation_translated_anchors_are_no_more_broken_than_the_english_on
     assert!(
         added.is_empty(),
         "translated guides added broken anchors: {added:#?} (English baseline: {english:#?})"
+    );
+}
+
+/// Every `/api/v1/docs` refusal uses the documented `{ "error": ... }`
+/// envelope, like the rest of `/api/v1` (#3023).
+#[tokio::test]
+async fn documentation_api_errors_use_the_json_error_envelope() {
+    let (_tmp, _web, api) = setup();
+    for (path, status) in [
+        (
+            format!("/docs?q={}", "x".repeat(201)),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/docs/no-such-guide".to_owned(), StatusCode::NOT_FOUND),
+        (
+            "/docs/changelog?release=no-such-release".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/docs/features?release=3.0.0".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (got, kind, body) = get(&api, &path).await;
+        assert_eq!(got, status, "{path}");
+        assert_eq!(kind, "application/json", "{path}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            error["error"].as_str().is_some_and(|s| !s.is_empty()),
+            "{path}: {body}"
+        );
+    }
+    let (status, kind, _) = get(&api, "/docs/changelog").await;
+    assert_eq!(
+        (status, kind.as_str()),
+        (StatusCode::OK, "application/json")
     );
 }

@@ -63,6 +63,10 @@ pub struct PageState {
     /// yet to be recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending_readback: bool,
+    /// Expected export of the submitted metadata and body if readback failed.
+    /// The original file hash still detects local edits, including YAML formatting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_export_hash: Option<String>,
 }
 
 /// Which server scope a baseline was recorded from (#1708).
@@ -330,7 +334,16 @@ mod tests {
             etag: etag.map(str::to_owned),
             page_id: None,
             pending_readback: false,
+            pending_export_hash: None,
         }
+    }
+
+    #[test]
+    fn sha256_hex_is_the_lowercase_hex_of_the_digest() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

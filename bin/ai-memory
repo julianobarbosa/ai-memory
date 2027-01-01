@@ -50,16 +50,26 @@
 #   COPILOT_HOME            GitHub Copilot CLI config root (same)
 #   GEMINI_CLI_HOME         Gemini CLI config root (same)
 #   GROK_HOME               Grok CLI config root (same)
+#   JUNIE_HOME              JetBrains Junie CLI config root (same)
 #   KIMI_CODE_HOME          Kimi Code config root (same)
 #   KIRO_HOME               Kiro CLI config root (same)
 #   HERMES_HOME             Hermes config root (same)
 #   HERMES_DATA_DIR_SUFFIX  Hermes default home name suffix (same)
 #   PRIME_AGENT_CODING_AGENT_DIR  Prime Agent agent dir (same)
 #   CLINE_MCP_SETTINGS_PATH Cline MCP settings file (same)
+#   MINIMAX_DATA_DIR        MiniMax Code data dir (same)
+#   QWEN_HOME               Qwen Code config root (same)
+#   QWEN_RUNTIME_DIR        Qwen Code session store root (same)
 #   OMP_PROFILE             OMP profile name (same)
 #   PI_PROFILE              legacy OMP profile name (same)
 #   PI_CODING_AGENT_DIR     Pi agent dir and OMP default agent dir (same)
 #   PI_CONFIG_DIR           OMP config root name under $HOME (same)
+#   GOOGLE_APPLICATION_CREDENTIALS  Vertex AI service-account key file (paths
+#                           under $HOME are covered by the home bind mount)
+#   GOOGLE_CLOUD_PROJECT    Vertex AI billing project
+#   GOOGLE_CLOUD_LOCATION   Vertex AI region
+#   CLOUDSDK_CONFIG         gcloud config dir holding application-default
+#                           credentials (same rule as the key file)
 set -euo pipefail
 
 IMAGE="${AI_MEMORY_IMAGE:-docker.io/akitaonrails/ai-memory:latest}"
@@ -127,7 +137,8 @@ remote_arch_digest() {
       block = $0
       arch = ""
       digest = ""
-      if (match(block, /sha256:[a-f0-9]{64}/)) {
+      # The mawk shipped with Debian 12 treats interval expressions as literal text.
+      if (match(block, /sha256:[a-f0-9]+/) && RLENGTH == length("sha256:") + 64) {
         digest = substr(block, RSTART, RLENGTH)
         if (first_d == "") first_d = digest
       }
@@ -227,7 +238,7 @@ self_upgrade_script() {
     rm -f "${tmp}" "${checksum_file}"
     return 0
   fi
-  expected_sum="$(awk 'NR == 1 && $1 ~ /^[0-9A-Fa-f]{64}$/ { print tolower($1) }' "${checksum_file}")"
+  expected_sum="$(awk 'NR == 1 && length($1) == 64 && $1 ~ /^[0-9A-Fa-f]+$/ { print tolower($1) }' "${checksum_file}")"
   if command -v sha256sum >/dev/null 2>&1; then
     actual_sum="$(sha256sum "${tmp}" | awk '{ print $1 }')"
   elif command -v shasum >/dev/null 2>&1; then
@@ -371,6 +382,30 @@ ENVEOF
   return 0
 }
 
+# The shipped compose templates pin a release tag, so `compose up -d` keeps
+# the container on that tag even though a newer ${IMAGE} was just pulled.
+# Say so instead of implying the server moved to the pulled image.
+warn_compose_pins_other_image() {
+  local container="$1" compose_dir="$2" running
+  running="$("${DOCKER}" inspect "${container}" --format '{{.Config.Image}}' 2>/dev/null)" || return 0
+  [ -n "${running}" ] || return 0
+  if [ "$(normalize_image_ref "${running}")" != "$(normalize_image_ref "${IMAGE}")" ]; then
+    echo "→ the compose file runs ${running}, not the pulled ${IMAGE}"
+    echo "  It pins a tag, so the container stays on it. To upgrade, set the"
+    echo "  ai-memory image: line in ${compose_dir} to the new release tag and run:"
+    echo "      cd ${compose_dir} && ${DOCKER} compose up -d"
+  fi
+}
+
+# `docker.io/akitaonrails/ai-memory:latest` and `akitaonrails/ai-memory:latest`
+# name the same image.
+normalize_image_ref() {
+  local ref="$1"
+  ref="${ref#docker.io/}"
+  ref="${ref#index.docker.io/}"
+  printf '%s\n' "${ref}"
+}
+
 # A compose file found in a conventional location is only relevant when its
 # project actually owns the running container. A stale or unrelated file may
 # declare the same container_name and `compose up` would then fail with a name
@@ -499,6 +534,7 @@ cmd_upgrade() {
       echo "→ restarting local ai-memory container via ${DOCKER} compose (${compose_dir})"
       ( cd "${compose_dir}" && "${DOCKER}" compose up -d ) \
         || echo "  (compose restart failed; re-run manually: cd ${compose_dir} && ${DOCKER} compose up -d)"
+      warn_compose_pins_other_image "ai-memory" "${compose_dir}"
     else
       if [ -n "${compose_dir}" ]; then
         echo "→ the compose file at ${compose_dir} does not manage the running ai-memory container"
@@ -769,12 +805,25 @@ refresh_volume_token() {
 # Resolve the command once for host interception and container URL routing.
 # Keep the original argv intact: the native client parses the same global options.
 WRAPPER_SUBCOMMAND=""
+WRAPPER_LANGUAGE=""
 EXPLICIT_HOST_CONFIG=0
 WRAPPER_ARGS=("$@")
 idx=0
 while [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ]; do
   arg="${WRAPPER_ARGS[$idx]}"
   case "${arg}" in
+    --language | --language=*)
+      [ -z "${WRAPPER_LANGUAGE}" ] || break
+      if [ "${arg}" = --language ]; then
+        idx=$((idx + 1))
+        [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ] || break
+        WRAPPER_LANGUAGE="${WRAPPER_ARGS[$idx]}"
+      else
+        WRAPPER_LANGUAGE="${arg#--language=}"
+      fi
+      case "${WRAPPER_LANGUAGE}" in "" | -*) break ;; esac
+      idx=$((idx + 1))
+      ;;
     --config= | --data-dir=)
       break
       ;;
@@ -802,6 +851,12 @@ while [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ]; do
       break
       ;;
     *)
+      # Only upgrade bypasses the CLI parser. Match Language::from_str here
+      # so an unsupported locale cannot trigger an image pull.
+      if [ "${arg}" = upgrade ] && [ -n "${WRAPPER_LANGUAGE}" ]; then
+        locale_pattern='^[[:space:]]*([cC]|[pP][oO][sS][iI][xX]|([eE][nNsS]|[pP][tT])([-_].*)?)([.@].*)?[[:space:]]*$'
+        [[ "${WRAPPER_LANGUAGE}" =~ ${locale_pattern} ]] || break
+      fi
       WRAPPER_SUBCOMMAND="${arg}"
       break
       ;;
@@ -880,6 +935,7 @@ export AI_MEMORY_HOOK_PLATFORM="${AI_MEMORY_HOOK_PLATFORM:-posix}"
 
 ENV_ARGS=()
 for var in \
+  AI_MEMORY_LANGUAGE \
   AI_MEMORY_SERVER_URL \
   AI_MEMORY_AUTH_TOKEN \
   AI_MEMORY_LLM_PROVIDER \
@@ -894,6 +950,7 @@ for var in \
   AI_MEMORY_EMBEDDING_DIM \
   AI_MEMORY_ALLOWED_HOSTS \
   AI_MEMORY_WORKSTREAM_ID \
+  AI_MEMORY_MESSAGING__ENVIRONMENT \
   AI_MEMORY_HOOK_PLATFORM \
   AI_MEMORY_HOOKS_HOST_ROOT \
   CLAUDE_CONFIG_DIR \
@@ -901,12 +958,16 @@ for var in \
   COPILOT_HOME \
   GEMINI_CLI_HOME \
   GROK_HOME \
+  JUNIE_HOME \
   KIMI_CODE_HOME \
   KIRO_HOME \
   HERMES_HOME \
   HERMES_DATA_DIR_SUFFIX \
   PRIME_AGENT_CODING_AGENT_DIR \
   CLINE_MCP_SETTINGS_PATH \
+  MINIMAX_DATA_DIR \
+  QWEN_HOME \
+  QWEN_RUNTIME_DIR \
   OMP_PROFILE \
   PI_PROFILE \
   PI_CODING_AGENT_DIR \
@@ -919,6 +980,10 @@ for var in \
   OPENAI_API_KEY \
   GEMINI_API_KEY \
   GOOGLE_API_KEY \
+  GOOGLE_APPLICATION_CREDENTIALS \
+  GOOGLE_CLOUD_PROJECT \
+  GOOGLE_CLOUD_LOCATION \
+  CLOUDSDK_CONFIG \
   COPILOT_GITHUB_TOKEN \
   GITHUB_COPILOT_API_TOKEN \
   COPILOT_API_URL \
@@ -926,6 +991,9 @@ for var in \
   LLM_API_KEY \
   EMBEDDING_API_KEY \
   OPENCODE_API_KEY \
+  AWS_BEARER_TOKEN_BEDROCK \
+  AWS_REGION \
+  AWS_DEFAULT_REGION \
   RUST_LOG
 do
   if [ -n "${!var:-}" ]; then

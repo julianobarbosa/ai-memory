@@ -336,11 +336,38 @@ fn check_repository_durability(root: &Path, repo: &Repository) {
 
 fn validate_cli_fallback_root(root: &Path) -> WikiResult<()> {
     let git_dir = crate::confinement::inspect_git_directory(root)?;
+    refuse_repository_filter_drivers(&git_dir)?;
     crate::confinement::inspect_tree_except(root, &[git_dir.as_path()])?;
     let worktree = git_resolved_path(root, "--show-toplevel")?;
     let resolved_git_dir = git_resolved_path(root, "--absolute-git-dir")?;
     let common_dir = git_resolved_path(root, "--git-common-dir")?;
     validate_resolved_repository_paths(root, &git_dir, &worktree, &resolved_git_dir, &common_dir)
+}
+
+/// Refuse a wiki repository whose own config defines a filter driver. `git
+/// add` runs a driver's `clean` (or `process`) command for every path a
+/// `.gitattributes` maps to it, and unlike hooks or the monitor a driver has
+/// no single switch [`git_command`] can turn off. libgit2 never runs one, so
+/// only the CLI fallback is exposed. Drivers from the operator's global or
+/// system config are trusted and stay usable.
+fn refuse_repository_filter_drivers(git_dir: &Path) -> WikiResult<()> {
+    for config_path in [git_dir.join("config"), git_dir.join("config.worktree")] {
+        if !config_path.is_file() {
+            continue;
+        }
+        let config = git2::Config::open(&config_path).map_err(map_git_err)?;
+        let mut entries = config
+            .entries(Some(r"^filter\..*\.(clean|smudge|process)$"))
+            .map_err(map_git_err)?;
+        if let Some(entry) = entries.next() {
+            entry.map_err(map_git_err)?;
+            return Err(WikiError::Confinement {
+                path: config_path,
+                reason: "wiki repository config defines a filter driver the git CLI fallback would run",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Establish the configured repository root as a validated filesystem
@@ -416,6 +443,22 @@ fn git_command(root: &Path) -> std::process::Command {
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        // The CLI fallback runs inside a wiki tree that ai-memory treats as
+        // imported content (a restore regenerates `.git/config` for the same
+        // reason), so the repository's own config must not name a program git
+        // runs for these commands. Command-line `-c` outranks the repo config:
+        // an empty `hooksPath` disables every hook, including the default
+        // `.git/hooks`; `fsmonitor=false` disables the monitor command; the
+        // two signing keys keep `gpg.program` from running on the fallback
+        // commit or on `log`. Filter drivers cannot be switched off by name,
+        // so `validate_cli_fallback_root` refuses a repo config that defines
+        // one. The operator's global and system config stay in effect: they
+        // are trusted, libgit2 reads them too, and they carry
+        // `safe.directory`.
+        .args(["-c", "core.hooksPath="])
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "commit.gpgSign=false"])
+        .args(["-c", "log.showSignature=false"])
         .arg("-C")
         .arg(root); // lgtm [rust/command-line-injection]
     command
@@ -1332,6 +1375,9 @@ fn commit_all_fallback(
 #[cfg(windows)]
 fn commit_count_fallback_checked(root: &Path) -> WikiResult<usize> {
     validate_cli_fallback_root(root)?;
+    if head_is_unborn(root)? {
+        return Ok(0);
+    }
     let out = git_output(root, ["rev-list", "--count", "HEAD"])?;
     String::from_utf8_lossy(&out.stdout)
         .trim()
@@ -1343,6 +1389,17 @@ fn commit_count_fallback_checked(root: &Path) -> WikiResult<usize> {
         })
 }
 
+/// Whether HEAD names a branch with no commit yet. A failed lookup alone could
+/// also mean a broken ref, which must stay an error.
+#[cfg(windows)]
+fn head_is_unborn(root: &Path) -> WikiResult<bool> {
+    let code = |args: &[&str]| -> WikiResult<Option<i32>> {
+        Ok(git_command(root).args(args).output()?.status.code())
+    };
+    Ok(code(&["symbolic-ref", "--quiet", "HEAD"])? == Some(0)
+        && code(&["rev-parse", "--verify", "--quiet", "HEAD"])? == Some(1))
+}
+
 #[cfg(windows)]
 fn recent_checkpoints_fallback(
     root: &Path,
@@ -1351,6 +1408,9 @@ fn recent_checkpoints_fallback(
 ) -> WikiResult<Vec<Checkpoint>> {
     validate_cli_fallback_root(root)?;
     warn!(error = %original, root = %root.display(), "libgit2 log failed; trying git CLI fallback");
+    if head_is_unborn(root)? {
+        return Ok(Vec::new());
+    }
     let limit = limit.to_string();
     let out = git_output(root, ["log", "-n", &limit, "--format=%H%x1f%s%x1f%ct"])?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1397,7 +1457,10 @@ fn file_at_rev_fallback(
     warn!(error = %original, root = %root.display(), "libgit2 show failed; trying git CLI fallback");
     let rel = slash_path(path);
     let spec = format!("{rev}:{rel}");
-    let out = git_output(root, ["show", &spec])?;
+    // Keep caller text out of option parsing, like `resolve_commit_fallback`:
+    // without this a rev of `--format=%H` is read as an option and a blob
+    // read succeeds or writes an arbitrary output file.
+    let out = git_output(root, ["show", "--end-of-options", &spec])?;
     Ok(out.stdout)
 }
 
@@ -1472,8 +1535,10 @@ fn run_git<const N: usize>(root: &Path, args: [&str; N]) -> WikiResult<()> {
     }
 }
 
-/// `git add -A` for the CLI fallback, leaving the hook event ledgers out the
-/// way [`stage_working_tree`] does for libgit2.
+/// `git add -A` for the CLI fallback, leaving the hook event ledgers and
+/// half-written pages ([`is_in_flight_write`]) out the way
+/// [`stage_working_tree`] does for libgit2. Half-written pages are excluded by
+/// pattern because one can appear at any moment.
 ///
 /// Ledgers a past version committed are dropped from the index first, then
 /// everything else is added with the ledgers as `exclude` pathspecs, so git
@@ -1484,9 +1549,6 @@ fn run_git<const N: usize>(root: &Path, args: [&str; N]) -> WikiResult<()> {
 fn stage_all_except_ledgers_cli(root: &Path) -> WikiResult<()> {
     let mut ledgers = Vec::new();
     collect_ledger_files(root, root, &mut ledgers)?;
-    if ledgers.is_empty() {
-        return run_git(root, ["add", "-A"]);
-    }
     let pathspecs = |prefix: &str, first: &str| -> Vec<u8> {
         let mut input = first.as_bytes().to_vec();
         for ledger in &ledgers {
@@ -1496,28 +1558,33 @@ fn stage_all_except_ledgers_cli(root: &Path) -> WikiResult<()> {
         }
         input
     };
-    run_git_with_stdin(
-        root,
-        [
-            "rm",
-            "--cached",
-            // Without `--force` git refuses an entry whose staged content
-            // matches neither HEAD nor the file (an old version staged an
-            // append and never committed it), and that refusal would abort
-            // the whole checkpoint. Only paths already validated as ledgers
-            // are listed, and only their index entries go.
-            "--force",
-            "-q",
-            "--ignore-unmatch",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ],
-        &pathspecs(":(literal)", ""),
-    )?;
+    if !ledgers.is_empty() {
+        run_git_with_stdin(
+            root,
+            [
+                "rm",
+                "--cached",
+                // Without `--force` git refuses an entry whose staged content
+                // matches neither HEAD nor the file (an old version staged an
+                // append and never committed it), and that refusal would abort
+                // the whole checkpoint. Only paths already validated as ledgers
+                // are listed, and only their index entries go.
+                "--force",
+                "-q",
+                "--ignore-unmatch",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            &pathspecs(":(literal)", ""),
+        )?;
+    }
     run_git_with_stdin(
         root,
         ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        &pathspecs(":(exclude,literal)", ".\0"),
+        &pathspecs(
+            ":(exclude,literal)",
+            ".\0:(exclude,glob)**/.ai-memory-tmp.*\0:(exclude,glob)**/.ai-memory-delete.*\0",
+        ),
     )
 }
 
@@ -2228,6 +2295,259 @@ mod tests {
         );
     }
 
+    /// Every command the CLI fallback runs overrides the repo config keys that
+    /// would make git run a program for it: hooks, the monitor command and
+    /// commit/log signing.
+    #[test]
+    fn cli_git_commands_do_not_inherit_config_that_runs_commands() {
+        let command = git_command(Path::new(r"C:\wiki"));
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("-c core.hooksPath="),
+            "hooks must be disabled: {joined}"
+        );
+        assert!(
+            joined.contains("-c core.fsmonitor=false"),
+            "the fsmonitor command must be disabled: {joined}"
+        );
+        assert!(
+            joined.contains("-c commit.gpgSign=false")
+                && joined.contains("-c log.showSignature=false"),
+            "signing must not run gpg.program: {joined}"
+        );
+    }
+
+    /// A repo config that turns on commit signing or `log.showSignature`
+    /// names `gpg.program`; neither the fallback commit nor its `log` may
+    /// run it. The control runs the same `log` without the overrides and the
+    /// program runs.
+    #[cfg(unix)]
+    #[test]
+    fn cli_git_commands_never_run_the_repo_configured_signing_program() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (tmp, root, adapter) = committed(&[("a.md", "one")]);
+        drop(adapter);
+        let canary = tmp.path().join("gpg-ran");
+        let program = tmp.path().join("fake-gpg");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", canary.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A signed-looking commit: `log.showSignature` hands any `gpgsig`
+        // header to the verifier, no key needed.
+        let repo = Repository::open(&root).unwrap();
+        let (tree_id, head_id) = {
+            let head = repo.head().unwrap().peel_to_commit().unwrap();
+            (head.tree_id(), head.id())
+        };
+        let raw = format!(
+            "tree {}\nparent {}\nauthor a <a@b> 1700000000 +0000\n\
+             committer a <a@b> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n \
+             abc\n -----END PGP SIGNATURE-----\n\nsigned\n",
+            tree_id, head_id
+        );
+        let oid = repo
+            .odb()
+            .unwrap()
+            .write(git2::ObjectType::Commit, raw.as_bytes())
+            .unwrap();
+        repo.reference("refs/heads/main", oid, true, "fixture")
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let mut config = repo
+            .config()
+            .unwrap()
+            .open_level(git2::ConfigLevel::Local)
+            .unwrap();
+        config.set_bool("commit.gpgSign", true).unwrap();
+        config.set_bool("log.showSignature", true).unwrap();
+        config
+            .set_str("gpg.program", &program.to_string_lossy())
+            .unwrap();
+        drop((config, repo));
+
+        // Control: git without the overrides runs the configured program.
+        let control = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["log", "-n", "1", "--format=%H"])
+            .output()
+            .unwrap();
+        assert!(control.status.success());
+        assert!(canary.exists(), "the control log must run gpg.program");
+        std::fs::remove_file(&canary).unwrap();
+
+        git_output(&root, ["log", "-n", "2", "--format=%H%x1f%s%x1f%ct"]).unwrap();
+        assert!(!canary.exists(), "the fallback log ran gpg.program");
+        write(&root, "b.md", "two");
+        git_output(&root, ["add", "-A"]).unwrap();
+        git_output(
+            &root,
+            [
+                "-c",
+                "user.name=ai-memory",
+                "-c",
+                "user.email=ai-memory@local",
+                "commit",
+                "-q",
+                "-m",
+                "fallback",
+            ],
+        )
+        .unwrap();
+        assert!(!canary.exists(), "the fallback commit ran gpg.program");
+    }
+
+    /// `git add` would run a repo-configured filter driver for every path a
+    /// `.gitattributes` maps to it, so the fallback refuses such a repo. The
+    /// same repository without the driver is the control.
+    #[test]
+    fn cli_fallback_refuses_a_repo_config_with_a_filter_driver() {
+        let (_tmp, root, adapter) = committed(&[("a.md", "one")]);
+        drop(adapter);
+        validate_cli_fallback_root(&root).expect("a clean repository validates");
+        for key in ["clean", "smudge", "process"] {
+            let repo = Repository::open(&root).unwrap();
+            let mut config = repo
+                .config()
+                .unwrap()
+                .open_level(git2::ConfigLevel::Local)
+                .unwrap();
+            let name = format!("filter.x.{key}");
+            config.set_str(&name, "run-me").unwrap();
+            let error = validate_cli_fallback_root(&root).expect_err(&name);
+            assert!(
+                matches!(error, WikiError::Confinement { .. }),
+                "{name}: {error:?}"
+            );
+            config.remove(&name).unwrap();
+        }
+        validate_cli_fallback_root(&root).expect("removing the driver restores the fallback");
+    }
+
+    /// The wiki tree is imported content, so a `.git/config` in it may name a
+    /// program git runs. The checkpoint must still succeed (an operator who
+    /// set `core.fsmonitor` or a hooks path keeps their history) while never
+    /// executing that program.
+    #[cfg(windows)]
+    #[test]
+    fn cli_fallback_never_runs_a_program_named_by_the_repo_config() {
+        let tmp = tempdir();
+        let root = tmp.path().join("wiki");
+        let adapter = GitAdapter::open_or_init(&root).unwrap();
+        let hooks = tmp.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let canary = tmp.path().join("hook-ran");
+        for name in ["pre-commit", "post-commit"] {
+            std::fs::write(
+                hooks.join(name),
+                format!(
+                    "#!/bin/sh\ntouch '{}'\n",
+                    slash_path(&canary).replace('\'', "'\\''")
+                ),
+            )
+            .unwrap();
+        }
+        let monitor = hooks.join("monitor");
+        std::fs::write(
+            &monitor,
+            format!(
+                "#!/bin/sh\ntouch '{}.monitor'\nexit 1\n",
+                slash_path(&canary).replace('\'', "'\\''")
+            ),
+        )
+        .unwrap();
+        write(&root, "p/a.md", "one");
+        adapter.commit_all("initial").unwrap();
+        let config = root.join(".git/config");
+        let original = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "{original}[core]\n\thooksPath = {}\n\tfsmonitor = {}\n",
+                slash_path(&hooks),
+                slash_path(&monitor)
+            ),
+        )
+        .unwrap();
+        write(&root, "p/b.md", "two");
+
+        // Control: plain git honours both settings, so the canary proves
+        // execution when nothing stops it.
+        run_git(&root, ["add", "-A"]).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@local",
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "control",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(canary.exists(), "the control hook must have run");
+        std::fs::remove_file(&canary).unwrap();
+        let _ = std::fs::remove_file(canary.with_extension("monitor"));
+        // The control committed everything above; leave one more page so the
+        // fallback has something to commit.
+        write(&root, "p/c.md", "three");
+
+        let oid = commit_all_fallback(&root, "fallback", git2::Error::from_str("forced"))
+            .unwrap()
+            .expect("the page is new");
+        assert!(!canary.exists(), "the fallback commit ran the repo's hook");
+        assert!(
+            !canary.with_extension("monitor").exists(),
+            "the fallback ran the repo's fsmonitor command"
+        );
+        let repo = Repository::open(&root).unwrap();
+        let tree = repo.find_commit(oid).unwrap().tree().unwrap();
+        assert!(tree.get_path(Path::new("p/c.md")).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_at_rev_fallback_refuses_option_like_revisions() {
+        let (_tmp, root, adapter) = committed(&[("a.md", "one")]);
+        assert_eq!(
+            file_at_rev_fallback(
+                &root,
+                "HEAD",
+                Path::new("a.md"),
+                WikiError::Io(std::io::Error::other("control")),
+            )
+            .unwrap(),
+            b"one",
+            "the legitimate control still reads the blob"
+        );
+        drop(adapter);
+        for rev in ["--format=%H", "--output=out.txt", "-c"] {
+            let result = file_at_rev_fallback(
+                &root,
+                rev,
+                Path::new("a.md"),
+                WikiError::Io(std::io::Error::other("forced")),
+            );
+            assert!(
+                result.is_err(),
+                "option-like rev {rev} must not be parsed as an option"
+            );
+        }
+    }
+
     /// `apply_batch` keeps one `.ai-memory-tmp.*` staging file per page on disk
     /// across an await, and `commit_all` takes only the commit lock — so a
     /// sweep landing in that window must not capture a write in flight.
@@ -2505,6 +2825,54 @@ mod tests {
             "git read the new ledger into a blob"
         );
         drop(adapter);
+    }
+
+    /// The libgit2 path never versions a half-written page; neither may the
+    /// CLI fallback, with or without a ledger in the wiki.
+    #[cfg(windows)]
+    #[test]
+    fn cli_fallback_commit_leaves_in_flight_writes_out() {
+        for with_ledger in [false, true] {
+            let tmp = tempdir();
+            let root = tmp.path().join("wiki");
+            let _adapter = GitAdapter::open_or_init(&root).unwrap();
+            let repo = Repository::open(&root).unwrap();
+            repo.config()
+                .unwrap()
+                .set_bool("commit.gpgsign", false)
+                .unwrap();
+            if with_ledger {
+                write(&root, "p/log-2026-07.md", LEDGER_BODY);
+            }
+            write(&root, "p/page.md", "page\n");
+            write(&root, "p/.ai-memory-tmp.aB3x9Q", "partial");
+            write(&root, "p/.ai-memory-delete.b.md", "parked");
+
+            let oid = commit_all_fallback(&root, "fallback", git2::Error::from_str("forced"))
+                .unwrap()
+                .expect("the page is new");
+
+            let tree = repo.find_commit(oid).unwrap().tree().unwrap();
+            assert!(tree.get_path(Path::new("p/page.md")).is_ok());
+            assert!(tree.get_path(Path::new("p/.ai-memory-tmp.aB3x9Q")).is_err());
+            assert!(
+                tree.get_path(Path::new("p/.ai-memory-delete.b.md"))
+                    .is_err()
+            );
+        }
+    }
+
+    /// A wiki with no commit yet has no history; that is not an error.
+    #[cfg(windows)]
+    #[test]
+    fn cli_fallback_reads_a_repository_without_commits() {
+        let tmp = tempdir();
+        let root = tmp.path().join("wiki");
+        std::fs::create_dir_all(&root).unwrap();
+        Repository::init(&root).unwrap();
+        assert_eq!(commit_count_fallback_checked(&root).unwrap(), 0);
+        let recent = recent_checkpoints_fallback(&root, 5, git2::Error::from_str("forced"));
+        assert!(recent.unwrap().is_empty());
     }
 
     /// The state an older version could leave behind: it staged an append to a

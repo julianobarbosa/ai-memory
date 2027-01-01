@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
-use quick_xml::name::ResolveResult;
+use quick_xml::name::{QName, ResolveResult};
 use quick_xml::reader::NsReader;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -27,6 +27,7 @@ use zip::ZipArchive;
 use crate::ImportClient;
 use crate::agentmemory::{validate_dest_prefix, validate_planned_path};
 use crate::mcp::{McpWrite, Precondition, PreconditionFailed};
+use crate::xlsx_dates::XlsxDates;
 
 const IMPORT_VERSION: &str = "document-v1";
 const DEFAULT_DEST_PREFIX: &str = "imported/documents";
@@ -70,6 +71,8 @@ pub(crate) struct DocumentArgs {
         default_value = crate::DEFAULT_SERVER_URL
     )]
     server_url: String,
+    #[command(flatten)]
+    auth: crate::AuthArgs,
     /// Perform the conditional MCP write. Without this flag, only print a plan.
     #[arg(long)]
     apply: bool,
@@ -276,7 +279,11 @@ pub(crate) async fn run(args: DocumentArgs) -> Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow!("--apply requires --manifest-out <path>"))?;
     manifest.write(manifest_path)?;
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     if let Err(error) = preflight(&client, &plan, args.create_destination).await {
         manifest.fail(manifest_path, &error)?;
         return Err(error);
@@ -321,10 +328,24 @@ pub(crate) async fn run(args: DocumentArgs) -> Result<()> {
                 return Err(error);
             }
             if current.body != plan.body {
-                let error = anyhow!(
-                    "{} already holds a page this document import did not write; refusing to replace it",
-                    plan.destination_path
-                );
+                let error = if is_import_of_same_file(&current.body, &plan) {
+                    anyhow!(
+                        "{path} already holds an import of this same file, but its text differs \
+                         from what this run would write, so nothing was replaced. Redaction by the \
+                         server, an older importer release, a different --title or a later edit \
+                         can cause this. You can keep that page: the document is already imported. \
+                         To write it again, run `ai-memory delete-page --workspace {workspace:?} \
+                         --project {project:?} --path {path:?}` and rerun this import",
+                        path = plan.destination_path,
+                        workspace = plan.workspace,
+                        project = plan.project,
+                    )
+                } else {
+                    anyhow!(
+                        "{} already holds a page this document import did not write; refusing to replace it",
+                        plan.destination_path
+                    )
+                };
                 manifest.fail(manifest_path, &error)?;
                 return Err(error);
             }
@@ -394,9 +415,11 @@ fn plan_document(
         title
     };
     let prefix = validate_dest_prefix(dest_prefix)?;
+    // Redact before the 64-character cut so a credential in the file name
+    // never leaks into the wiki path, git history, or manifest.
     let destination_path = format!(
         "{prefix}/{}-{source_sha256}.md",
-        slugify(&one_line(stem, 64))
+        slugify(&one_line(&sanitize_external_text(stem), 64))
     );
     validate_planned_path(&destination_path, &prefix)?;
 
@@ -414,7 +437,9 @@ fn plan_document(
         }
         text
     } else {
-        normalize_text(&extracted)
+        // A DOCX can start directly with the first table row. PPTX slides
+        // already have a generated heading before their extracted text.
+        normalize_text(&extracted, format == DocumentFormat::Docx)
     };
     let sanitized = sanitize_external_text(&normalized);
     if sanitized.trim().is_empty() {
@@ -549,7 +574,7 @@ fn extract_pdf(bytes: &[u8]) -> Result<String> {
 }
 
 fn has_extractable_text(raw: &str) -> bool {
-    !sanitize_external_text(&normalize_text(raw))
+    !sanitize_external_text(&normalize_text(raw, false))
         .trim()
         .is_empty()
 }
@@ -637,13 +662,15 @@ fn extract_pptx(bytes: &[u8]) -> Result<String> {
         push_bounded(&mut output, &format!("## Slide {}\n\n", position + 1))?;
         push_bounded(&mut output, &slide_text)?;
         push_bounded(&mut output, "\n\n")?;
-        let number = numbered_part(&name, "ppt/slides/slide", ".xml")?;
-        let relationships = format!("ppt/slides/_rels/slide{number}.xml.rels");
+        let filename = name
+            .strip_prefix("ppt/slides/")
+            .ok_or_else(|| anyhow!("unsafe PPTX slide part {name:?}"))?;
+        let relationships = format!("ppt/slides/_rels/{filename}.rels");
         if let Some(xml) = read_zip_entry(&mut archive, &relationships)?
             && let Some(notes) = pptx_notes_target(&xml)?
             && let Some(xml) = read_zip_entry(&mut archive, &notes)?
         {
-            let text = xml_text(&xml)?;
+            let text = xml_text_part(&xml, true)?;
             if has_extractable_text(&text) {
                 has_text = true;
                 push_bounded(&mut output, "### Speaker notes\n\n")?;
@@ -675,6 +702,8 @@ fn extract_xlsx(bytes: &[u8]) -> Result<String> {
         Some(xml) => xlsx_shared_strings(&xml)?,
         None => Vec::new(),
     };
+    let styles = read_zip_entry(&mut archive, "xl/styles.xml")?;
+    let dates = XlsxDates::parse(&workbook, styles.as_deref());
     let mut output = String::new();
     let mut cells = 0_usize;
     let mut has_text = false;
@@ -684,9 +713,14 @@ fn extract_xlsx(bytes: &[u8]) -> Result<String> {
         })?;
         push_bounded(
             &mut output,
-            &format!("## Sheet: {}\n\n", one_line(&name, 120)),
+            // Redact before the cut, like a long cell: the cut can leave a
+            // token prefix the document-wide pass no longer recognizes.
+            &format!(
+                "## Sheet: {}\n\n",
+                one_line(&sanitize_external_text(&name), 120)
+            ),
         )?;
-        has_text |= extract_xlsx_sheet(&xml, &shared_strings, &mut cells, &mut output)?;
+        has_text |= extract_xlsx_sheet(&xml, &shared_strings, &dates, &mut cells, &mut output)?;
         push_bounded(&mut output, "\n")?;
     }
     if !has_text {
@@ -805,8 +839,11 @@ fn pptx_slide_target(target: &str) -> Result<String> {
         .strip_prefix("slides/")
         .or_else(|| target.strip_prefix("/ppt/slides/"))
         .ok_or_else(|| anyhow!("unsafe PPTX slide relationship target"))?;
-    let number = numbered_part(filename, "slide", ".xml")?;
-    Ok(format!("ppt/slides/slide{number}.xml"))
+    // The Open XML SDK uses an unnumbered part name for its first slide.
+    if filename != "slide.xml" {
+        numbered_part(filename, "slide", ".xml")?;
+    }
+    Ok(format!("ppt/slides/{filename}"))
 }
 
 fn xlsx_sheet_target(target: &str) -> Result<String> {
@@ -878,6 +915,20 @@ fn required_office_relationship_id(
     found.ok_or_else(|| anyhow!("missing {description}"))
 }
 
+/// Characters kept from one XLSX cell, after flattening it to one line.
+const MAX_XLSX_CELL_CHARS: usize = 4_096;
+
+/// One cell as a single bounded line. A cell long enough to be cut is redacted
+/// first: the cut can leave the start of a private key or a shortened token
+/// that the document-wide pass no longer recognizes.
+fn xlsx_cell_text(text: &str) -> String {
+    if text.chars().count() > MAX_XLSX_CELL_CHARS {
+        one_line(&sanitize_external_text(text), MAX_XLSX_CELL_CHARS)
+    } else {
+        one_line(text, MAX_XLSX_CELL_CHARS)
+    }
+}
+
 fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
     let mut reader = XmlReader::from_str(xml);
     // An empty <si/> still occupies an index in the shared string table.
@@ -919,7 +970,7 @@ fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
             }
             Event::End(tag) if tag.local_name().as_ref() == "t" => in_text = false,
             Event::End(tag) if tag.local_name().as_ref() == "si" => {
-                strings.push(one_line(&current.take().unwrap_or_default(), 4_096));
+                strings.push(xlsx_cell_text(&current.take().unwrap_or_default()));
                 if strings.len() > MAX_SHARED_STRINGS {
                     bail!("XLSX exceeds the {MAX_SHARED_STRINGS}-shared-string limit");
                 }
@@ -937,10 +988,18 @@ fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
 fn extract_xlsx_sheet(
     xml: &str,
     shared_strings: &[String],
+    dates: &XlsxDates,
     cells: &mut usize,
     output: &mut String,
 ) -> Result<bool> {
-    extract_xlsx_sheet_with_limit(xml, shared_strings, cells, output, MAX_WORKING_TEXT_BYTES)
+    extract_xlsx_sheet_with_limit(
+        xml,
+        shared_strings,
+        dates,
+        cells,
+        output,
+        MAX_WORKING_TEXT_BYTES,
+    )
 }
 
 /// Column index of an A1-style cell reference. `A` is 0 and `XFD` is 16383.
@@ -963,16 +1022,20 @@ fn xlsx_column_index(reference: &str) -> Option<u32> {
     (letters > 0).then(|| index.checked_sub(1)).flatten()
 }
 
-fn xlsx_cell_meta(
-    tag: &quick_xml::events::BytesStart<'_>,
-) -> Result<(Option<String>, Option<u32>)> {
-    let mut kind = None;
-    let mut column = None;
+#[derive(Default)]
+struct XlsxCellMeta {
+    kind: Option<String>,
+    column: Option<u32>,
+    style: Option<usize>,
+}
+
+fn xlsx_cell_meta(tag: &quick_xml::events::BytesStart<'_>) -> Result<XlsxCellMeta> {
+    let mut meta = XlsxCellMeta::default();
     for attribute in tag.attributes() {
         let attribute = attribute.context("parse XLSX cell attribute")?;
         match attribute.key.local_name().as_ref() {
             "t" => {
-                kind = Some(
+                meta.kind = Some(
                     attribute
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
                         .into_owned(),
@@ -980,12 +1043,16 @@ fn xlsx_cell_meta(
             }
             "r" => {
                 let reference = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
-                column = xlsx_column_index(&reference);
+                meta.column = xlsx_column_index(&reference);
+            }
+            "s" => {
+                let style = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
+                meta.style = style.parse().ok();
             }
             _ => {}
         }
     }
-    Ok((kind, column))
+    Ok(meta)
 }
 
 /// How many omitted columns to emit before this cell.
@@ -1041,6 +1108,7 @@ fn push_xlsx_cell(
 fn extract_xlsx_sheet_with_limit(
     xml: &str,
     shared_strings: &[String],
+    dates: &XlsxDates,
     cells: &mut usize,
     output: &mut String,
     max_output_bytes: usize,
@@ -1048,7 +1116,7 @@ fn extract_xlsx_sheet_with_limit(
     let mut reader = XmlReader::from_str(xml);
     let mut row_cells = None::<usize>;
     let mut next_column = 0;
-    let mut cell = None::<(Option<String>, String, Option<u32>)>;
+    let mut cell = None::<(XlsxCellMeta, String)>;
     let mut capture_value = false;
     let mut has_text = false;
     // Inline strings use the same phonetic markup as shared strings.
@@ -1062,6 +1130,12 @@ fn extract_xlsx_sheet_with_limit(
                 row_cells = Some(0);
                 next_column = 0;
             }
+            Event::Empty(tag) if tag.local_name().as_ref() == "row" => {
+                if row_cells.is_some() {
+                    bail!("nested XLSX row");
+                }
+                push_bounded_with_limit(output, "    \n", max_output_bytes)?;
+            }
             Event::Start(tag) if tag.local_name().as_ref() == "c" => {
                 if cell.is_some() {
                     bail!("nested XLSX cell");
@@ -1072,8 +1146,7 @@ fn extract_xlsx_sheet_with_limit(
                 if *cells > MAX_SPREADSHEET_CELLS {
                     bail!("XLSX exceeds the {MAX_SPREADSHEET_CELLS}-cell extraction limit");
                 }
-                let (kind, column) = xlsx_cell_meta(&tag)?;
-                cell = Some((kind, String::new(), column));
+                cell = Some((xlsx_cell_meta(&tag)?, String::new()));
             }
             Event::Empty(tag) if tag.local_name().as_ref() == "c" => {
                 *cells = cells
@@ -1082,7 +1155,7 @@ fn extract_xlsx_sheet_with_limit(
                 if *cells > MAX_SPREADSHEET_CELLS {
                     bail!("XLSX exceeds the {MAX_SPREADSHEET_CELLS}-cell extraction limit");
                 }
-                let (_, column) = xlsx_cell_meta(&tag)?;
+                let column = xlsx_cell_meta(&tag)?.column;
                 let row_cells = row_cells
                     .as_mut()
                     .ok_or_else(|| anyhow!("XLSX cell appears outside a row"))?;
@@ -1103,17 +1176,17 @@ fn extract_xlsx_sheet_with_limit(
                 capture_value = true;
             }
             Event::Text(text) if capture_value && phonetic_depth == 0 => {
-                if let Some((_, value, _)) = cell.as_mut() {
+                if let Some((_, value)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
             Event::CData(text) if capture_value && phonetic_depth == 0 => {
-                if let Some((_, value, _)) = cell.as_mut() {
+                if let Some((_, value)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
             Event::GeneralRef(reference) if capture_value => {
-                if let Some((_, value, _)) = cell.as_mut() {
+                if let Some((_, value)) = cell.as_mut() {
                     let decoded = xml_reference(&reference)?;
                     if phonetic_depth == 0 {
                         push_bounded(value, &decoded)?;
@@ -1124,10 +1197,14 @@ fn extract_xlsx_sheet_with_limit(
                 capture_value = false;
             }
             Event::End(tag) if tag.local_name().as_ref() == "c" => {
-                let (kind, raw, column) = cell
+                let (meta, raw) = cell
                     .take()
                     .ok_or_else(|| anyhow!("XLSX cell ended without a start"))?;
-                let value: Cow<'_, str> = if kind.as_deref() == Some("s") {
+                // A blank <c t="s"></c> has no index to look up, just like <c t="s"/>.
+                // https://www.w3.org/TR/xml/#sec-starttags
+                let value: Cow<'_, str> = if raw.is_empty() {
+                    Cow::Borrowed("")
+                } else if meta.kind.as_deref() == Some("s") {
                     let index = raw
                         .parse::<usize>()
                         .context("XLSX shared-string cell has a non-numeric index")?;
@@ -1139,8 +1216,19 @@ fn extract_xlsx_sheet_with_limit(
                             })?
                             .as_str(),
                     )
+                } else if meta.kind.as_deref() == Some("b") {
+                    // Stored as 1 or 0, shown as TRUE or FALSE in the sheet.
+                    Cow::Owned(match raw.as_str() {
+                        "1" => "TRUE".to_owned(),
+                        "0" => "FALSE".to_owned(),
+                        other => xlsx_cell_text(other),
+                    })
+                } else if matches!(meta.kind.as_deref(), None | Some("n"))
+                    && let Some(date) = dates.text(meta.style, &raw)
+                {
+                    Cow::Owned(date)
                 } else {
-                    Cow::Owned(one_line(&raw, 4_096))
+                    Cow::Owned(xlsx_cell_text(&raw))
                 };
                 has_text |= has_extractable_text(&value);
                 let row_cells = row_cells
@@ -1150,7 +1238,7 @@ fn extract_xlsx_sheet_with_limit(
                     output,
                     row_cells,
                     &mut next_column,
-                    column,
+                    meta.column,
                     &value,
                     max_output_bytes,
                 )?;
@@ -1216,14 +1304,12 @@ fn pptx_notes_target(relationships: &str) -> Result<Option<String>> {
                         .strip_prefix("../notesSlides/")
                         .or_else(|| target.strip_prefix("/ppt/notesSlides/"))
                         .ok_or_else(|| anyhow!("unsafe PPTX notes relationship target"))?;
-                    let number = filename
-                        .strip_prefix("notesSlide")
-                        .and_then(|value| value.strip_suffix(".xml"))
-                        .filter(|value| {
-                            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
-                        })
-                        .ok_or_else(|| anyhow!("unsafe PPTX notes relationship target"))?;
-                    return Ok(Some(format!("ppt/notesSlides/notesSlide{number}.xml")));
+                    if filename != "notesSlide.xml"
+                        && numbered_part(filename, "notesSlide", ".xml").is_err()
+                    {
+                        bail!("unsafe PPTX notes relationship target");
+                    }
+                    return Ok(Some(format!("ppt/notesSlides/{filename}")));
                 }
             }
             Event::Eof => return Ok(None),
@@ -1239,6 +1325,14 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
+    // A separator line holding only spaces or a tab still ends a cue; read as
+    // text it merged two cues and leaked the next one's number and timing
+    // line into the transcript.
+    let normalized = normalized
+        .split('\n')
+        .map(|line| if line.trim().is_empty() { "" } else { line })
+        .collect::<Vec<_>>()
+        .join("\n");
     for (block_index, block) in normalized.split("\n\n").enumerate() {
         // Blocks can be separated by more than one blank line (WebVTT allows
         // any number: https://www.w3.org/TR/webvtt1/#file-structure), so
@@ -1268,11 +1362,17 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
             continue;
         }
         let payload_start = timing_index.map_or(0, |index| index + 1);
+        // Ruby text can cross line breaks, but never a cue boundary.
+        let mut cue = String::new();
+        let mut ruby = Vec::new();
         for line in &lines[payload_start..] {
-            if line.is_empty() {
-                continue;
+            if !line.is_empty() {
+                append_transcript_markup(line, webvtt, &mut cue, &mut ruby);
+                push_bounded(&mut cue, "\n")?;
             }
-            push_bounded(&mut output, clean_transcript_markup(line, webvtt).trim())?;
+        }
+        for line in cue.lines() {
+            push_bounded(&mut output, line.trim())?;
             push_bounded(&mut output, "\n")?;
         }
         if !output.is_empty() && !output.ends_with("\n\n") {
@@ -1297,7 +1397,12 @@ fn is_timing_line(line: &str) -> bool {
     looks_like_timestamp(start) && looks_like_timestamp(end)
 }
 
-fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
+fn append_transcript_markup(
+    line: &str,
+    webvtt: bool,
+    output: &mut String,
+    ruby: &mut Vec<Option<usize>>,
+) {
     // WebVTT uses HTML character references in text (not attribute) context:
     // https://www.w3.org/TR/webvtt1/#webvtt-cue-text-parsing-rules
     // Decode original text segments once: escaped tags remain literal, and
@@ -1306,17 +1411,25 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
         if webvtt {
             output.push_str(&htmlize::unescape(text));
         } else {
-            output.push_str(text);
+            // Subtitle tools store position and style in `{\an8}` blocks that
+            // players apply instead of showing. Other braces are cue text.
+            let mut rest = text;
+            while let Some((before, block)) = rest.split_once("{\\")
+                && let Some((_, after)) = block.split_once('}')
+            {
+                output.push_str(before);
+                rest = after;
+            }
+            output.push_str(rest);
         }
     };
-    let mut output = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(start) = rest.find('<') {
-        push_text(&mut output, &rest[..start]);
+        push_text(output, &rest[..start]);
         let after_start = &rest[start + 1..];
         let Some(end) = after_start.find('>') else {
-            push_text(&mut output, &rest[start..]);
-            return output;
+            push_text(output, &rest[start..]);
+            return;
         };
         let candidate = &after_start[..end];
         if !is_transcript_tag(candidate, webvtt) {
@@ -1324,14 +1437,42 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
             rest = after_start;
             continue;
         }
+        if webvtt {
+            // Keep the base text. Only discard an annotation once it closes,
+            // so an unfinished <rt> cannot hide the rest of the cue. WebVTT
+            // allows </ruby> to close the final <rt> implicitly.
+            // https://www.w3.org/TR/webvtt1/#webvtt-cue-ruby-span
+            let start = match candidate.split('.').next() {
+                Some("ruby") => {
+                    ruby.push(None);
+                    None
+                }
+                Some("rt") => {
+                    if let Some(offset) = ruby.last_mut() {
+                        *offset = Some(output.len());
+                    }
+                    None
+                }
+                Some("/rt") => ruby.last_mut().and_then(Option::take),
+                Some("/ruby") => ruby.pop().flatten(),
+                _ => None,
+            };
+            if let Some(start) = start {
+                output.truncate(start);
+            }
+        }
         rest = &after_start[end + 1..];
     }
-    push_text(&mut output, rest);
-    output
+    push_text(output, rest);
 }
 
 fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
     let value = value.trim_start_matches('/');
+    // SubRip also accepts uppercase emphasis tags. Match the whole tag
+    // so comparisons like `A < B > C` survive.
+    if !webvtt && matches!(value, "B" | "I" | "U") {
+        return true;
+    }
     // SubRip uses font tags for text styling and allows HTML-like attributes.
     // Match the complete tag name so literal text such as `<font-size>` stays.
     if !webvtt
@@ -1421,15 +1562,81 @@ fn read_zip_entry<R: Read + std::io::Seek>(
     })?))
 }
 
+fn is_markup_compatibility(reader: &NsReader<&[u8]>, name: QName<'_>) -> Result<bool> {
+    let (ResolveResult::Bound(namespace), _) = reader.resolver().resolve_element(name) else {
+        return Ok(false);
+    };
+    let uri = quick_xml::escape::unescape(namespace.as_ref())
+        .context("decode Office markup compatibility namespace")?;
+    Ok(uri == "http://schemas.openxmlformats.org/markup-compatibility/2006")
+}
+
 fn xml_text(xml: &str) -> Result<String> {
-    let mut reader = XmlReader::from_str(xml);
+    xml_text_part(xml, false)
+}
+
+fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
+    let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut output = String::new();
     let mut text_depth = 0_usize;
     let mut skipped_depth = 0_usize;
+    // A text box can appear twice, as a modern drawing and its legacy fallback.
+    // Keep the first branch with text in each (possibly nested) block. A
+    // picture or paragraph separators alone must not hide a readable fallback.
+    let mut alternatives = Vec::new();
+    let mut last_text_end = 0;
+    let mut cell_start = None;
+    let mut starts_with_table = None;
     loop {
-        match reader.read_event().context("parse Office XML")? {
+        let before = output.len();
+        let event = reader.read_event().context("parse Office XML")?;
+        match event {
             Event::Start(_) if skipped_depth > 0 => skipped_depth += 1,
+            Event::End(_) if skipped_depth > 0 => skipped_depth -= 1,
+            Event::Start(tag)
+                if tag.local_name().as_ref() == "AlternateContent"
+                    && is_markup_compatibility(&reader, tag.name())? =>
+            {
+                alternatives.push(output.len());
+            }
+            Event::End(tag)
+                if tag.local_name().as_ref() == "AlternateContent"
+                    && is_markup_compatibility(&reader, tag.name())? =>
+            {
+                alternatives.pop();
+            }
+            Event::Start(ref tag) | Event::Empty(ref tag)
+                if skipped_depth == 0
+                    && matches!(tag.local_name().as_ref(), "Choice" | "Fallback")
+                    && is_markup_compatibility(&reader, tag.name())? =>
+            {
+                if let Some(&start) = alternatives.last() {
+                    if last_text_end <= start {
+                        output.truncate(start);
+                    } else if matches!(event, Event::Start(_)) {
+                        skipped_depth = 1;
+                    }
+                }
+            }
+            // Word puts the pronunciation in w:rt before the text in w:rubyBase.
+            // Including both can split a single word across several readings.
+            // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.ruby
+            Event::Start(tag) if tag.local_name().as_ref() == "rt" => {
+                if let (ResolveResult::Bound(namespace), _) =
+                    reader.resolver().resolve_element(tag.name())
+                {
+                    let uri = quick_xml::escape::unescape(namespace.as_ref())
+                        .context("decode WordprocessingML namespace")?;
+                    if matches!(
+                        uri.as_ref(),
+                        "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                            | "http://purl.oclc.org/ooxml/wordprocessingml/main"
+                    ) {
+                        skipped_depth = 1;
+                    }
+                }
+            }
             // These tab lists define paragraph layout, not tab characters:
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.tabs
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.tabstoplist
@@ -1443,7 +1650,14 @@ fn xml_text(xml: &str) -> Result<String> {
             {
                 skipped_depth = 1;
             }
-            Event::End(_) if skipped_depth > 0 => skipped_depth -= 1,
+            // A generated slide number alone must not make an empty notes part count as text.
+            Event::Start(tag)
+                if speaker_notes
+                    && tag.local_name().as_ref() == "fld"
+                    && is_slide_number_field(&reader, &tag)? =>
+            {
+                skipped_depth = 1;
+            }
             Event::Start(tag) if tag.local_name().as_ref() == "t" => text_depth += 1,
             Event::End(tag) if tag.local_name().as_ref() == "t" => {
                 text_depth = text_depth.saturating_sub(1);
@@ -1462,10 +1676,20 @@ fn xml_text(xml: &str) -> Result<String> {
             // line break, like `w:br`, rather than a new paragraph.
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.break
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.carriagereturn
-            Event::Start(tag) | Event::Empty(tag) if skipped_depth == 0 => {
+            Event::Start(ref tag) | Event::Empty(ref tag) if skipped_depth == 0 => {
                 match tag.local_name().as_ref() {
+                    "tc" => {
+                        starts_with_table.get_or_insert_with(|| output.trim().is_empty());
+                        if matches!(event, Event::Empty(_)) {
+                            push_bounded(&mut output, "\t")?;
+                        } else {
+                            cell_start = Some(output.len());
+                        }
+                    }
                     "br" | "cr" => push_bounded(&mut output, "\n")?,
-                    "tab" => push_bounded(&mut output, "\t")?,
+                    // A Word positional tab advances the text even without a tab stop.
+                    // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.positionaltab
+                    "tab" | "ptab" => push_bounded(&mut output, "\t")?,
                     // Word can encode a visible hyphen outside its text nodes.
                     // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.nobreakhyphen
                     "noBreakHyphen" => push_bounded(&mut output, "\u{2011}")?,
@@ -1474,14 +1698,52 @@ fn xml_text(xml: &str) -> Result<String> {
             }
             Event::End(tag) if skipped_depth == 0 => match tag.local_name().as_ref() {
                 "p" | "tr" => push_bounded(&mut output, "\n")?,
-                "tc" => push_bounded(&mut output, "\t")?,
+                "tc" => {
+                    // An empty <p></p> emits a newline that <p/> does not.
+                    // Left in a blank cell, it makes normalize_text trim the
+                    // preceding tab and shifts the next value one column left.
+                    if let Some(start) = cell_start.take()
+                        && output
+                            .get(start..)
+                            .is_some_and(|cell| cell.trim().is_empty())
+                    {
+                        output.truncate(start);
+                    }
+                    push_bounded(&mut output, "\t")?;
+                }
                 _ => {}
             },
             Event::Eof => break,
             _ => {}
         }
+        if !alternatives.is_empty() && output.len() > before && !output[before..].trim().is_empty()
+        {
+            last_text_end = output.len();
+        }
     }
-    Ok(normalize_text(&output))
+    Ok(normalize_text(&output, starts_with_table.unwrap_or(false)))
+}
+
+fn is_slide_number_field(
+    reader: &NsReader<&[u8]>,
+    tag: &quick_xml::events::BytesStart<'_>,
+) -> Result<bool> {
+    let (ResolveResult::Bound(namespace), _) = reader.resolver().resolve_element(tag.name()) else {
+        return Ok(false);
+    };
+    let uri =
+        quick_xml::escape::unescape(namespace.as_ref()).context("decode DrawingML namespace")?;
+    if !matches!(
+        uri.as_ref(),
+        "http://schemas.openxmlformats.org/drawingml/2006/main"
+            | "http://purl.oclc.org/ooxml/drawingml/main"
+    ) {
+        return Ok(false);
+    }
+    let Some(kind) = tag.try_get_attribute("type")? else {
+        return Ok(false);
+    };
+    Ok(kind.normalized_value(quick_xml::XmlVersion::Implicit1_0)? == "slidenum")
 }
 
 fn xml_reference(reference: &quick_xml::events::BytesRef<'_>) -> Result<String> {
@@ -1510,7 +1772,7 @@ fn push_bounded_with_limit(output: &mut String, value: &str, limit: usize) -> Re
     Ok(())
 }
 
-fn normalize_text(text: &str) -> String {
+fn normalize_text(text: &str, preserve_leading_tabs: bool) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut output = String::with_capacity(normalized.len());
     let mut blank = 0;
@@ -1527,7 +1789,11 @@ fn normalize_text(text: &str) -> String {
         output.push_str(line);
         output.push('\n');
     }
-    output.trim().to_owned()
+    // Leading tabs may stand for empty cells in the first row.
+    output
+        .trim_end()
+        .trim_start_matches(|ch: char| ch.is_whitespace() && !(preserve_leading_tabs && ch == '\t'))
+        .to_owned()
 }
 
 fn one_line(text: &str, max_chars: usize) -> String {
@@ -1612,6 +1878,20 @@ fn provenance_marker(key: &str) -> String {
     format!("<!-- ai-memory-document-import:{key} -->")
 }
 
+const IMPORT_NOTICE: &str = "> Imported from an untrusted local document by ai-memory-importer.";
+
+/// Whether a stored page looks like an import of `plan`'s source file. It only
+/// picks the wording of a refusal: anyone can write these lines, so they never
+/// authorize replacing the page or counting it as imported.
+fn is_import_of_same_file(stored: &str, plan: &DocumentPlan) -> bool {
+    let digest = format!("- SHA-256: `{}`", plan.source_sha256);
+    stored.lines().any(|line| line == IMPORT_NOTICE)
+        && stored.lines().any(|line| line == digest)
+        && stored
+            .trim_end()
+            .ends_with(&provenance_marker(&plan.import_key))
+}
+
 fn render_page(
     title: &str,
     source_filename: &str,
@@ -1621,7 +1901,7 @@ fn render_page(
     key: &str,
 ) -> String {
     format!(
-        "# {title}\n\n> Imported from an untrusted local document by ai-memory-importer.\n\n- Source file: `{}`\n- Format: `{}`\n- SHA-256: `{sha256}`\n- Extractor: `{IMPORT_VERSION}`\n\n## Extracted content\n\n{extracted}\n\n{}",
+        "# {title}\n\n{IMPORT_NOTICE}\n\n- Source file: `{}`\n- Format: `{}`\n- SHA-256: `{sha256}`\n- Extractor: `{IMPORT_VERSION}`\n\n## Extracted content\n\n{extracted}\n\n{}",
         source_filename.replace('`', "'"),
         format.as_str(),
         provenance_marker(key)
@@ -1638,6 +1918,8 @@ mod tests {
     use std::io::Write;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
+
+    const NO_DATES: &XlsxDates = &XlsxDates::NONE;
 
     fn write_zip(path: &Path, entries: &[(&str, &str)]) {
         let file = File::create(path).unwrap();
@@ -1757,6 +2039,7 @@ mod tests {
             dest_prefix: DEFAULT_DEST_PREFIX.into(),
             title: None,
             server_url: server_url.into(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.to_path_buf()),
             create_destination: false,
@@ -1806,6 +2089,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(titled.title, "token=[REDACTED]");
+    }
+
+    #[test]
+    fn destination_path_redacts_file_name_credentials_before_cutting() {
+        let temp = TempDir::new().unwrap();
+        let token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        let short = format!("notes-{token}.md");
+        let cut = format!("{}-{token}.md", "x".repeat(54));
+        for (filename, leak) in [
+            (short.as_str(), "sk-123"),
+            (cut.as_str(), "sk-123"),
+            ("token=abcdefghijklmnop.txt", "abcdefghijklmnop"),
+        ] {
+            let file = temp.path().join(filename);
+            fs::write(&file, "Ordinary body.\n").unwrap();
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert!(
+                !plan.destination_path.contains(leak),
+                "{filename}: {}",
+                plan.destination_path
+            );
+            assert!(!plan.body.contains(leak), "{filename}: {}", plan.body);
+        }
+
+        // Control: an ordinary file name keeps the exact same slug.
+        let file = temp.path().join("Release Notes.md");
+        fs::write(&file, "Ordinary body.\n").unwrap();
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        let sha = &plan.source_sha256;
+        assert_eq!(
+            plan.destination_path,
+            format!("imported/documents/release-notes-{sha}.md")
+        );
     }
 
     #[test]
@@ -1871,6 +2187,131 @@ mod tests {
             "{:?}",
             plan.body
         );
+    }
+
+    #[test]
+    fn docx_alternate_content_keeps_one_copy_per_text_box() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("boxes.docx");
+        let text_box = r#"<mc:AlternateContent>
+            <mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent>
+                <w:p><w:r><w:t>Order &amp; delivery</w:t></w:r></w:p>
+            </w:txbxContent></wps:txbx></w:drawing></mc:Choice>
+            <mc:Fallback><w:pict><v:textbox><w:txbxContent>
+                <w:p><w:r><w:t>Order &amp; delivery</w:t></w:r></w:p>
+            </w:txbxContent></v:textbox></w:pict></mc:Fallback>
+        </mc:AlternateContent>"#;
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                xmlns:v="urn:schemas-microsoft-com:vml">
+                <w:body><w:p><w:r>{text_box}{text_box}</w:r></w:p></w:body>
+            </w:document>"#
+        );
+        write_zip(&file, &[("word/document.xml", &xml)]);
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert_eq!(plan.body.matches("Order & delivery").count(), 2);
+    }
+
+    #[test]
+    fn office_alternate_content_prefers_the_first_branch_with_text() {
+        let xml = r#"<p:sp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:m="http://schemas.openxmlformats.org/markup-compatibility/200&#54;">
+            <m:AlternateContent>
+                <m:Choice Requires="p"><p:pic/></m:Choice>
+                <m:Fallback><a:p><a:r><a:t>Caption</a:t></a:r></a:p></m:Fallback>
+            </m:AlternateContent>
+            <m:AlternateContent>
+                <m:Choice Requires="p"><a:p><a:r><a:t>Label</a:t></a:r></a:p></m:Choice>
+                <m:Choice Requires="a"><a:p><a:r><a:t>Other</a:t></a:r></a:p></m:Choice>
+                <m:Fallback><a:p><a:r><a:t>Old</a:t></a:r></a:p></m:Fallback>
+            </m:AlternateContent>
+            <a:p><a:r><a:t>Label</a:t></a:r></a:p>
+        </p:sp>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Caption\nLabel\nLabel");
+        let unrelated = xml.replace("markup-compatibility", "custom");
+        assert_eq!(
+            xml_text(&unrelated).unwrap(),
+            "Caption\nLabel\nOther\nOld\nLabel"
+        );
+    }
+
+    #[test]
+    fn office_empty_fallback_drops_picture_only_paragraph_separators() {
+        for fallback in ["<mc:Fallback></mc:Fallback>", "<mc:Fallback/>"] {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+                    <w:p><w:r><w:t>Before</w:t></w:r></w:p>
+                    <mc:AlternateContent>
+                        <mc:Choice Requires="w"><w:p><w:r><w:drawing/></w:r></w:p></mc:Choice>
+                        {fallback}
+                    </mc:AlternateContent>
+                    <w:p><w:r><w:t>After</w:t></w:r></w:p>
+                </w:document>"#
+            );
+            assert_eq!(xml_text(&xml).unwrap(), "Before\nAfter", "{fallback}");
+        }
+    }
+
+    #[test]
+    fn office_alternate_content_selects_nested_branches_independently() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+            <mc:AlternateContent>
+                <mc:Choice Requires="w">
+                    <w:p><w:r><w:t>Outer</w:t></w:r></w:p>
+                    <mc:AlternateContent>
+                        <mc:Choice Requires="w">
+                            <w:p><w:del><w:r><w:delText>Gone</w:delText></w:r></w:del></w:p>
+                        </mc:Choice>
+                        <mc:Fallback><w:p><w:r><w:t>Inner</w:t></w:r></w:p></mc:Fallback>
+                    </mc:AlternateContent>
+                </mc:Choice>
+                <mc:Fallback><w:p><w:r><w:t>Old</w:t></w:r></w:p></mc:Fallback>
+            </mc:AlternateContent>
+        </w:document>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Outer\nInner");
+    }
+
+    #[test]
+    fn docx_keeps_words_together_across_phonetic_guides() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("station.docx");
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p>
+                <w:r><w:ruby>
+                    <w:rt><w:r><w:t>とう</w:t></w:r></w:rt>
+                    <w:rubyBase><w:r><w:t>東</w:t></w:r></w:rubyBase>
+                </w:ruby></w:r>
+                <w:r><w:ruby>
+                    <w:rt><w:r><w:t>きょう</w:t></w:r></w:rt>
+                    <w:rubyBase><w:r><w:t>京</w:t></w:r></w:rubyBase>
+                </w:ruby></w:r>
+                <w:r><w:t>駅</w:t></w:r>
+            </w:p></w:body>
+        </w:document>"#;
+        write_zip(&file, &[("word/document.xml", xml)]);
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(
+            plan.body.contains("## Extracted content\n\n東京駅\n"),
+            "{}",
+            plan.body
+        );
+    }
+
+    #[test]
+    fn docx_recognizes_strict_ruby_by_namespace() {
+        let xml = r#"<x:p xmlns:x="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:y="urn:other">
+            <x:r><x:ruby>
+                <x:rt><x:r><x:t>to</x:t><x:br/><x:t>u</x:t></x:r></x:rt>
+                <x:rubyBase><x:r><x:t>東</x:t></x:r></x:rubyBase>
+            </x:ruby></x:r>
+            <y:rt><x:r><x:t> &amp; other text</x:t></x:r></y:rt>
+        </x:p>"#;
+        assert_eq!(xml_text(xml).unwrap(), "東 & other text");
     }
 
     #[test]
@@ -1956,11 +2397,114 @@ mod tests {
     }
 
     #[test]
+    fn docx_keeps_leading_empty_cells_when_the_table_starts_the_document() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("owners.docx");
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p></w:p><w:tbl>
+                <w:tr><w:tc/><w:tc><w:p/></w:tc><w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc/><w:tc><w:p/></w:tc><w:tc><w:p><w:r><w:t>Pat</w:t></w:r></w:p></w:tc></w:tr>
+            </w:tbl></w:body>
+        </w:document>"#;
+        let blank = xml.replace("Owner", "").replace("Pat", "");
+        write_zip(&file, &[("word/document.xml", &blank)]);
+        let error = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("document contained no extractable text")
+        );
+
+        write_zip(&file, &[("word/document.xml", xml)]);
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(
+            plan.body
+                .contains("## Extracted content\n\n\t\tOwner\n\n\t\tPat\n"),
+            "{}",
+            plan.body
+        );
+    }
+
+    #[test]
+    fn pptx_keeps_leading_empty_cells_when_the_table_starts_the_slide() {
+        let xml = r#"<a:tbl xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <a:tr h="1000"><a:tc/><a:tc><a:txBody><a:p><a:r><a:t>Owner</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+        </a:tbl>"#;
+        assert_eq!(xml_text(xml).unwrap(), "\tOwner");
+    }
+
+    #[test]
+    fn a_later_table_does_not_change_leading_paragraph_whitespace() {
+        let xml = r#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:p><w:r><w:tab/><w:t>Intro</w:t></w:r></w:p>
+            <w:tbl><w:tr><w:tc/><w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        </w:body>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Intro\n\tOwner");
+    }
+
+    #[test]
+    fn docx_table_keeps_empty_cells_in_their_columns() {
+        for empty in ["<w:p/>", "<w:p></w:p>", "<w:p><w:pPr/></w:p>"] {
+            let document = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:body><w:p><w:r><w:t>Price list</w:t></w:r></w:p>
+                    <w:tbl>
+                      <w:tr>
+                        <w:tc>{empty}</w:tc><w:tc>{empty}</w:tc>
+                        <w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc>
+                      </w:tr>
+                      <w:tr>
+                        <w:tc><w:p><w:r><w:t>Widget</w:t></w:r></w:p></w:tc>
+                        <w:tc>{empty}</w:tc>
+                        <w:tc><w:p><w:r><w:t>Pat</w:t></w:r></w:p></w:tc>
+                      </w:tr>
+                    </w:tbl></w:body>
+                </w:document>"#
+            );
+            assert_eq!(
+                xml_text(&document).unwrap(),
+                "Price list\n\t\tOwner\n\nWidget\n\t\tPat",
+                "{empty}"
+            );
+        }
+    }
+
+    #[test]
+    fn pptx_table_keeps_breaks_and_paragraphs_inside_a_cell() {
+        for empty in [
+            "<a:tc/>",
+            "<a:tc></a:tc>",
+            "<a:tc><a:txBody><a:p/></a:txBody><a:tcPr/></a:tc>",
+            "<a:tc><a:txBody><a:p></a:p></a:txBody><a:tcPr/></a:tc>",
+        ] {
+            let table = format!(
+                r#"<a:tbl xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                    <a:tr h="1000">
+                      <a:tc><a:txBody><a:p><a:r><a:t>First</a:t></a:r><a:br/><a:r><a:t>line</a:t></a:r></a:p>
+                        <a:p><a:r><a:t>Second</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>
+                      {empty}
+                      <a:tc><a:txBody><a:p><a:r><a:t>Pat</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>
+                    </a:tr></a:tbl>"#
+            );
+            assert_eq!(
+                xml_text(&table).unwrap(),
+                "First\nline\nSecond\n\t\tPat",
+                "{empty}"
+            );
+        }
+    }
+
+    #[test]
     fn docx_run_separators_are_preserved_and_sanitized() {
         let temp = TempDir::new().unwrap();
         let file = temp.path().join("separators.docx");
         for line_break in ["<w:br/>", "<w:br></w:br>", "<w:cr/>", "<w:cr></w:cr>"] {
-            for tab in ["<w:tab/>", "<w:tab></w:tab>"] {
+            for tab in [
+                "<w:tab/>",
+                "<w:tab></w:tab>",
+                r#"<w:ptab w:alignment="right" w:relativeTo="margin" w:leader="none"/>"#,
+                r#"<w:ptab w:alignment="right" w:relativeTo="margin" w:leader="none"></w:ptab>"#,
+            ] {
                 let document = format!(
                     r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First line</w:t>{line_break}<w:t>Host</w:t>{tab}<w:t>8443 token=abcdefghijklmnop</w:t></w:r></w:p><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/><w:tab w:val="left" w:pos="1440"></w:tab></w:tabs></w:pPr><w:r><w:t>Kept</w:t></w:r><w:del><w:r><w:delText>DELETED_SENTINEL</w:delText>{line_break}{tab}</w:r></w:del><w:r><w:instrText>FIELD_SENTINEL</w:instrText><w:t> together</w:t></w:r></w:p></w:body></w:document>"#
                 );
@@ -2085,7 +2629,9 @@ mod tests {
                 ),
                 (
                     "ppt/notesSlides/notesSlide1.xml",
-                    "<p:notes xmlns:p=\"p\"><p><t>\u{0001}   </t></p></p:notes>",
+                    "<p:notes xmlns:p=\"p\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+                     <p><t>\u{0001}   </t></p>\
+                     <p><a:fld type=\"slidenum\"><a:t>3</a:t></a:fld></p></p:notes>",
                 ),
             ],
         );
@@ -2269,11 +2815,122 @@ mod tests {
           </sheetData>
         </worksheet>"#;
         let mut output = String::new();
-        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        extract_xlsx_sheet(sheet, &[], NO_DATES, &mut 0, &mut output).unwrap();
         assert_eq!(
             output,
             "    Item\tCost\tOwner\n    Widget\t\tPat\n    \t44\tChris\n    Near\tFar\n"
         );
+    }
+
+    #[test]
+    fn xlsx_boolean_cells_read_as_true_and_false() {
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="b"><v>1</v></c>
+              <c r="B1" t="b"><f>A1=2</f><v>0</v></c>
+              <c r="C1"><v>1</v></c>
+              <c r="D1" t="b"/>
+              <c r="E1"><v>0</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &[], NO_DATES, &mut 0, &mut output).unwrap();
+        assert_eq!(output, "    TRUE\tFALSE\t1\t\t0\n");
+    }
+
+    #[test]
+    fn xlsx_date_cells_read_as_iso_dates() {
+        let workbook = r#"<workbook><workbookPr/></workbook>"#;
+        // The first `xf` is not a cell style; cells count from `cellXfs`.
+        let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <numFmts count="2">
+            <numFmt numFmtId="164" formatCode="dd/mm/yyyy\ hh:mm"/>
+            <numFmt numFmtId="165" formatCode="0.0\ &quot;days&quot;"/>
+          </numFmts>
+          <cellStyleXfs count="1"><xf numFmtId="14"/></cellStyleXfs>
+          <cellXfs count="4">
+            <xf numFmtId="0"/>
+            <xf numFmtId="14" applyNumberFormat="1"><alignment horizontal="left"/></xf>
+            <xf numFmtId="164"/>
+            <xf numFmtId="165"/>
+          </cellXfs>
+        </styleSheet>"#;
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" s="1"><v>46381</v></c>
+              <c r="B1" s="2" t="n"><f>A1+0.5</f><v>46381.5</v></c>
+              <c r="C1" s="3"><v>46381</v></c>
+              <c r="D1" s="0"><v>46381</v></c>
+              <c r="E1"><v>46381</v></c>
+              <c r="F1" s="1"/>
+              <c r="G1" s="1" t="str"><v>46381</v></c>
+              <c r="H1" s="1" t="s"><v>0</v></c>
+              <c r="I1" s="1" t="b"><v>1</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let dates = XlsxDates::parse(workbook, Some(styles));
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &["tbd".into()], &dates, &mut 0, &mut output).unwrap();
+        assert_eq!(
+            output,
+            "    2026-12-25\t2026-12-25 12:00:00\t46381\t46381\t46381\t\t46381\ttbd\tTRUE\n"
+        );
+    }
+
+    #[test]
+    fn malformed_styles_leave_dates_as_numbers() {
+        let styles = r#"<styleSheet><cellXfs><xf numFmtId="14"/></fonts></styleSheet>"#;
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" s="0"><v>46381</v></c></row></sheetData></worksheet>"#;
+        let dates = XlsxDates::parse("<workbook/>", Some(styles));
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &[], &dates, &mut 0, &mut output).unwrap();
+        assert_eq!(output, "    46381\n");
+    }
+
+    #[test]
+    fn xlsx_explicit_empty_row_preserves_spacing() {
+        for empty_row in [r#"<row r="2"></row>"#, r#"<row r="2"/>"#] {
+            let sheet = format!(
+                r#"<worksheet><sheetData>
+                    <row r="1"><c r="A1"><v>10</v></c></row>
+                    {empty_row}
+                    <row r="3"><c r="A3"><v>30</v></c></row>
+                </sheetData></worksheet>"#
+            );
+            let mut cells = 0;
+            let mut output = String::new();
+            assert!(extract_xlsx_sheet(&sheet, &[], NO_DATES, &mut cells, &mut output).unwrap());
+            assert_eq!(output, "    10\n    \n    30\n", "{empty_row}");
+            assert_eq!(cells, 2, "{empty_row}");
+        }
+    }
+
+    #[test]
+    fn xlsx_explicit_empty_row_respects_nesting_and_output_limit() {
+        for empty_row in ["<row></row>", "<row/>"] {
+            let nested =
+                format!("<worksheet><sheetData><row>{empty_row}</row></sheetData></worksheet>");
+            assert!(
+                extract_xlsx_sheet(&nested, &[], NO_DATES, &mut 0, &mut String::new())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("nested XLSX row"),
+                "{empty_row}"
+            );
+
+            let sheet = format!("<worksheet><sheetData>{empty_row}</sheetData></worksheet>");
+            assert!(
+                extract_xlsx_sheet_with_limit(&sheet, &[], NO_DATES, &mut 0, &mut String::new(), 4)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("4-byte working limit"),
+                "{empty_row}"
+            );
+        }
     }
 
     #[test]
@@ -2294,11 +2951,56 @@ mod tests {
             <row><c r="AZ4"><v>1</v></c><c><v>2</v></c><c r="BC4"><v>4</v></c></row>
         </sheetData></worksheet>"#;
         let mut output = String::new();
-        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        extract_xlsx_sheet(sheet, &[], NO_DATES, &mut 0, &mut output).unwrap();
         assert_eq!(
             output,
             "    1\t\t3\n    \t2\t3\n    \t2\t\t4\n    1\t2\t\t4\n"
         );
+    }
+
+    #[test]
+    fn xlsx_empty_shared_string_cells_keep_their_columns() {
+        for empty in [
+            r#"<c t="s"/>"#,
+            r#"<c t="s"></c>"#,
+            r#"<c t="s"><v/></c>"#,
+            r#"<c t="s"><v></v></c>"#,
+        ] {
+            let sheet = format!(
+                r#"<worksheet><sheetData><row><c><v>7</v></c>{empty}<c t="s"><v>0</v></c></row></sheetData></worksheet>"#
+            );
+            let mut output = String::new();
+            let mut cells = 0;
+            let shared = ["Last".to_owned()];
+            assert!(
+                extract_xlsx_sheet(&sheet, &shared, NO_DATES, &mut cells, &mut output).unwrap()
+            );
+            assert_eq!(output, "    7\t\tLast\n", "{empty}");
+            assert_eq!(cells, 3);
+
+            let blank = format!("<worksheet><sheetData><row>{empty}</row></sheetData></worksheet>");
+            assert!(
+                !extract_xlsx_sheet(&blank, &shared, NO_DATES, &mut 0, &mut String::new()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn xlsx_nonempty_shared_string_indexes_still_require_a_table_entry() {
+        for (index, reason) in [("bad", "non-numeric index"), ("1", "out of range")] {
+            let sheet = format!(
+                r#"<worksheet><sheetData><row><c t="s"><v>{index}</v></c></row></sheetData></worksheet>"#
+            );
+            let error = extract_xlsx_sheet(
+                &sheet,
+                &["First".into()],
+                NO_DATES,
+                &mut 0,
+                &mut String::new(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -2309,9 +3011,73 @@ mod tests {
             let sheet = r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="s"><v>2</v></c></row></sheetData></worksheet>"#;
             let mut output = String::new();
             let mut cells = 0;
-            extract_xlsx_sheet(sheet, &shared, &mut cells, &mut output).unwrap();
+            extract_xlsx_sheet(sheet, &shared, NO_DATES, &mut cells, &mut output).unwrap();
             assert_eq!(output, "    \tLabel\tLast\n", "{empty}");
             assert_eq!(cells, 3);
+        }
+    }
+
+    #[test]
+    fn xlsx_cells_cut_at_the_cell_limit_are_redacted_first() {
+        let key = "Ab3".repeat(1_500);
+        let pem = format!("-----BEGIN PRIVATE KEY-----\n{key}\n-----END PRIVATE KEY-----");
+        let token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        let cut = format!("{} {token}", "x".repeat(MAX_XLSX_CELL_CHARS - 10));
+        for content in [pem, cut] {
+            let shared = format!(
+                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>{content}</t></si></sst>"#
+            );
+            let inline = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{content}</t></is></c></row></sheetData></worksheet>"#
+            );
+            let mut output = xlsx_shared_strings(&shared).unwrap().join("\n");
+            extract_xlsx_sheet(&inline, &[], NO_DATES, &mut 0, &mut output).unwrap();
+            assert!(!output.contains("Ab3Ab3"), "{output}");
+            assert!(!output.contains("sk-123"), "{output}");
+        }
+        // Control: a cell under the limit is kept as written; the
+        // document-wide pass redacts it later.
+        let short = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>plain  cell</t></si></sst>"#;
+        assert_eq!(xlsx_shared_strings(short).unwrap(), ["plain cell"]);
+    }
+
+    #[test]
+    fn xlsx_sheet_names_cut_at_the_heading_limit_are_redacted_first() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("workbook.xlsx");
+        let token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        let cut = format!("{} {token}", "x".repeat(110));
+        for (name, kept) in [(cut.as_str(), None), ("Totals", Some("## Sheet: Totals\n"))] {
+            let workbook = format!(
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" name="{name}" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            write_zip(
+                &file,
+                &[
+                    (
+                        "[Content_Types].xml",
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+                    ),
+                    (
+                        "_rels/.rels",
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+                    ),
+                    ("xl/workbook.xml", &workbook),
+                    (
+                        "xl/_rels/workbook.xml.rels",
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet.xml"/></Relationships>"#,
+                    ),
+                    (
+                        "xl/worksheets/sheet.xml",
+                        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#,
+                    ),
+                ],
+            );
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert!(!plan.body.contains("sk-123"), "{}", plan.body);
+            if let Some(kept) = kept {
+                assert!(plan.body.contains(kept), "{}", plan.body);
+            }
         }
     }
 
@@ -2346,7 +3112,8 @@ mod tests {
         assert!(error.to_string().contains("unsupported entity"), "{error}");
 
         let sheet = r#"<worksheet><sheetData><row><c t="inlineStr"><is><t>大阪</t><rPh sb="0" eb="2"><t>&undeclared;</t></rPh></is></c></row></sheetData></worksheet>"#;
-        let error = extract_xlsx_sheet(sheet, &[], &mut 0, &mut String::new()).unwrap_err();
+        let error =
+            extract_xlsx_sheet(sheet, &[], NO_DATES, &mut 0, &mut String::new()).unwrap_err();
         assert!(error.to_string().contains("unsupported entity"), "{error}");
     }
 
@@ -2379,9 +3146,15 @@ mod tests {
         let xml = r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c/><c><v>&invalid;</v></c></row></sheetData></worksheet>"#;
         let mut output = String::new();
         let mut cells = 0;
-        let error =
-            extract_xlsx_sheet_with_limit(xml, &["A".to_owned()], &mut cells, &mut output, 5)
-                .unwrap_err();
+        let error = extract_xlsx_sheet_with_limit(
+            xml,
+            &["A".to_owned()],
+            NO_DATES,
+            &mut cells,
+            &mut output,
+            5,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("5-byte working limit"));
         assert_eq!(output, "    A");
         assert_eq!(cells, 2);
@@ -2399,8 +3172,15 @@ mod tests {
         let sheet = format!("<worksheet><sheetData><row>{cells_xml}</row></sheetData></worksheet>");
         let mut output = String::new();
         let mut cells = 0;
-        let error = extract_xlsx_sheet_with_limit(&sheet, &shared, &mut cells, &mut output, 9_000)
-            .unwrap_err();
+        let error = extract_xlsx_sheet_with_limit(
+            &sheet,
+            &shared,
+            NO_DATES,
+            &mut cells,
+            &mut output,
+            9_000,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("9000-byte working limit"));
         assert_eq!(cells, 3);
         assert_eq!(output.len(), 8_198);
@@ -2457,7 +3237,10 @@ mod tests {
                 ),
                 (
                     "ppt/slides/slide10.xml",
-                    "<p:sld xmlns:p=\"p\"><p><t>Ten</t></p></p:sld>",
+                    r#"<p:sld xmlns:p="p" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                       <a:p><a:r><a:t>Ten</a:t></a:r></a:p>
+                       <a:p><a:fld type="slidenum"><a:t>10</a:t></a:fld></a:p>
+                    </p:sld>"#,
                 ),
                 (
                     "ppt/slides/slide2.xml",
@@ -2469,7 +3252,11 @@ mod tests {
                 ),
                 (
                     "ppt/notesSlides/notesSlide7.xml",
-                    "<p:notes xmlns:p=\"p\"><p><t>Say this</t></p></p:notes>",
+                    r#"<p:notes xmlns:p="p" xmlns:d="http://purl.oclc.org/ooxml/drawingml/main">
+                       <d:p><d:r><d:t>Say this</d:t></d:r></d:p>
+                       <d:p><d:r><d:t>7</d:t></d:r></d:p>
+                       <d:p><d:fld type="slidenum"><d:t>3</d:t></d:fld></d:p>
+                    </p:notes>"#,
                 ),
             ],
         );
@@ -2479,8 +3266,52 @@ mod tests {
         assert!(ten < two);
         assert!(plan.body.contains("## Slide 1"));
         assert!(plan.body.contains("## Slide 2"));
-        assert!(plan.body.contains("### Speaker notes"));
-        assert!(plan.body.contains("Say this"));
+        assert!(plan.body.contains("## Slide 1\n\nTen\n10"), "{}", plan.body);
+        assert!(
+            plan.body.contains("### Speaker notes\n\nSay this\n7"),
+            "{}",
+            plan.body
+        );
+        assert!(!plan.body.lines().any(|line| line == "3"), "{}", plan.body);
+    }
+
+    #[test]
+    fn pptx_reads_open_xml_sdk_slide_and_notes_part_names() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("sdk.pptx");
+        write_zip(
+            &file,
+            &[
+                (
+                    "ppt/presentation.xml",
+                    r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    r#"<Relationships><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slides/slide.xml",
+                    r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Release plan</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/notesSlides/notesSlide.xml",
+                    r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Confirm the testing owner.</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#,
+                ),
+            ],
+        );
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(
+            plan.body.contains(
+                "## Slide 1\n\nRelease plan\n\n### Speaker notes\n\nConfirm the testing owner."
+            ),
+            "{}",
+            plan.body
+        );
     }
 
     #[test]
@@ -2576,6 +3407,51 @@ mod tests {
     }
 
     #[test]
+    fn a_whitespace_only_separator_line_still_ends_a_cue() {
+        let srt = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n \n2\n00:00:03,000 --> 00:00:04,000\nWorld\n";
+        assert_eq!(
+            extract_transcript(srt, false).unwrap().trim(),
+            "Hello\n\nWorld"
+        );
+        let vtt =
+            b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n\t\n2\n00:02.000 --> 00:03.000\nWorld\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "Hello\n\nWorld"
+        );
+        let crlf = b"1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n  \r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nWorld\r\n";
+        assert_eq!(
+            extract_transcript(crlf, false).unwrap().trim(),
+            "Hello\n\nWorld"
+        );
+    }
+
+    #[test]
+    fn webvtt_keeps_ruby_base_text_searchable() {
+        let input = "WEBVTT\n\n00:00.000 --> 00:01.000\n\
+            Visit <ruby.place>東<rt>とう</rt>京<rt.reading><i>きょう</i></ruby>駅.\n\
+            <v Narrator> Next <ruby>漢<rt>かん\nKàn</rt>字<rt>じ</rt></ruby> &amp; kana.</v>\n";
+        assert_eq!(
+            extract_transcript(input.as_bytes(), true).unwrap().trim(),
+            "Visit 東京駅.\nNext 漢字 & kana."
+        );
+    }
+
+    #[test]
+    fn webvtt_ruby_does_not_swallow_unrelated_cue_text() {
+        let input = b"WEBVTT\n\n00:00.000 --> 00:01.000\n\
+            <rt>outside</rt> &lt;rt&gt;literal&lt;/rt&gt;\n\
+            <ruby>base<rt>unfinished\n\n00:01.000 --> 00:02.000\n\
+            still here</rt></ruby>\n";
+        assert_eq!(
+            extract_transcript(input, true).unwrap().trim(),
+            "outside <rt>literal</rt>\nbaseunfinished\n\nstill here"
+        );
+        let srt = b"1\n00:00:00,000 --> 00:00:01,000\n<ruby>A<rt>B</rt></ruby>\n";
+        assert_eq!(extract_transcript(srt, false).unwrap().trim(), "AB");
+    }
+
+    #[test]
     fn webvtt_decodes_character_references_in_cue_text() {
         for (payload, expected) in [
             (
@@ -2638,6 +3514,46 @@ mod tests {
         assert_eq!(
             extract_transcript(input, false).unwrap().trim(),
             "AT&amp;T &lt;b&gt;literal&lt;/b&gt; &#65;"
+        );
+    }
+
+    #[test]
+    fn subrip_matches_emphasis_tags_case_insensitively() {
+        let cue = "<B>WARNING</b> <i>Recheck</I> <U>today</U>. <Button> <I-tag> 1 < 2";
+        let input = format!("1\n00:00:01,000 --> 00:00:02,000\n{cue}\n");
+        assert_eq!(
+            extract_transcript(input.as_bytes(), false).unwrap().trim(),
+            "WARNING Recheck today. <Button> <I-tag> 1 < 2"
+        );
+        let comparisons = "A < B > C. A < I > C. A < U > C.";
+        assert_eq!(
+            extract_transcript(comparisons.as_bytes(), false)
+                .unwrap()
+                .trim(),
+            comparisons
+        );
+        assert_eq!(
+            extract_transcript(b"<B>Text</B>", true).unwrap().trim(),
+            "<B>Text</B>"
+        );
+    }
+
+    #[test]
+    fn srt_drops_position_override_blocks() {
+        let input = concat!(
+            "1\n00:00:01,000 --> 00:00:02,000\n",
+            "{\\an8}Above <i>{\\i1}the{\\i0}</i> speaker\n\n",
+            "2\n00:00:03,000 --> 00:00:04,000\n",
+            "Set {name} in {\\unclosed\n",
+        );
+        assert_eq!(
+            extract_transcript(input.as_bytes(), false).unwrap().trim(),
+            "Above the speaker\n\nSet {name} in {\\unclosed"
+        );
+        let vtt = b"WEBVTT\n\n00:01.000 --> 00:02.000\n{\\an8}Literal\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "{\\an8}Literal"
         );
     }
 
@@ -2902,6 +3818,53 @@ mod tests {
                 .len(),
             1
         );
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(recorded["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn a_rerun_over_its_own_page_with_other_text_says_what_to_do() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("notes.md");
+        fs::write(&file, "set DB_PASSWORD=hunter2hunter2 now").unwrap();
+        let server = MockServer::start(&[("w", "p")]);
+        let manifest = temp.path().join("manifest.json");
+        let planned = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        // What a 3.7.5 import left on the server: its scrub passed the
+        // assignment through and the server redacted it with its own marker.
+        let stored = planned
+            .body
+            .replace("DB_PASSWORD=[REDACTED]", "[REDACTED:env_secret]");
+        assert_ne!(stored, planned.body);
+        server.state().pages.insert(
+            ("w".into(), "p".into(), planned.destination_path.clone()),
+            vec![StoredVersion {
+                page_id: "earlier-import".into(),
+                body: stored.clone(),
+                arguments: serde_json::Value::Null,
+            }],
+        );
+
+        let error = run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("did not write"), "{error}");
+        assert!(error.contains("an import of this same file"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "ai-memory delete-page --workspace \"w\" --project \"p\" --path \"{}\"",
+                planned.destination_path
+            )),
+            "{error}"
+        );
+        // Still a refusal: the stored page is untouched.
+        let state = server.state();
+        let chain = state.chain("w", "p", &planned.destination_path);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].body, stored);
+        drop(state);
         let recorded: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(recorded["status"], "failed");

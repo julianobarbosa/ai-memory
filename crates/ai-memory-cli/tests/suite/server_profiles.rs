@@ -288,6 +288,8 @@ impl RealServer {
         let data = tempfile::tempdir().unwrap();
         let log = data.path().join("serve.log");
         let client = reqwest::Client::new();
+        // Another test can claim the port and answer HTTP before our child
+        // binds. Wait for this child's ready line before checking its token.
         let (guard, base) = start_serve(&client, &log, |port| {
             let mut cmd = hermetic(BIN);
             cmd.args([
@@ -305,6 +307,18 @@ impl RealServer {
             cmd
         })
         .await;
+        let status = client
+            .get(format!("{base}/admin/status"))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .expect("request server status")
+            .status();
+        assert!(
+            status.is_success(),
+            "server refused its own token: {status}"
+        );
         Self {
             _guard: guard,
             _data: data,
