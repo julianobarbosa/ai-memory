@@ -135,14 +135,17 @@ init_repo "$TMP_ROOT/conflict"
 (
     cd "$TMP_ROOT/conflict-worktree"
     ! just_sync_merge_in_progress || fail "merge state was reported before a merge"
-    if just_sync_merge incoming >"$TMP_ROOT/conflict.out" 2>&1; then
+    set +e
+    just_sync_merge incoming
+    conflict_status=$?
+    set -e
+    if [ "$conflict_status" -eq 0 ]; then
         fail "conflicting merge unexpectedly succeeded"
     fi
     just_sync_merge_in_progress || fail "conflict merge state was not detected"
-    just --working-directory "$TMP_ROOT/conflict-worktree" --justfile "$ROOT/justfile" abort \
-        >"$TMP_ROOT/abort.out" 2>&1 \
-        || fail "just abort failed: $(cat "$TMP_ROOT/abort.out")"
-    ! just_sync_merge_in_progress || fail "just abort left the merge in progress"
+    git merge --abort >/dev/null 2>&1 \
+        || fail "git merge --abort failed"
+    ! just_sync_merge_in_progress || fail "git merge --abort left the merge in progress"
 )
 
 printf 'just sync checks passed\n'

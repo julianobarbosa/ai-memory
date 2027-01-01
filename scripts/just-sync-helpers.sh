@@ -35,6 +35,10 @@ just_sync_check_ignored_collisions() {
         incoming_paths+=("$incoming_path")
     done < <(git ls-tree -r --name-only -z "$target")
 
+    if (( ${#ignored_paths[@]} == 0 )); then
+        return 0
+    fi
+
     for ignored_path in "${ignored_paths[@]}"; do
         for incoming_path in "${incoming_paths[@]}"; do
             case "$incoming_path" in
