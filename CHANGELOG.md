@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Allowed local `.gitignore` edits and an untracked `skills-lock.json` during
+  `just sync`, while protecting ignored files from checkout or merge overwrite
+  and distinguishing a refused merge from an active conflict. (#6)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
