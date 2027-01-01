@@ -31,7 +31,9 @@ with zero query or snippet egress, backed by a one-time SHA-256-pinned
 download (~250 MB) from `huggingface.co` into `<data_dir>/models/hs-rerank-1/`
 if not pre-seeded. Nothing stored is sent; each transfer is a download, so your
 host's address and the timing of the request are visible to Hugging Face and
-its CDN, and no content goes with them. To avoid the download entirely, set
+its CDN, and no content goes with them. `ai-memory setup` names the embedding
+download in its plan, and `ai-memory init` prints it when it writes a new
+config, before any server starts. To avoid the download entirely, set
 `embedding_provider = "none"` (and leave `reranker` unset), or pre-seed the
 files offline as [`docs/airgapped-install.md`](docs/airgapped-install.md) and
 [`docs/local-embeddings.md`](docs/local-embeddings.md) describe.
@@ -50,7 +52,7 @@ to turn on.
 | `embedding_provider = openai\|voyage\|google\|openai-compat\|copilot` | the text of every stored page |
 | `llm_provider` (and `llm_fallbacks`), off by default | session observations and page text on consolidation, lint, bootstrap, dream, profile and auto-improve runs |
 | `capture_assistant` (double opt-in) | the assistant's final-turn text |
-| `AI_MEMORY_RERANKER=llm` or `decisions-choice` | each eligible live query + bounded page titles/snippets; Choice sends them to OpenAI with the candidate page-version IDs |
+| `AI_MEMORY_RERANKER=llm`, `decisions-choice`, `gemini-decisions` or `rerank-api` | each eligible live query + bounded page titles/snippets; Choice sends them to OpenAI (or its `[rerank_endpoint]` gateway) with the candidate page-version IDs; `gemini-decisions` sends them (without page IDs) to Google's Gemini Decisions API (or its `[rerank_endpoint]` gateway); `rerank-api` sends them to the `[rerank_endpoint]` URL |
 | `[[admission_webhooks]]` | every write's page path, frontmatter and body, POSTed to the URL you configured |
 
 1. **Embedding provider.** This is the broadest path by far, and the one
@@ -89,11 +91,13 @@ to turn on.
    cloud provider only through path 2. The flag is global to the install;
    there is no per-project exclusion once it's on.
 4. **LLM-based search reranking** (`SECURITY.md`, "Search reranking is an
-   outbound-data opt-in only for `llm` and `decisions-choice`").
+   outbound-data opt-in only for `llm`, `decisions-choice`, `gemini-decisions` and `rerank-api`").
    `AI_MEMORY_RERANKER=llm` sends each eligible live query plus bounded page titles/snippets to the configured generative provider, gated by `llm_max_concurrent` (default `4`).
    `AI_MEMORY_RERANKER=decisions-choice` sends them directly to OpenAI Decisions, together with the candidate page-version IDs (time-ordered UUIDs that reveal each version's creation time).
    Choice sends the key only to the canonical OpenAI HTTPS origin, omits it on HTTP loopback test origins, and rejects redirects.
    The client ignores inherited proxy settings, including for loopback requests.
+   `AI_MEMORY_RERANKER=gemini-decisions` sends each eligible live query and bounded titles/snippets (numbered 1..N, no page IDs) directly to Google's Gemini Decisions API (`https://generativelanguage.googleapis.com/v1beta/decisions`, `gemini-decision-1`) with `GEMINI_API_KEY` or `GOOGLE_API_KEY` in `x-goog-api-key`, using the same no-proxy, no-redirect client.
+   With a `[rerank_endpoint]` table, `decisions-choice` and `gemini-decisions` go to that gateway instead, and `AI_MEMORY_RERANKER=rerank-api` sends the query and bounded titles/snippets (no page IDs) to the `/rerank` URL the table names; all three send only the credential the table names, over `https` or loopback-IP `http`.
    `AI_MEMORY_RERANKER=local` (alias `hs-rerank-1`) runs in-process on CPU with zero query or snippet egress (only the one-time SHA-256-pinned `huggingface.co` model download if `<data_dir>/models/hs-rerank-1/` is not pre-seeded).
    Leave reranking unset, set `AI_MEMORY_RERANKER=local`, or use `llm` with a local provider to keep queries and recalled snippets on-host.
 5. **Admission webhooks.** Every wiki write (create, update, delete, and
@@ -115,7 +119,7 @@ not sanitized the same way, and neither are the LLM provider (2) and
 admission webhook (5) payloads, so they are the paths to leave off when
 stored content must not leave the server.
 
-Two more network behaviors sit outside the table because they carry no
+Three more network behaviors sit outside the table because they carry no
 stored content:
 
 - `ai-memory upgrade`, when you run it, queries `api.github.com` and
@@ -125,6 +129,9 @@ stored content:
   `copilot` logins) talks to the issuer or vendor token endpoints during
   login and token refresh. These calls carry credentials, never memory
   content.
+- `install-mcp --client claude-desktop` configures Claude Desktop to reach the
+  server through `npx -y mcp-remote`, so `npx` may download that package from the
+  npm registry when Claude Desktop starts it. No other client uses it.
 
 Finally, a topology choice rather than a config key: with a remote
 `server_url`, the lifecycle hooks and the external relay ship every

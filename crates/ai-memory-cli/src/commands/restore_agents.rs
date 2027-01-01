@@ -9,6 +9,7 @@ use ai_memory_core::agent_backup::{
     AGENT_BACKUP_SCHEMA_VERSION, AgentAssetScope, AgentBackupEntry, AgentBackupManifest,
 };
 use ai_memory_core::ids::AgentKind;
+use ai_memory_core::lower_hex;
 use anyhow::{Context as _, Result, anyhow, bail};
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
@@ -23,7 +24,7 @@ use crate::commands::backup_agents::{
 use crate::commands::path_util::{
     agent_config_home, claude_config_dir, devin_user_config_dir_in, home_dir,
 };
-use crate::config::Config;
+use crate::config::{Config, RuntimeEnv};
 
 const MAX_TAR_PADDING_BYTES: u64 = 1024 * 1024;
 
@@ -88,25 +89,8 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         );
     }
 
-    let claude_override = claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"));
-    let codex_override = agent_config_home(config.runtime_env.var_os("CODEX_HOME"));
-    let copilot_override = agent_config_home(std::env::var_os("COPILOT_HOME"));
-    // Only Windows moves Devin's user config, to %APPDATA%\devin; elsewhere
-    // the archived `.config/devin/` entries already land under the home.
-    let devin_override =
-        devin_user_config_dir_in(config.runtime_env.var_os("APPDATA"), None, cfg!(windows));
-    let gemini_override = agent_config_home(config.runtime_env.var_os("GEMINI_CLI_HOME"));
-    let grok_override = agent_config_home(config.runtime_env.var_os("GROK_HOME"));
-    let kiro_override = agent_config_home(config.runtime_env.var_os("KIRO_HOME"));
-    let overrides = TargetOverrides {
-        claude: claude_override.as_deref(),
-        codex: codex_override.as_deref(),
-        copilot: copilot_override.as_deref(),
-        devin: devin_override.as_deref(),
-        gemini: gemini_override.as_deref(),
-        grok: grok_override.as_deref(),
-        kiro: kiro_override.as_deref(),
-    };
+    let agent_homes = AgentHomes::from_env(&config.runtime_env, &home);
+    let overrides = agent_homes.overrides();
     let mut archive_paths = HashSet::with_capacity(manifest.entries.len());
     let mut target_paths = HashSet::with_capacity(manifest.entries.len());
     let mut planned = Vec::new();
@@ -355,7 +339,7 @@ fn stage_archive(src: &Path, staging: &Path) -> Result<(Vec<u8>, HashMap<String,
             StagedAsset {
                 path: staged_path,
                 size,
-                sha256: format!("{:x}", hasher.finalize()),
+                sha256: lower_hex(hasher.finalize()),
             },
         );
     }
@@ -378,9 +362,67 @@ fn stage_archive(src: &Path, staging: &Path) -> Result<(Vec<u8>, HashMap<String,
     ))
 }
 
+/// Relocated agent homes on the receiving machine, read once from the
+/// environment `Config::load` captured (invariant #1).
+pub(super) struct AgentHomes {
+    claude: Option<PathBuf>,
+    codex: Option<PathBuf>,
+    copilot: Option<PathBuf>,
+    devin: Option<PathBuf>,
+    gemini: Option<PathBuf>,
+    grok: Option<PathBuf>,
+    hermes: Option<PathBuf>,
+    junie: Option<PathBuf>,
+    kimi: Option<PathBuf>,
+    kiro: Option<PathBuf>,
+    qwen: Option<PathBuf>,
+    mcode: Option<PathBuf>,
+}
+
+impl AgentHomes {
+    pub(super) fn from_env(env: &RuntimeEnv, home: &Path) -> Self {
+        Self {
+            claude: claude_config_dir(env.var_os("CLAUDE_CONFIG_DIR")),
+            codex: agent_config_home(env.var_os("CODEX_HOME")),
+            copilot: agent_config_home(env.var_os("COPILOT_HOME")),
+            // Only Windows moves Devin's user config, to %APPDATA%\devin;
+            // elsewhere the archived `.config/devin/` entries already land
+            // under the home.
+            devin: devin_user_config_dir_in(env.var_os("APPDATA"), None, cfg!(windows)),
+            gemini: agent_config_home(env.var_os("GEMINI_CLI_HOME")),
+            grok: agent_config_home(env.var_os("GROK_HOME")),
+            hermes: crate::commands::path_util::hermes_home(env, Some(home)),
+            junie: agent_config_home(env.var_os("JUNIE_HOME")),
+            kimi: agent_config_home(env.var_os("KIMI_CODE_HOME")),
+            kiro: agent_config_home(env.var_os("KIRO_HOME")),
+            qwen: agent_config_home(env.var_os("QWEN_HOME")),
+            mcode: agent_config_home(
+                env.var_os(crate::commands::install_mcp::MINIMAX_DATA_DIR_ENV),
+            ),
+        }
+    }
+
+    pub(super) fn overrides(&self) -> TargetOverrides<'_> {
+        TargetOverrides {
+            claude: self.claude.as_deref(),
+            codex: self.codex.as_deref(),
+            copilot: self.copilot.as_deref(),
+            devin: self.devin.as_deref(),
+            gemini: self.gemini.as_deref(),
+            grok: self.grok.as_deref(),
+            hermes: self.hermes.as_deref(),
+            junie: self.junie.as_deref(),
+            kimi: self.kimi.as_deref(),
+            kiro: self.kiro.as_deref(),
+            qwen: self.qwen.as_deref(),
+            mcode: self.mcode.as_deref(),
+        }
+    }
+}
+
 /// Agent homes moved by environment variables, read once per restore.
 #[derive(Clone, Copy)]
-struct TargetOverrides<'a> {
+pub(super) struct TargetOverrides<'a> {
     /// `CLAUDE_CONFIG_DIR`.
     claude: Option<&'a Path>,
     /// `CODEX_HOME`.
@@ -393,11 +435,21 @@ struct TargetOverrides<'a> {
     gemini: Option<&'a Path>,
     /// `GROK_HOME`.
     grok: Option<&'a Path>,
+    /// `HERMES_HOME` or the receiving platform's Hermes home.
+    hermes: Option<&'a Path>,
+    /// `JUNIE_HOME`.
+    junie: Option<&'a Path>,
+    /// `KIMI_CODE_HOME`.
+    kimi: Option<&'a Path>,
     /// `KIRO_HOME`.
     kiro: Option<&'a Path>,
+    /// `QWEN_HOME`.
+    qwen: Option<&'a Path>,
+    /// `MINIMAX_DATA_DIR`.
+    mcode: Option<&'a Path>,
 }
 
-fn resolve_target(
+pub(super) fn resolve_target(
     entry: &AgentBackupEntry,
     home: &Path,
     cwd: &Path,
@@ -422,7 +474,7 @@ fn resolve_target(
     }
     if entry.agent == AgentKind::KimiCode
         && let Some(relative) = entry.target_relative.strip_prefix(".kimi-code/")
-        && let Some(custom_dir) = agent_config_home(std::env::var_os("KIMI_CODE_HOME"))
+        && let Some(custom_dir) = overrides.kimi
     {
         let base = cwd.join(custom_dir);
         let target = base.join(relative);
@@ -440,9 +492,13 @@ fn resolve_target(
     }
     if entry.agent == AgentKind::ClaudeCode
         && let Some(custom_dir) = overrides.claude
-        && let Some(relative) = entry.target_relative.strip_prefix(".claude/")
     {
-        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+        if entry.target_relative == ".claude.json" {
+            return Ok((custom_dir.to_path_buf(), custom_dir.join(".claude.json")));
+        }
+        if let Some(relative) = entry.target_relative.strip_prefix(".claude/") {
+            return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+        }
     }
     if entry.agent == AgentKind::Codex
         && let Some(custom_dir) = overrides.codex
@@ -477,9 +533,33 @@ fn resolve_target(
     {
         return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
     }
+    if entry.agent == AgentKind::Hermes
+        && let Some(dir) = overrides.hermes
+        && let Some(relative) = entry.target_relative.strip_prefix(".hermes/")
+    {
+        return Ok((dir.to_path_buf(), dir.join(relative)));
+    }
+    if entry.agent == AgentKind::Junie
+        && let Some(custom_dir) = overrides.junie
+        && let Some(relative) = entry.target_relative.strip_prefix(".junie/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
     if entry.agent == AgentKind::KiroCli
         && let Some(custom_dir) = overrides.kiro
         && let Some(relative) = entry.target_relative.strip_prefix(".kiro/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
+    if entry.agent == AgentKind::QwenCode
+        && let Some(custom_dir) = overrides.qwen
+        && let Some(relative) = entry.target_relative.strip_prefix(".qwen/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
+    if entry.agent == AgentKind::MinimaxCode
+        && let Some(custom_dir) = overrides.mcode
+        && let Some(relative) = entry.target_relative.strip_prefix(".minimax/")
     {
         return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
     }
@@ -535,7 +615,7 @@ fn hash_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(lower_hex(hasher.finalize()))
 }
 
 #[derive(Debug, Default)]
@@ -777,7 +857,7 @@ fn validate_archive_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()> {
+pub(super) fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()> {
     validate_archive_path(rel_path)?;
     if !Path::new(rel_path)
         .components()
@@ -808,7 +888,11 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".kimi-code/skills/",
                 ".qwen/",
                 ".qoder/",
+                ".minimax/",
+                ".junie/",
                 ".copilot/skills/",
+                ".hermes/skills/",
+                ".workbuddy/skills/",
             ];
             let allowed = matches!(
                 rel_path,
@@ -833,6 +917,8 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".vscode/mcp.json",
                 ".cursor/mcp.json",
                 ".grok/config.toml",
+                ".junie/AGENTS.md",
+                ".junie/mcp/mcp.json",
             ];
             const PREFIXES: &[&str] = &[
                 ".claude/skills/",
@@ -842,6 +928,10 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".devin/skills/",
                 ".grok/skills/",
                 ".github/skills/",
+                ".hermes/skills/",
+                ".workbuddy/skills/",
+                ".junie/skills/",
+                ".junie/rules/",
             ];
             let allowed = EXACT.contains(&rel_path)
                 || PREFIXES.iter().any(|prefix| rel_path.starts_with(prefix));
@@ -859,6 +949,38 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Restore must relocate Kimi Code entries from the captured environment,
+    /// not the live process (invariant 1): an injected `KIMI_CODE_HOME`
+    /// decides the target, and without it the entry lands under the home.
+    #[test]
+    fn kimi_code_home_comes_from_the_captured_environment() {
+        let home = Path::new("/home/user");
+        let cwd = Path::new("/work");
+        let entry = AgentBackupEntry {
+            agent: AgentKind::KimiCode,
+            asset_kind: ai_memory_core::agent_backup::AgentAssetKind::McpConfig,
+            scope: AgentAssetScope::Global,
+            archive_path: "kimi-code/config.toml".to_string(),
+            target_relative: ".kimi-code/config.toml".to_string(),
+            sanitized: false,
+            sha256: None,
+            mode: None,
+        };
+        let env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "KIMI_CODE_HOME",
+            "/injected/kimi",
+        )]);
+        let homes = AgentHomes::from_env(&env, home);
+        let (base, target) = resolve_target(&entry, home, cwd, homes.overrides()).unwrap();
+        assert_eq!(base, Path::new("/injected/kimi"));
+        assert_eq!(target, Path::new("/injected/kimi/config.toml"));
+
+        let mut unset = homes;
+        unset.kimi = None;
+        let (_, target) = resolve_target(&entry, home, cwd, unset.overrides()).unwrap();
+        assert_eq!(target, home.join(".kimi-code/config.toml"));
+    }
 
     #[test]
     fn stage_archive_checks_the_gzip_trailer() {
@@ -961,7 +1083,12 @@ mod tests {
                 devin,
                 gemini: None,
                 grok: None,
+                hermes: None,
+                junie: None,
+                kimi: None,
                 kiro: None,
+                qwen: None,
+                mcode: None,
             };
             resolve_target(&entry(scope, target_relative), home, cwd, overrides).unwrap()
         };

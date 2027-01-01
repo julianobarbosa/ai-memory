@@ -10,7 +10,7 @@ use ai_memory_core::{
     ProjectId,
 };
 use ai_memory_store::{
-    ProjectAccess, ScopeResolutionError, lookup_existing_scope_guarded,
+    ProjectAccess, ScopeCaller, ScopeResolutionError, lookup_existing_scope_guarded_for_caller,
     lookup_project_id_guarded_for_caller,
 };
 use askama::Template;
@@ -105,16 +105,10 @@ pub(crate) async fn handler(
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         },
     };
-    let filtered_href = |outbox, offset| {
-        let mut href = mailbox_href(&workspace, &project, outbox, offset);
-        if let Some(state) = message_state {
-            href.push_str("&state=");
-            href.push_str(state.as_str());
-        } else {
-            href.push_str("&state=");
-        }
-        href
-    };
+    let explicit_state = query
+        .state
+        .as_deref()
+        .map(|_| message_state.map_or("", |state| state.as_str()));
     // An ambiguous name is a data problem the operator fixes with
     // `merge-project`, not a reason to lose the whole console: keep the page,
     // show no messages and say why.
@@ -149,16 +143,58 @@ pub(crate) async fn handler(
             Err(e) => return super::page::localized_refusal_response(&i18n, &e),
         }
     };
+    let (project, link_project) = match scope {
+        Some(s) => {
+            let stored = match state
+                .reader
+                .project_name_by_id(s.workspace_id, s.project_id)
+                .await
+            {
+                Ok(Some(name)) => name,
+                Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            // Keep the unambiguous request alias in generated links when the
+            // stored display name is itself ambiguous with another project.
+            let link = if stored == project {
+                stored.clone()
+            } else {
+                match super::resolve_read_scope(&state, viewer, &workspace, &stored).await {
+                    Ok(by_stored)
+                        if by_stored.workspace_id == s.workspace_id
+                            && by_stored.project_id == s.project_id =>
+                    {
+                        stored.clone()
+                    }
+                    Ok(_) | Err(ScopeResolutionError::ProjectNameAmbiguous { .. }) => project,
+                    Err(e) => return super::page::localized_refusal_response(&i18n, &e),
+                }
+            };
+            (stored, link)
+        }
+        None => (project.clone(), project),
+    };
+    let filtered_href = |outbox, offset| {
+        let mut href = mailbox_href(&workspace, &link_project, outbox, offset);
+        if let Some(state) = explicit_state {
+            href.push_str("&state=");
+            href.push_str(state);
+        }
+        href
+    };
     let recipients = directory
         .into_iter()
         .map(|r| {
-            let selected = r.workspace == workspace
-                && r.project == project
-                && query.agent.as_deref() == Some(r.agent.as_str());
+            let is_current = r.workspace == workspace && r.project == project;
+            let selected = is_current && query.agent.as_deref() == Some(r.agent.as_str());
             RecipientOption {
                 label: agent_label(r.agent).into(),
                 workspace: r.workspace,
-                project: r.project,
+                project: if is_current {
+                    link_project.clone()
+                } else {
+                    r.project
+                },
                 agent: r.agent.as_str().into(),
                 selected,
             }
@@ -196,21 +232,15 @@ pub(crate) async fn handler(
     let editing_count = match (&scope, inbox) {
         (Some(scope), true) => match state
             .reader
-            .message_history_filtered(
-                scope.workspace_id,
-                scope.project_id,
-                MessageBox::Inbox,
-                Some(MessageState::Editing),
-                100,
-                0,
-            )
+            .editing_message_count(scope.workspace_id, scope.project_id)
             .await
         {
-            Ok(held) => held.len(),
+            Ok(count) => count,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         },
         _ => 0,
     };
+    let now = jiff::Timestamp::now();
     let rows = messages
         .into_iter()
         .map(|m| {
@@ -220,11 +250,15 @@ pub(crate) async fn handler(
                     m.origin.from_project_id.to_string(),
                 ))
                 .cloned()
-                .unwrap_or_else(|| "A project you cannot read".into());
+                .unwrap_or_else(|| i18n.text("web-unreadable-project"));
             let to = visible
                 .get(&(m.to_workspace_id.to_string(), m.to_project_id.to_string()))
                 .cloned()
-                .unwrap_or_else(|| "A project you cannot read".into());
+                .unwrap_or_else(|| i18n.text("web-unreadable-project"));
+            // History retains expired pending mail until the next sweep.
+            // An edit already in progress can still be saved or discarded.
+            let expired =
+                m.state == MessageState::Pending && m.expires_at.is_some_and(|at| at <= now);
             let raw_subject = m.subject.clone().unwrap_or_default();
             MessageRow {
                 id: m.id.to_string(),
@@ -240,8 +274,18 @@ pub(crate) async fn handler(
                     .to_agent
                     .map(|a| agent_label(a).to_owned())
                     .unwrap_or_else(|| i18n.text("web-any-project-agent")),
-                state: m.state.as_str().into(),
-                state_label: if i18n.tag() == "en" {
+                session: m.to_session.map(|s| s.to_string()).unwrap_or_default(),
+                environment: m.to_environment.map(String::from).unwrap_or_default(),
+                expires: m.expires_at.map(|at| at.to_string()).unwrap_or_default(),
+                broadcast: m.broadcast,
+                intent: m
+                    .intent
+                    .map(|intent| intent.as_str().to_owned())
+                    .unwrap_or_default(),
+                state: if expired { "expired" } else { m.state.as_str() }.into(),
+                state_label: if expired {
+                    i18n.text("web-expired")
+                } else if i18n.tag() == "en" {
                     match m.state {
                         MessageState::Pending => "Queued",
                         MessageState::Claimed => "Collected",
@@ -258,18 +302,30 @@ pub(crate) async fn handler(
         .collect();
     let scopes: Vec<_> = projects
         .into_iter()
-        .map(|p| ScopeOption {
-            pending: pending
-                .get(&(p.workspace_name.clone(), p.project_name.clone()))
-                .copied()
-                .unwrap_or(0),
-            inbox_href: format!(
-                "{}&state=pending",
-                mailbox_href(&p.workspace_name, &p.project_name, false, 0)
-            ),
-            selected: p.workspace_name == workspace && p.project_name == project,
-            workspace: p.workspace_name,
-            project: p.project_name,
+        .map(|p| {
+            let selected = scope.is_some_and(|s| {
+                p.workspace_id == s.workspace_id.to_string()
+                    && p.project_id == s.project_id.to_string()
+            });
+            let route_project = if selected {
+                link_project.clone()
+            } else {
+                p.project_name.clone()
+            };
+            ScopeOption {
+                pending: pending
+                    .get(&(p.workspace_name.clone(), p.project_name.clone()))
+                    .copied()
+                    .unwrap_or(0),
+                inbox_href: format!(
+                    "{}&state=pending",
+                    mailbox_href(&p.workspace_name, &route_project, false, 0)
+                ),
+                selected,
+                workspace: p.workspace_name,
+                project: p.project_name,
+                route_project,
+            }
         })
         .collect();
     let view = InboxView {
@@ -282,7 +338,7 @@ pub(crate) async fn handler(
         editing_count,
         editing_href: format!(
             "{}&state=editing",
-            mailbox_href(&workspace, &project, false, 0)
+            mailbox_href(&workspace, &link_project, false, 0)
         ),
         inbox_href: filtered_href(false, 0),
         outbox_href: filtered_href(true, 0),
@@ -297,14 +353,16 @@ pub(crate) async fn handler(
         } else {
             String::new()
         },
-        can_send: recipients
-            .iter()
-            .any(|r| r.workspace == workspace && r.project == project),
+        can_send: scope.is_some()
+            && recipients
+                .iter()
+                .any(|r| r.workspace == workspace && r.project == link_project),
         needs_write_token: legacy.is_some(),
         warning,
-        project_href: project_href(&workspace, &project),
+        project_href: project_href(&workspace, &link_project),
         workspace,
         project,
+        link_project,
         recipients,
         rows,
         inbox,
@@ -332,7 +390,7 @@ fn error(status: StatusCode, message: &str) -> Response {
 
 /// What a browser write needs after the checks every write shares.
 struct BrowserWriter {
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ScopeCaller,
     distinguishes: bool,
 }
 
@@ -383,12 +441,8 @@ async fn authorize_browser_write(
     {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
-    let viewer = viewer.map(|v| v.0.user());
-    if level == AuthLevel::User && viewer.is_none() {
-        return Err(StatusCode::FORBIDDEN.into_response());
-    }
     Ok(BrowserWriter {
-        viewer,
+        caller: ScopeCaller::from_auth(Some(level), viewer.map(|v| v.0)),
         distinguishes,
     })
 }
@@ -402,17 +456,17 @@ pub(crate) async fn send(
     Json(input): Json<ComposeMessage>,
 ) -> Response {
     let BrowserWriter {
-        viewer,
+        caller,
         distinguishes,
     } = match authorize_browser_write(&state, viewer, level, &headers).await {
         Ok(writer) => writer,
         Err(refusal) => return refusal,
     };
-    let source = match lookup_existing_scope_guarded(
+    let source = match lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &input.from_workspace,
         &input.from_project,
-        viewer,
+        caller,
         ProjectAccess::Write,
     )
     .await
@@ -420,11 +474,11 @@ pub(crate) async fn send(
         Ok(s) => s,
         Err(e) => return super::page::refusal_response(&e),
     };
-    let target = match lookup_existing_scope_guarded(
+    let target = match lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &input.to_workspace,
         &input.to_project,
-        viewer,
+        caller,
         ProjectAccess::Write,
     )
     .await
@@ -473,12 +527,26 @@ pub(crate) async fn send(
         to_workspace_id: target.workspace_id,
         to_project_id: target.project_id,
         to_agent: Some(agent),
+        to_session: None,
         subject: Some(input.subject.trim().to_owned()),
         body: input.body.trim().to_owned(),
         nature: ai_memory_core::MessageNature::Unknown,
+        intent: None,
+        to_environment: None,
         evidence: None,
+        expires_at: None,
+        broadcast: false,
     };
-    match state.wiki.send_agent_message(message, actor).await {
+    // Both grants checked above are checked again as the message is queued
+    // (GHSA-4574-3j4v-5v5f).
+    let wiki = state.wiki.for_caller(
+        caller,
+        &[
+            (source.workspace_id, source.project_id, ProjectAccess::Write),
+            (target.workspace_id, target.project_id, ProjectAccess::Write),
+        ],
+    );
+    match wiki.send_agent_message(message, actor).await {
         Ok(id) => (
             StatusCode::CREATED,
             Json(serde_json::json!({"message_id":id.to_string(),"state":"pending"})),
@@ -514,6 +582,10 @@ pub(crate) struct EditMessage {
 /// could have sent it: write access to the recipient mailbox it sits in and to
 /// the project it came from. Without the second check, anyone who can write to
 /// a project could rewrite what another project's agent asked it to do.
+///
+/// Also returns the wiki the edit must go through: it re-checks both grants as
+/// the edit runs, so one revoked after this check still stops it
+/// (GHSA-4574-3j4v-5v5f).
 async fn editable_message(
     state: &WebState,
     writer: &BrowserWriter,
@@ -524,17 +596,18 @@ async fn editable_message(
         ai_memory_core::WorkspaceId,
         ai_memory_core::ProjectId,
         ai_memory_core::MessageId,
+        ai_memory_wiki::Wiki,
     ),
     Response,
 > {
     let id = raw_id
         .parse::<ai_memory_core::MessageId>()
         .map_err(|_| error(StatusCode::BAD_REQUEST, "That is not a message id."))?;
-    let target = lookup_existing_scope_guarded(
+    let target = lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &input.workspace,
         &input.project,
-        writer.viewer,
+        writer.caller,
         ProjectAccess::Write,
     )
     .await
@@ -552,7 +625,7 @@ async fn editable_message(
         })?;
     let visible = state
         .reader
-        .list_projects_with_stats(writer.viewer)
+        .list_projects_with_stats(writer.caller)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     let Some(origin) = visible.into_iter().find(|p| {
@@ -564,16 +637,41 @@ async fn editable_message(
             "You cannot edit mail sent from a project you cannot write to.",
         ));
     };
-    lookup_existing_scope_guarded(
+    lookup_project_id_guarded_for_caller(
         &state.reader,
         &origin.workspace_name,
-        &origin.project_name,
-        writer.viewer,
+        message.origin.from_project_id,
+        writer.caller,
         ProjectAccess::Write,
     )
     .await
     .map_err(|e| super::page::refusal_response(&e))?;
-    Ok((target.workspace_id, target.project_id, id))
+    let wiki = state.wiki.for_caller(
+        writer.caller,
+        &[
+            (target.workspace_id, target.project_id, ProjectAccess::Write),
+            (
+                message.origin.from_workspace_id,
+                message.origin.from_project_id,
+                ProjectAccess::Write,
+            ),
+        ],
+    );
+    Ok((target.workspace_id, target.project_id, id, wiki))
+}
+
+/// A failed hold or release: a grant revoked mid-request is a refusal.
+fn edit_hold_error(e: &ai_memory_wiki::WikiError) -> Response {
+    if matches!(
+        e,
+        ai_memory_wiki::WikiError::Store(ai_memory_store::StoreError::Forbidden(_))
+    ) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "The message could not be changed. Check project access.",
+        );
+    }
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
 /// Take a queued message out of the queue so it can be edited.
@@ -589,13 +687,12 @@ pub(crate) async fn begin_edit(
         Ok(writer) => writer,
         Err(refusal) => return refusal,
     };
-    let (workspace_id, project_id, id) =
+    let (workspace_id, project_id, id, wiki) =
         match editable_message(&state, &writer, &raw_id, &input).await {
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
-    match state
-        .wiki
+    match wiki
         .begin_agent_message_edit(workspace_id, project_id, id)
         .await
     {
@@ -610,7 +707,7 @@ pub(crate) async fn begin_edit(
             StatusCode::CONFLICT,
             "An agent already collected this message, or it is no longer queued.",
         ),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => edit_hold_error(&e),
     }
 }
 
@@ -628,7 +725,7 @@ pub(crate) async fn save_edit(
         Ok(writer) => writer,
         Err(refusal) => return refusal,
     };
-    let (workspace_id, project_id, id) =
+    let (workspace_id, project_id, id, wiki) =
         match editable_message(&state, &writer, &raw_id, &input).await {
             Ok(target) => target,
             Err(refusal) => return refusal,
@@ -642,8 +739,7 @@ pub(crate) async fn save_edit(
         );
     }
     let actor = actor.map_or_else(ActorContext::anonymous, |a| a.0);
-    match state
-        .wiki
+    match wiki
         .save_agent_message_edit(
             workspace_id,
             project_id,
@@ -683,13 +779,12 @@ pub(crate) async fn release_edit(
         Ok(writer) => writer,
         Err(refusal) => return refusal,
     };
-    let (workspace_id, project_id, id) =
+    let (workspace_id, project_id, id, wiki) =
         match editable_message(&state, &writer, &raw_id, &input).await {
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
-    match state
-        .wiki
+    match wiki
         .release_agent_message_edit(workspace_id, project_id, id)
         .await
     {
@@ -699,6 +794,6 @@ pub(crate) async fn release_edit(
             StatusCode::CONFLICT,
             "This message is no longer being edited.",
         ),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => edit_hold_error(&e),
     }
 }

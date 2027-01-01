@@ -132,6 +132,7 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | macOS | Supported |
 | Windows via WSL2 | Supported |
 | Native Windows | Experimental |
+| Android (Termux) | Experimental |
 | Claude Code | Supported |
 | Codex | Supported |
 | Command Code | Supported |
@@ -161,6 +162,8 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | IBM Bob | Supported |
 | Qwen Code | Supported |
 | Qoder | Supported |
+| MiniMax Code | Supported |
+| Junie CLI | Supported |
 | VS Code Copilot | MCP-only |
 | Zed | MCP-only |
 | DeepSeek Harness (DSH) | Hooks + MCP |
@@ -418,7 +421,7 @@ docker run -d --name ai-memory \
 # 3. Wire your agent CLI in two commands. The wrapper takes care of
 #    mounts and each client's config-path detection. Re-run with
 #    `--agent codex`, `--agent command-code`, `--agent devin`, `--agent opencode`, `--agent gemini-cli`,
-#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent omp`,
+#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent mcode`, `--agent junie`, `--agent omp`,
 #    `--agent oh-my-pi`, `--client cursor`,
 #    `--client gemini-cli`, `--client grok`, `--client kiro-cli`,
 #    `--client cline`, `--client freebuff`, etc.
@@ -476,15 +479,17 @@ ai-memory hooks + MCP if they are missing (so capture and recall work without
 a separate `install-hooks`/`install-mcp` step to forget), it wires the right
 project scope by construction, and it adds cross-harness *session* continuity on
 top of shared memory. Everything is idempotent and one-time per harness and
-config home. If the server is unreachable, `run` warns and launches anyway
-with local capture spooling; run `ai-memory recover` after the server returns
-(see [Degraded offline launches](docs/managed-workstreams.md#degraded-offline-launches)).
-Pass `--require-server` to fail closed instead.
+config home. A name-based launch can continue offline with local capture
+spooling. Run `ai-memory recover` after the server returns. A launch using an
+explicit project ID or a cached checkout binding requires a reachable server.
+Pass `--require-server` to require one for name-based launches too. See
+[Degraded offline launches](docs/managed-workstreams.md#degraded-offline-launches).
 
 ```bash
 ai-memory run claude
 ai-memory run codex --yolo   # same workstream + local Claude history dossier
 ai-memory run gemini         # Gemini CLI managed workstream + read-only transcript import
+ai-memory run qwen           # Qwen Code managed workstream + read-only transcript import
 ai-memory run --profile work claude  # reusable config.toml env/account preset
 ai-memory continue           # resume the newest managed checkout
 # after a dead launcher left its lease behind (same operator only)
@@ -531,7 +536,7 @@ cap the matching results. Workstreams from other repositories or worktrees
 are left out unless you pass `--all`, which lists every linked checkout (the
 current one first); `continue` still resumes the newest linked checkout from
 anywhere. Listing reads Git identity only; it does not scan the working tree
-with `git status` before showing the picker. Full checkpoints are still captured
+before showing the picker. Full checkpoints are still captured
 when launching the selected workstream.
 
 Auto-wiring is on by default; opt out with `ai-memory run --no-autowire` or
@@ -552,8 +557,9 @@ This flake ships a NixOS module (`nixosModules.default`) with a
 (`nologin`, no linger) plus a hardened systemd sandbox
 (`ProtectSystem = "strict"`, empty capability sets,
 `MemoryDenyWriteExecute`, `RestrictAddressFamilies`, and the rest; see
-[`nix/systemd-sandbox.nix`](nix/systemd-sandbox.nix)). Packaged FHS units
-under `packaging/systemd/` keep their existing lighter hardening.
+[`nix/systemd-sandbox.nix`](nix/systemd-sandbox.nix)). The packaged FHS
+system unit under `packaging/systemd/` carries the same sandbox; the user
+unit keeps the lighter set because a user manager cannot drop capabilities.
 The flake exports packages for `x86_64-linux`, `aarch64-linux`, and
 `aarch64-darwin`. Intel macOS remains supported by the release tarball and
 Homebrew, but not by the pinned Nixpkgs revision.
@@ -648,7 +654,8 @@ readable wiki pages; the next session starts with a handoff.
 - Run `ai-memory bootstrap` once when adopting an existing project with
   months of history.
 - Start the server with `--enable-web` for a read-only browser view of
-  the wiki, a link graph at `/web/graph`, a root/operator managed-workstream
+  the wiki with [Mermaid diagrams](docs/features.md#mermaid-diagrams-in-wiki-pages),
+  a link graph at `/web/graph`, a root/operator managed-workstream
   overview at `/web/workstreams`,
   and a JSON API under `/api/v1`. On a server with a bearer token
   and no user accounts (every fresh install), the browser asks for a username
@@ -682,7 +689,7 @@ Search modes, entities, feedback, briefings, and the web API are covered in [`do
 ### Interface language
 
 Use `ai-memory --language pt-BR status` or set `AI_MEMORY_LANGUAGE=pt-BR`
-for Brazilian Portuguese. The web interface follows the browser's language
+for Brazilian Portuguese, and `es-AR` for Argentine Spanish. The web interface follows the browser's language
 and offers an independent language selector. See [interface languages](docs/localization.md)
 for configuration, translation boundaries and contributor instructions.
 
@@ -741,19 +748,28 @@ identity/SSO, and offline-install questions specifically, see
 [`DATA_HANDLING.md`](DATA_HANDLING.md), [`docs/sso.md`](docs/sso.md), and
 [`docs/airgapped-install.md`](docs/airgapped-install.md).
 
+### Code signing policy
+
+Releases are not code signed yet. The plan for Windows, who approves a signed
+release, and the privacy policy are in
+[`docs/code-signing-policy.md`](docs/code-signing-policy.md).
+
 ## LLM providers
 
 Optional. Everything works with zero LLM calls; adding a provider
 upgrades session summaries and enables semantic search. Anthropic,
 OpenAI (including OAuth), Codex CLI credential reuse, GitHub Copilot, Gemini
-(through AI Studio or Vertex AI), OpenCode (Go and Zen), the Cursor Agent CLI (`cursor`), and
+(through AI Studio or Vertex AI), Amazon Bedrock, OpenCode (Go and Zen), the Cursor Agent CLI (`cursor`), and
 any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, with optional rotating
 `llm_api_key_file`) are supported for consolidation; local in-process
 (`all-MiniLM-L6-v2` default, or checksum-pinned `multilingual-e5-small` or `bge-small-en-v1.5`),
 OpenAI, Voyage, Gemini, and keyless OpenAI-compatible endpoints for embeddings;
 and optional post-fusion reranking via zero-API local cross-encoder
-(`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, or the native OpenAI
-Decisions Choice backend (`reranker = "decisions-choice"`). Configuration lives
+(`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, the native OpenAI
+Decisions Choice backend (`reranker = "decisions-choice"`, optionally through an
+explicit gateway), Google's Gemini Decisions API (`reranker = "gemini-decisions"`,
+direct `gemini-decision-1` or an explicit gateway), or any Cohere-style `/rerank`
+endpoint (`reranker = "rerank-api"`). Configuration lives
 in [`docs/llm-providers.md`](docs/llm-providers.md).
 
 For optional synthesized query answers, operators can set
@@ -803,6 +819,7 @@ diagram, crate breakdown, schema notes, and invariants.
 | [`docs/auto-scope.md`](docs/auto-scope.md) | `[auto_scope]` modes for shared servers: the default `per_actor` isolation, session-aware `per_session` isolation, and the pre-v1.39 `single` slot. |
 | [`docs/macos.md`](docs/macos.md) | macOS install paths: menu bar app, native release tarball, source build, Docker wrapper, launchd, and current limitations. |
 | [`docs/windows.md`](docs/windows.md) | Windows install modes: full WSL2, native Windows with Docker Desktop, prebuilt native release zip, native source builds, and caveats. |
+| [`docs/code-signing-policy.md`](docs/code-signing-policy.md) | Code signing policy: current status (unsigned), roles, privacy policy, system changes and uninstall. |
 | [`docs/mcp-install.md`](docs/mcp-install.md) | Per-client MCP and lifecycle notes, handoff-injection limits, and community bridge guidance. |
 | [`docs/programmatic-memory.md`](docs/programmatic-memory.md) | Use ai-memory from any tool: MCP write/query/handoff calls, scope rules and incremental reads. |
 | [`docs/deploy.md`](docs/deploy.md) | Homelab deploy: bin/deploy, bearer-token auth, pointers to the TLS guide. |
@@ -816,7 +833,7 @@ diagram, crate breakdown, schema notes, and invariants.
 | [`docs/security.md`](docs/security.md) | The full security model. |
 | [`docs/support-matrix.md`](docs/support-matrix.md) | The full agent/platform matrix with notes. |
 | [`docs/use-cases.md`](docs/use-cases.md) | Scenario walkthroughs. |
-| [`DATA_HANDLING.md`](DATA_HANDLING.md) | **Data-flow reference for security/legal review.** What's stored, what's local-only, the two opt-in external paths, and how deletion/retention work. |
+| [`DATA_HANDLING.md`](DATA_HANDLING.md) | **Data-flow reference for security/legal review.** What's stored, what's local-only, the opt-in external paths, and how deletion/retention work. |
 | [`docs/sso.md`](docs/sso.md) | Enterprise identity: the OIDC device-auth flow, its scope, and how to front the server with an OIDC-aware gateway. |
 | [`docs/airgapped-install.md`](docs/airgapped-install.md) | Offline/air-gapped install: self-contained build, checksum-verified release binaries, and offline local embedding models. |
 | [`docs/upgrading-to-3.0.md`](docs/upgrading-to-3.0.md) | Upgrading a 2.x install to 3.0: what changed, the removed token commands and their replacements, upgrade steps, and rollback. |
@@ -830,6 +847,8 @@ diagram, crate breakdown, schema notes, and invariants.
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Operational summary: data flow, crate layout, cross-cutting invariants, schema. |
 | [`docs/design-decisions.md`](docs/design-decisions.md) | The full v1 spec. |
+| [`docs/development.md`](docs/development.md) | Contributor reference: stack, companion builds, platform setup, CI workflows, documentation map. |
+| [`docs/releasing.md`](docs/releasing.md) | Maintainer reference: branches, release gates and post-release steps, PR evaluation, competitor research. |
 | [`docs/managed-harness-contributions.md`](docs/managed-harness-contributions.md) | Protocol and acceptance bar for adding managed resume, transcript import, and startup context delivery to another harness. |
 | [`docs/companion-crates.md`](docs/companion-crates.md) | Optional companion projects: the [capture-privacy client](companions/ai-memory-client), [importer](companions/ai-memory-importer), [external lifecycle relay](companions/ai-memory-relay), [team-wiki sync](companions/ai-memory-wikisync), [macOS menu bar app](companions/ai-memory-macos), [TypeScript client SDK](companions/ai-memory-ts), and [desktop installer](companions/ai-memory-desktop) (unsigned preview). |
 | [`docs/external-lifecycle.md`](docs/external-lifecycle.md) | External lifecycle producers: per-execution native capture suppression, preserved handoffs, batch ingestion and stable retry identity. |

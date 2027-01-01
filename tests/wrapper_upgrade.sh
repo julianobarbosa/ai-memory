@@ -44,7 +44,7 @@ case "${1:-}" in
   inspect)
     case "${4:-}" in
       '{{.Id}}') printf 'running-container-id\n' ;;
-      '{{.Config.Image}}') printf 'akitaonrails/ai-memory:latest\n' ;;
+      '{{.Config.Image}}') printf '%s\n' "${AI_MEMORY_TEST_RUNNING_IMAGE:-akitaonrails/ai-memory:latest}" ;;
       *PortBindings*) printf '%s\n' '-p 127.0.0.1:49374:49374/tcp ' ;;
       *Mounts*)
         if printf '%s\n' "${4:-}" | grep -q 'if \.Mode'; then
@@ -116,6 +116,15 @@ fi
 
 run_upgrade_case prefixed 1 --config '/tmp/ai memory.toml'
 assert_contains "${TMP_ROOT}/prefixed/docker.log" "compose up -d"
+run_upgrade_case localized 1 --language=es_AR.UTF-8
+assert_contains "${TMP_ROOT}/localized/docker.log" "compose up -d"
+
+# A compose file that pins a release tag keeps the container on it after the
+# pull; the upgrade must say so rather than imply the server moved (#2931).
+assert_not_contains "${TMP_ROOT}/compose/output.log" "the compose file runs"
+AI_MEMORY_TEST_RUNNING_IMAGE="akitaonrails/ai-memory:3.7.5" run_upgrade_case pinned 1
+assert_contains "${TMP_ROOT}/pinned/docker.log" "compose up -d"
+assert_contains "${TMP_ROOT}/pinned/output.log" "the compose file runs akitaonrails/ai-memory:3.7.5, not the pulled docker.io/akitaonrails/ai-memory:latest"
 
 # ---- hook refresh credentials (#2762) -------------------------------------
 
@@ -182,7 +191,13 @@ assert_contains "${TMP_ROOT}/refresh-file-env-var/native.log" "token: <unset>"
 VOLUME_CASE="${TMP_ROOT}/refresh-volume"
 mkdir -p "${VOLUME_CASE}/home/.local/share/ai-memory/hooks/claude-code" \
   "${VOLUME_CASE}/home/.local/share/ai-memory/native-runner" "${VOLUME_CASE}/cache"
-printf '%b' "${TOKEN_FILE_CONFIG}" >"${VOLUME_CASE}/home/.local/share/ai-memory/config.toml"
+if [ "$(uname -s)" = Darwin ]; then
+  CONFIG_HOME="${VOLUME_CASE}/home/Library/Application Support/ai-memory"
+else
+  CONFIG_HOME="${VOLUME_CASE}/home/.local/share/ai-memory"
+fi
+mkdir -p "${CONFIG_HOME}"
+printf '%b' "${TOKEN_FILE_CONFIG}" >"${CONFIG_HOME}/config.toml"
 printf 'aim_volume_root\n' >"${VOLUME_CASE}/home/.local/share/ai-memory/native-runner/server-token"
 cp "${TMP_ROOT}/refresh-file/native-client" "${VOLUME_CASE}/native-client"
 : >"${VOLUME_CASE}/native.log"
@@ -326,6 +341,11 @@ else:
   run_version_check_case podman_amd64_outdated "podman" "x86_64" "${H_INDEX}\n${H_OLD}" "${H_OLD}" "" "${MULTI_ARCH_JSON}" 1
   run_version_check_case podman_arm64_matching "podman" "aarch64" "${H_INDEX}\n${H_ARM}" "${H_ARM}" "" "${MULTI_ARCH_JSON}" 0
   run_version_check_case podman_arm64_outdated "podman" "aarch64" "${H_INDEX}\n${H_OLD}" "${H_OLD}" "" "${MULTI_ARCH_JSON}" 1
+  # A short or overlong hex string must not trigger a spurious upgrade warning.
+  for digest in "${H_AMD%?}" "${H_AMD}a"; do
+    run_version_check_case "podman_invalid_${#digest}" "podman" "x86_64" "${H_OLD}" "${H_OLD}" "" \
+      "{\"digest\":\"${digest}\",\"platform\":{\"architecture\":\"amd64\"}}" 0
+  done
 
   # Docker cases: .Digest fails; .RepoDigests has manifest-list digest; buildx gets remote list digest
   run_version_check_case docker_amd64_matching "docker" "x86_64" "${H_INDEX}" "" "${H_INDEX}" "${MULTI_ARCH_JSON}" 0
@@ -442,11 +462,15 @@ assert_no_container "hook-drain"
 # helper container. Inspect each argument separately so paths with spaces and
 # harness arguments remain intact, and preserve the native child's exit code.
 for subcommand in run show continue resume workstreams rename-workstream install-hooks mcp-bridge hook hook-drain; do
-  for option in config data-dir; do
+  for option in config data-dir language; do
+    value='/tmp/ai memory'
+    if [ "${option}" = language ]; then
+      value='pt-BR'
+    fi
     for form in separate equals; do
-      prefix=("--${option}" '/tmp/ai memory')
+      prefix=("--${option}" "${value}")
       if [ "${form}" = equals ]; then
-        prefix=("--${option}=/tmp/ai memory")
+        prefix=("--${option}=${value}")
       fi
       args=("${prefix[@]}" "${subcommand}" '--' 'argument with spaces')
       : >"${HOOK_CASE_DIR}/native.log"
@@ -475,10 +499,14 @@ run_hook_case "${HOOK_NATIVE}" --config run search hook </dev/null
 [ ! -s "${HOOK_CASE_DIR}/native.log" ] || fail "a config value was intercepted as a host command"
 assert_contains "${HOOK_CASE_DIR}/docker.log" '--config run search hook'
 
+: >"${HOOK_CASE_DIR}/docker.log"
+AI_MEMORY_LANGUAGE=es-AR run_hook_case "${HOOK_NATIVE}" status </dev/null
+assert_contains "${HOOK_CASE_DIR}/docker.log" '-e AI_MEMORY_LANGUAGE'
+
 # Help, version and malformed arguments must reach the CLI without running
 # wrapper-only upgrade side effects, even when followed by that command name.
-for option in --help --version --not-an-option; do
-  for prefix in none config data-dir; do
+for option in --help --version --not-an-option --language=unknown; do
+  for prefix in none config data-dir language; do
     args=("${option}" upgrade)
     if [ "${prefix}" != none ]; then
       args=("--${prefix}" "${args[@]}")
@@ -492,7 +520,14 @@ for option in --help --version --not-an-option; do
   done
 done
 
-for option in config data-dir; do
+for option in --language=unknown --language=en; do
+  : >"${HOOK_CASE_DIR}/docker.log"
+  run_hook_case "${HOOK_NATIVE}" --language pt-BR "${option}" upgrade </dev/null
+  assert_not_contains "${HOOK_CASE_DIR}/docker.log" 'pull '
+  assert_contains "${HOOK_CASE_DIR}/docker.log" "--language pt-BR ${option} upgrade"
+done
+
+for option in config data-dir language; do
   for form in separate equals; do
     args=("--${option}" '' upgrade)
     if [ "${form}" = equals ]; then
@@ -719,7 +754,8 @@ cat >"${SELF_ROOT}/released" <<'RELEASED'
 printf 'released wrapper ran\n'
 exit 0
 RELEASED
-SELF_DIGEST="$(sha256sum "${SELF_ROOT}/released" | awk '{ print $1 }')"
+# The sidecar may use uppercase hex even though sha256sum prints lowercase.
+SELF_DIGEST="$(sha256sum "${SELF_ROOT}/released" | awk '{ print toupper($1) }')"
 cat >"${SELF_STUB}/curl" <<CURL
 #!/usr/bin/env bash
 set -euo pipefail

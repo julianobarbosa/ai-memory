@@ -159,7 +159,7 @@ pub fn extract_cwd(payload: &serde_json::Value) -> Option<String> {
 /// Fixture-backed canonical routing context shared by native marker routing and
 /// pre-spool capture. Only explicit agent payload shapes are accepted.
 pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option<String>) {
-    canonical_context_with_cursor(payload, false)
+    canonical_context_with_agent(payload, false, false)
 }
 
 /// [`canonical_context`] with knowledge of the declared harness.
@@ -167,17 +167,24 @@ pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option
 /// When `agent` is [`ai_memory_core::AgentKind::Cursor`] (or the payload carries
 /// a non-empty `cursor_version`), `workspace_roots[0]` takes precedence over
 /// top-level `cwd` so Cursor tool events stay anchored to the workspace root
-/// (#2546).
+/// (#2546). When `agent` is [`ai_memory_core::AgentKind::Junie`], `project_path`
+/// takes precedence over `cwd` because global `$JUNIE_HOME/config.json` hooks
+/// may report `$JUNIE_HOME` as `cwd`.
 pub fn canonical_context_for_agent(
     agent: ai_memory_core::AgentKind,
     payload: &serde_json::Value,
 ) -> (Option<String>, Option<String>) {
-    canonical_context_with_cursor(payload, agent == ai_memory_core::AgentKind::Cursor)
+    canonical_context_with_agent(
+        payload,
+        agent == ai_memory_core::AgentKind::Cursor,
+        agent == ai_memory_core::AgentKind::Junie,
+    )
 }
 
-fn canonical_context_with_cursor(
+fn canonical_context_with_agent(
     payload: &serde_json::Value,
     is_cursor_agent: bool,
+    is_junie_agent: bool,
 ) -> (Option<String>, Option<String>) {
     let direct = |keys: &[&str]| {
         keys.iter().find_map(|key| {
@@ -216,12 +223,25 @@ fn canonical_context_with_cursor(
     };
     let is_cursor = is_cursor_agent || direct(&["cursor_version"]).is_some();
     let cwd = if is_cursor {
-        first_array_path(&["workspace_roots"])
+        first_array_path(&["workspace_roots", "workspacePaths"])
             .or_else(|| direct(&["cwd", "current_dir", "working_dir", "directory"]))
-            .or_else(|| first_array_path(&["workspacePaths", "workspaceRoots"]))
+            .or_else(|| first_array_path(&["workspaceRoots"]))
+    } else if is_junie_agent {
+        direct(&[
+            "project_path",
+            "cwd",
+            "current_dir",
+            "working_dir",
+            "directory",
+        ])
     } else {
-        direct(&["cwd", "current_dir", "working_dir", "directory"])
-            .or_else(|| first_array_path(&["workspacePaths", "workspace_roots", "workspaceRoots"]))
+        // Antigravity's `cwd` is the agent's command directory, which a tool
+        // call on a file outside the repository moves; `workspacePaths` names
+        // the mounted workspaces (<https://antigravity.google/docs/hooks>), so
+        // it wins and `cwd` is the fallback (#2888).
+        first_array_path(&["workspacePaths"])
+            .or_else(|| direct(&["cwd", "current_dir", "working_dir", "directory"]))
+            .or_else(|| first_array_path(&["workspace_roots", "workspaceRoots"]))
     }
     .or_else(|| {
         [
@@ -529,6 +549,9 @@ pub(crate) struct RepositoryCoordinateEvidence {
 pub(crate) struct RepositoryCoordinateInspection {
     pub(crate) evidence: RepositoryCoordinateEvidence,
     pub(crate) repository: Option<ai_memory_core::repository_identity::RepositoryIdentity>,
+    /// The path-style name built from a git remote the server rejects: what
+    /// CLI commands before #3147 targeted, while capture used the folder name.
+    pub(crate) dropped_remote_name: Option<String>,
 }
 
 const MAX_SCOPE_HINT_BYTES: usize = 512;
@@ -628,13 +651,26 @@ pub(crate) fn inspect_repository_coordinate(
     } else {
         marker.fields.project.as_deref()
     };
-    let repository = marker.route_identity.clone().or_else(|| {
+    let candidate = marker.route_identity.clone().or_else(|| {
         repository_identity(
             identity_cwd,
             marker.fields.identity.as_deref(),
             declared_project,
         )
     });
+    // Report only an identity the server accepts: one it drops routes the
+    // capture by name, and `/admin/project-coordinate` refuses it outright.
+    let repository = candidate.as_ref().and_then(|identity| {
+        ai_memory_core::repository_identity::accept_wire_identity(
+            &identity.identity,
+            identity.source.as_str(),
+        )
+    });
+    // The name CLI commands before #3147 gave a remote the server drops.
+    let dropped_remote_name = candidate
+        .filter(|_| repository.is_none())
+        .as_ref()
+        .and_then(ai_memory_core::repository_identity::path_style_name);
     let identity_style = repository.as_ref().and_then(|identity| {
         (identity.source == ai_memory_core::repository_identity::IdentitySource::GitRemote)
             .then(|| forwarded_identity_style(marker.fields.identity_style.as_deref()).to_owned())
@@ -676,6 +712,7 @@ pub(crate) fn inspect_repository_coordinate(
             },
         },
         repository,
+        dropped_remote_name,
     }
 }
 
@@ -844,10 +881,11 @@ fn build_marker_query_suffix(
     let marker = selection.as_ref().map(|selection| selection.path.clone());
     let scope = hook_scope_from_selection(cwd, default_strategy, selection);
     let (mut drop_subagent, mut default_global) = (None, None);
-    let (mut briefing, mut briefing_budget) = (None, None);
+    let (mut briefing, mut briefing_budget, mut briefing_extra) = (None, None, None);
     let (mut profile_contribute, mut profile_consume) = (None, None);
     let mut default_result_limit = None;
     let mut min_relevance = None;
+    let mut extra_scopes = None;
     let mut handoff_delivery = None;
     let mut recovery_delivery = None;
     // `[workstream]` hook-driven attach opt-in (#2113). Off unless the nearest
@@ -870,6 +908,9 @@ fn build_marker_query_suffix(
         if let Some(key) = briefing_key {
             briefing = parse_toml_flag(&marker, key.marker_key());
             briefing_budget = parse_toml_flag(&marker, "max_chars");
+            // `[briefing] include_extra_scopes = true` adds the shared
+            // projects' pinned and `_rules/` pages to the brief (#2696).
+            briefing_extra = parse_toml_flag(&marker, "include_extra_scopes");
         }
         // `[profile] contribute` / `consume` (quoted or bare), always sent
         // explicitly once a marker resolved: a falsy value sends `0`, anything
@@ -888,6 +929,11 @@ fn build_marker_query_suffix(
         // semantics as the limit: an absent key sends empty, clearing the stored
         // floor. The server validates the `0.0..=1.0` range.
         min_relevance = Some(parse_toml_flag(&marker, "min_relevance").unwrap_or_default());
+        // `[recall] extra_scopes = "ws/proj, ws/proj"` — shared projects a
+        // single-project `memory_query` also searches (#2696). Same
+        // resolved-marker semantics: an absent key sends empty, clearing the
+        // stored list. The server parses, caps and authorizes every entry.
+        extra_scopes = Some(parse_toml_flag(&marker, "extra_scopes").unwrap_or_default());
         handoff_delivery = delivery_flag_value(crate::marker::parse_toml_flag_outside_section(
             &marker,
             "recovery",
@@ -970,6 +1016,9 @@ fn build_marker_query_suffix(
     if let Some(val) = min_relevance {
         qs.push_str(&format!("&min_relevance={}", url_encode(&val)));
     }
+    if let Some(val) = extra_scopes {
+        qs.push_str(&format!("&extra_scopes={}", url_encode(&val)));
+    }
     if delivery_forwarding == DeliveryForwarding::Forward {
         if let Some(value) = handoff_delivery {
             qs.push_str(&format!("&handoff={value}"));
@@ -990,6 +1039,9 @@ fn build_marker_query_suffix(
     }
     if let Some(val) = briefing_budget.filter(|v| !v.is_empty()) {
         qs.push_str(&format!("&briefing_budget={}", url_encode(&val)));
+    }
+    if let Some(val) = briefing_extra.filter(|v| !v.is_empty()) {
+        qs.push_str(&format!("&briefing_extra_scopes={}", url_encode(&val)));
     }
     // Hook-driven workstream attach (#2113): only sent when the marker opted in,
     // so a repository without `[workstream] attach_direct_launches` sends nothing
@@ -1454,8 +1506,17 @@ pub(crate) async fn post_attach_poll(
         .ok()
 }
 
+/// Backoff before retrying a transient workstream finish refusal once.
+const WORKSTREAM_FINISH_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
 /// Best-effort `POST /workstream/runs/{id}/finish` batch upload for a
 /// hook-attached session's `Stop` or `SessionEnd` sync (#2113).
+///
+/// A transient refusal (429 backpressure, 408, 5xx, or a post-connect timeout)
+/// is retried once after a short backoff: dropping the batch mid-catch-up
+/// otherwise truncates the import until the next hook (#2890). Replay is safe
+/// because `finish_workstream_run` skips already-stored `event_id`s. Connect
+/// failures and permanent 4xx refusals are not retried.
 pub(crate) async fn post_workstream_finish(
     client: &reqwest::Client,
     url: &str,
@@ -1463,17 +1524,57 @@ pub(crate) async fn post_workstream_finish(
     timeout: Duration,
     request: &ai_memory_core::FinishManagedRunRequest,
 ) -> bool {
-    let mut req = client
-        .post(url)
-        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
-        .timeout(timeout)
-        .json(request);
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
+    let mut attempt = 0_u8;
+    loop {
+        let mut req = client
+            .post(url)
+            .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
+            .timeout(timeout)
+            .json(request);
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let result = req.send().await;
+        let success = result.as_ref().is_ok_and(|resp| resp.status().is_success());
+        if success {
+            return true;
+        }
+        let retryable = match &result {
+            Ok(resp) => {
+                let status = resp.status();
+                status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || status.is_server_error()
+            }
+            Err(err) => err.is_timeout() && !err.is_connect(),
+        };
+        let will_retry = retryable && attempt == 0;
+        if will_retry {
+            attempt = 1;
+            tokio::time::sleep(WORKSTREAM_FINISH_RETRY_BACKOFF).await;
+            continue;
+        }
+        // A short catch-up in CI otherwise shows only the event count (#2890).
+        // Keep URLs, session IDs and transcript contents out of test output.
+        #[cfg(test)]
+        {
+            let reason = match &result {
+                Ok(resp) => format!("HTTP {}", resp.status()),
+                Err(err) => format!(
+                    "transport error (timeout={}, connect={})",
+                    err.is_timeout(),
+                    err.is_connect()
+                ),
+            };
+            eprintln!(
+                "workstream finish failed: {reason}; events={}, has_cursor={}, complete={}",
+                request.events.len(),
+                request.source_cursor.is_some(),
+                request.complete
+            );
+        }
+        return false;
     }
-    req.send()
-        .await
-        .is_ok_and(|resp| resp.status().is_success())
 }
 
 #[cfg(test)]
@@ -1537,6 +1638,81 @@ mod tests {
             let _ = stream.write_all(response.as_bytes()).await;
         });
         format!("http://{addr}/handoff")
+    }
+
+    /// Answer one connection per scripted status, in order, and count the
+    /// requests that arrived. Connections past the script are not accepted.
+    async fn serve_statuses(
+        statuses: &'static [&'static str],
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        tokio::spawn(async move {
+            let mut next = 0;
+            while let Some(status) = statuses.get(next) {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0_u8; 4096];
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                // Another local process may probe any fresh loopback port. Only
+                // a request starting `POST /workstream/` spends a scripted
+                // status and is counted; anything else, an empty read
+                // included, is dropped.
+                if !buf[..read].starts_with(b"POST /workstream/") {
+                    continue;
+                }
+                next += 1;
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/workstream/runs/x/finish"), seen)
+    }
+
+    /// #2890: a transient refusal is retried once and only once; a permanent
+    /// 4xx is never retried. Controls: success needs no retry, and a refusal
+    /// that persists still fails after the single replay.
+    #[tokio::test]
+    async fn workstream_finish_retries_one_transient_refusal_only() {
+        let request = ai_memory_core::FinishManagedRunRequest {
+            native_session_id: None,
+            source_cursor: None,
+            events: Vec::new(),
+            complete: false,
+            checkpoint: ai_memory_core::WorkstreamCheckpoint::default(),
+            losses: Vec::new(),
+            exit_code: None,
+        };
+        let client = reqwest::Client::new();
+        let timeout = Duration::from_secs(5);
+        let cases: [(&'static [&'static str], bool, usize); 7] = [
+            (&["200 OK"], true, 1),
+            (&["429 Too Many Requests", "200 OK"], true, 2),
+            (&["503 Service Unavailable", "200 OK"], true, 2),
+            (&["408 Request Timeout", "200 OK"], true, 2),
+            (
+                &["429 Too Many Requests", "429 Too Many Requests", "200 OK"],
+                false,
+                2,
+            ),
+            (&["400 Bad Request", "200 OK"], false, 1),
+            (&["409 Conflict", "200 OK"], false, 1),
+        ];
+        for (statuses, delivered, requests) in cases {
+            let (url, seen) = serve_statuses(statuses).await;
+            let ok = post_workstream_finish(&client, &url, None, timeout, &request).await;
+            assert_eq!(ok, delivered, "{statuses:?}");
+            assert_eq!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                requests,
+                "{statuses:?}"
+            );
+        }
     }
 
     /// Accept one connection and never answer it, holding the stream open so
@@ -2076,6 +2252,44 @@ mod tests {
             canonical_context(&generated),
             (Some("/generated".into()), Some("nested".into()))
         );
+    }
+
+    /// Antigravity's `cwd` is the agent's command directory, which a tool call
+    /// on a file outside the repository moves; `workspacePaths[0]` must win so
+    /// the event stays in the repository's project (#2888). Both the
+    /// payload-only and the declared-agent entry points route the same way.
+    #[test]
+    fn canonical_context_prefers_antigravity_workspace_paths_over_tool_cwd() {
+        let outside = serde_json::json!({
+            "conversationId": "conv",
+            "cwd": "/home/u/.gemini/antigravity-cli/brain/conv/.system_generated/steps/102",
+            "workspacePaths": ["/workspace/project"],
+            "toolCall": {"name": "read_file", "args": {"Path": "/home/u/schemas/a.json"}}
+        });
+        assert_eq!(
+            canonical_context(&outside),
+            (Some("/workspace/project".into()), Some("conv".into()))
+        );
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::AntigravityCli, &outside).0,
+            Some("/workspace/project".into())
+        );
+        for paths in [
+            serde_json::json!([]),
+            serde_json::json!([""]),
+            serde_json::json!([7]),
+        ] {
+            let fallback = serde_json::json!({
+                "conversationId": "conv",
+                "cwd": "/workspace/project",
+                "workspacePaths": paths
+            });
+            assert_eq!(
+                canonical_context(&fallback).0,
+                Some("/workspace/project".into()),
+                "{paths}"
+            );
+        }
     }
 
     /// Cursor routes the workspace directory through `workspace_roots`:
@@ -2648,6 +2862,48 @@ drop_subagent_captures = "true"
         assert!(!none.contains("default_result_limit"), "{none}");
     }
 
+    /// `[recall] extra_scopes` is forwarded as written for the server to parse
+    /// and authorize, a resolved marker without it sends it empty (clearing the
+    /// stored list), no marker sends nothing, and the key makes a marker a
+    /// settings boundary. `[briefing] include_extra_scopes` rides with the
+    /// brief opt-in (#2696).
+    #[test]
+    fn marker_query_suffix_forwards_recall_extra_scopes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "workspace = \"outer\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "[recall]\nextra_scopes = \"default/org-context, acme/shared\" # org\n\
+             [briefing]\ninject_on_session_start = true\ninclude_extra_scopes = true\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(
+            qs.contains("&extra_scopes=default%2Forg-context%2C%20acme%2Fshared"),
+            "{qs}"
+        );
+        assert!(qs.contains("&briefing_extra_scopes=true"), "{qs}");
+        assert!(
+            !qs.contains("workspace=outer"),
+            "a [recall] extra_scopes marker is a settings boundary: {qs}"
+        );
+        let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert!(
+            outer.contains("&extra_scopes=&") || outer.ends_with("&extra_scopes="),
+            "{outer}"
+        );
+        assert!(!outer.contains("briefing_extra_scopes"), "{outer}");
+        let bare = tempfile::TempDir::new().unwrap();
+        let none = marker_query_suffix(bare.path().to_str().unwrap(), None);
+        assert!(!none.contains("extra_scopes"), "{none}");
+    }
+
     /// `[retrieval] min_relevance` is forwarded as written for the server to
     /// validate; a resolved marker without the key sends it empty (clearing the
     /// stored floor), and no marker forwards nothing (#2038).
@@ -2750,7 +3006,7 @@ drop_subagent_captures = "true"
         .unwrap();
         let marker = inner.join(".ai-memory.toml");
         let unchanged = format!(
-            "&cwd={}&profile_contribute=1&profile_consume=1&default_result_limit=&min_relevance=",
+            "&cwd={}&profile_contribute=1&profile_consume=1&default_result_limit=&min_relevance=&extra_scopes=",
             url_encode(inner.to_str().unwrap())
         );
 
@@ -3500,5 +3756,38 @@ drop_subagent_captures = "true"
         let terse = read_capture_config(&marker).expect("valid marker parses");
         let verbose = read_capture_config_verbose(&marker).expect("valid marker parses");
         assert_eq!(terse.ignore_paths, verbose.ignore_paths);
+    }
+
+    #[test]
+    fn canonical_context_for_junie_prefers_project_path_without_affecting_other_agents() {
+        let payload = serde_json::json!({
+            "session_id": "session-261216-100126-135z",
+            "cwd": "/Users/alice/.junie",
+            "project_path": "/Users/alice/Projetos/ai-memory"
+        });
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::Junie, &payload)
+                .0
+                .as_deref(),
+            Some("/Users/alice/Projetos/ai-memory")
+        );
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::ClaudeCode, &payload)
+                .0
+                .as_deref(),
+            Some("/Users/alice/.junie")
+        );
+        // Fallback to `cwd` when `project_path` is absent or blank.
+        let fallback = serde_json::json!({
+            "session_id": "session-261216-100126-135z",
+            "cwd": "/Users/alice/Projetos/ai-memory",
+            "project_path": "   "
+        });
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::Junie, &fallback)
+                .0
+                .as_deref(),
+            Some("/Users/alice/Projetos/ai-memory")
+        );
     }
 }

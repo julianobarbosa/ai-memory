@@ -2,11 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ai_memory_core::{
-    ActorContext, AutoImproveProposalId, NewPage, PageId, PagePath, ProjectId, Sanitizer,
-    SessionId, Tier, UserId, WorkspaceId,
+    ActorContext, AutoImproveProposalId, MessageEdit, NewPage, PageId, PagePath, ProjectId,
+    Sanitized, Sanitizer, SessionId, Tier, UserId, WorkspaceId,
 };
 use ai_memory_llm::Embedder;
 use ai_memory_store::{
@@ -24,7 +25,7 @@ use crate::confinement::{
 use crate::error::{WikiError, WikiResult};
 use crate::git::{Checkpoint, GitAdapter};
 use crate::markdown::{Markdown, derive_title, emit, parse};
-use crate::watcher::is_pending_path;
+use crate::watcher::{is_manifest_filename, is_pending_path};
 
 /// Store deletion and best-effort file cleanup from [`Wiki::purge_session`].
 #[derive(Debug, Clone)]
@@ -55,6 +56,32 @@ pub struct MergeProjectFile {
     /// Fully emitted Markdown for a same-path collision. `None` means the
     /// source file is installed unchanged at the target path.
     pub merged_markdown: Option<String>,
+}
+
+/// True when `path` is the project's scope manifest file on some supported
+/// filesystem. `Wiki::read_scope_meta` opens `<project root>/_meta.md`, and
+/// APFS and NTFS resolve `_META.md` or `_Meta.md` to that same file, so the
+/// rule folds case the way those filesystems do, on every platform (#462).
+pub(crate) fn aliases_scope_manifest(path: &PagePath) -> bool {
+    !path.as_str().contains('/') && ai_memory_core::portable_page_key(path.as_str()) == "_meta.md"
+}
+
+fn manifest_path_error(path: &PagePath) -> WikiError {
+    ai_memory_core::MemoryError::InvalidPagePath(format!(
+        "page path {:?}: `_meta.md` is the scope manifest, not a wiki page",
+        path.as_str()
+    ))
+    .into()
+}
+
+/// Refuse a page write that would replace the scope manifest, or land in a
+/// file named `_meta.md` that the watcher and `reindex_all` never index
+/// (#2882).
+fn refuse_scope_manifest(path: &PagePath) -> WikiResult<()> {
+    if is_manifest_filename(path) {
+        return Err(manifest_path_error(path));
+    }
+    Ok(())
 }
 
 fn copy_tree(git: &GitAdapter, source: &Path, target: &Path) -> WikiResult<()> {
@@ -232,6 +259,17 @@ pub struct MoveSessionOutcome {
     pub file: SessionPageFile,
 }
 
+/// Raises its flag when dropped. A blocking worker that outlives a
+/// cancelled request checks it to release the locks it holds early.
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Wiki filesystem handle.
 ///
 /// Owns the path of the wiki root (`<data_dir>/wiki/`) and a cloneable
@@ -297,6 +335,10 @@ pub struct Wiki {
     /// tombstones a page whose file vanished — deletions still require
     /// `ai-memory delete-page`, unchanged from before this feature existed.
     reconcile_tombstones_deleted_pages: bool,
+    /// Set only on the handle that copies stored pages into another project
+    /// (`move-project` merge): their paths are already stored, so the
+    /// credential-path refusal for new pages would only strand the source.
+    copies_stored_paths: bool,
 }
 
 /// Key uniquely identifying a page for per-path write serialization.
@@ -313,6 +355,9 @@ impl Wiki {
         let root = data_dir.join("wiki");
         crate::confinement::initialize_root(&root)?;
         let git = GitAdapter::open_or_init(&root)?;
+        // The store re-derives a page's links with this when a page that
+        // one of its bare Markdown links depends on appears or disappears.
+        writer.install_link_extractor(crate::markdown::extract_all_links);
         Ok(Self {
             root,
             writer,
@@ -327,6 +372,7 @@ impl Wiki {
             reindex_read_barrier: None,
             manifested_scopes: Arc::new(Mutex::new(HashSet::new())),
             reconcile_tombstones_deleted_pages: false,
+            copies_stored_paths: false,
         })
     }
 
@@ -359,6 +405,21 @@ impl Wiki {
     pub fn with_store_reader(mut self, reader: ReaderPool) -> Self {
         self.store_reader = Some(reader);
         self
+    }
+
+    /// This wiki with its store writes re-checked against `caller`'s project
+    /// access as each one runs; see [`WriterHandle::for_caller`]. Shares every
+    /// lock and cache with `self`, so it is cheap to make per request.
+    #[must_use]
+    pub fn for_caller(
+        &self,
+        caller: ai_memory_store::ScopeCaller,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> Self {
+        Self {
+            writer: self.writer.for_caller(caller, checks),
+            ..self.clone()
+        }
     }
 
     /// Opt into the watcher reconcile pass's tombstone-on-missing-file safety
@@ -421,14 +482,18 @@ impl Wiki {
                 Vec::new(),
             )
             .await?;
-        let (to_agent, from_ws, from_proj) = (
+        let (to_agent, to_session, from_ws, from_proj) = (
             message.to_agent,
+            message.to_session,
             message.from_workspace_id,
             message.from_project_id,
         );
-        let id = self.writer.insert_message(message).await?;
+        let id = self
+            .writer
+            .insert_message(Sanitized::new(message, &self.sanitizer))
+            .await?;
         if let Some(mut ctx) = admission {
-            self.describe_queued_message(&mut ctx, id, to_agent, from_ws, from_proj)
+            self.describe_queued_message(&mut ctx, id, to_agent, to_session, from_ws, from_proj)
                 .await;
             self.notify_operation_observers(&ctx);
         }
@@ -492,7 +557,15 @@ impl Wiki {
             .await?;
         let saved = self
             .writer
-            .finish_message_edit(to_workspace_id, to_project_id, id, Some((subject, body)))
+            .finish_message_edit(
+                to_workspace_id,
+                to_project_id,
+                id,
+                Some(Sanitized::new(
+                    MessageEdit { subject, body },
+                    &self.sanitizer,
+                )),
+            )
             .await?;
         if saved && let Some(mut ctx) = admission {
             ctx.message_id = Some(id.to_string());
@@ -507,6 +580,7 @@ impl Wiki {
                     &mut ctx,
                     id,
                     message.to_agent,
+                    message.to_session,
                     message.origin.from_workspace_id,
                     message.origin.from_project_id,
                 )
@@ -518,7 +592,7 @@ impl Wiki {
     }
 
     /// Tell `message_send` observers which message was queued: its id, the
-    /// harness it is addressed to and the sender's names. Never its text, which
+    /// harness and session it is addressed to and the sender's names. Never its text, which
     /// reaches an agent only through a deliberate pop. Every path that queues a
     /// message calls this between the commit and
     /// [`Self::notify_operation_observers`], so a bot woken by the webhook gets
@@ -528,11 +602,13 @@ impl Wiki {
         ctx: &mut AdmissionContext,
         id: ai_memory_core::MessageId,
         to_agent: Option<ai_memory_core::AgentKind>,
+        to_session: Option<ai_memory_core::SessionId>,
         from_workspace_id: WorkspaceId,
         from_project_id: ProjectId,
     ) {
         ctx.message_id = Some(id.to_string());
         ctx.to_agent = to_agent;
+        ctx.to_session = to_session;
         if let Some(reader) = &self.store_reader {
             if let Ok(Some(name)) = reader.workspace_name_by_id(from_workspace_id).await {
                 ctx.from_workspace = Some(name);
@@ -575,6 +651,16 @@ impl Wiki {
     #[must_use]
     pub fn without_embedder(mut self) -> Self {
         self.embedder = None;
+        self
+    }
+
+    /// Return a handle for copying pages that are already stored to another
+    /// project. A new page path that carries a credential is refused on every
+    /// other handle; here the path comes from an existing row, so refusing it
+    /// would only leave the source project impossible to merge.
+    #[must_use]
+    pub fn for_stored_page_copy(mut self) -> Self {
+        self.copies_stored_paths = true;
         self
     }
 
@@ -636,7 +722,7 @@ impl Wiki {
     /// # Errors
     /// Propagates snapshot, confinement, archive, I/O and reader-pool failures.
     pub async fn snapshot_archive(&self, reader: &ReaderPool) -> WikiResult<std::fs::File> {
-        self.snapshot_archive_with(reader, || {}).await
+        self.snapshot_archive_with(reader, |_| {}).await
     }
 
     async fn snapshot_archive_with<F>(
@@ -645,10 +731,14 @@ impl Wiki {
         after_database: F,
     ) -> WikiResult<std::fs::File>
     where
-        F: FnOnce() + Send + 'static,
+        F: FnOnce(&AtomicBool) + Send + 'static,
     {
         let guard = self.mutation_lock.clone().write_owned().await;
         let wiki = self.clone();
+        // Dropping this future (the client went away) tells the worker to
+        // stop at its next checkpoint instead of finishing the copy (#2900).
+        let cancel = CancelOnDrop::default();
+        let cancelled = Arc::clone(&cancel.0);
         reader
             .with_conn(move |conn| {
                 // The blocking task owns both guards, including after cancellation.
@@ -658,9 +748,15 @@ impl Wiki {
                     wiki.inspect_wiki_tree()?;
                     let staging = tempfile::tempdir()?;
                     let database = staging.path().join("memory.sqlite");
-                    conn.backup(c"main", &database, None::<fn(_)>)
-                        .map_err(ai_memory_store::StoreError::from)?;
-                    after_database();
+                    ReaderPool::snapshot_connection_to(conn, &database, &cancelled)?;
+                    after_database(&cancelled);
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "backup cancelled before staging the wiki",
+                        )
+                        .into());
+                    }
                     let mut file = tempfile::tempfile()?;
                     let mut archive = tar::Builder::new(&mut file);
                     archive.mode(tar::HeaderMode::Deterministic);
@@ -934,6 +1030,14 @@ impl Wiki {
         pages: Vec<MergeProjectFile>,
         admission_ctx: Option<AdmissionContext>,
     ) -> WikiResult<ai_memory_store::MergeProjectSummary> {
+        // A source row at the manifest path (written before #2882) would be
+        // copied over the target project's manifest.
+        if let Some(page) = pages
+            .iter()
+            .find(|page| aliases_scope_manifest(&page.store.path))
+        {
+            return Err(manifest_path_error(&page.store.path));
+        }
         let _guard = self.mutation_lock.write().await;
         self.inspect_project_tree(workspace_id, source_project)?;
         self.inspect_project_tree(workspace_id, target_project)?;
@@ -1464,6 +1568,20 @@ impl Wiki {
             .join(path.as_str())
     }
 
+    /// Whether the page at `path` exists on disk in the given project. The
+    /// link index and the web renderer consult this to resolve a bare
+    /// Markdown link on a nested page (`resolve_markdown_link_path`).
+    #[must_use]
+    pub fn page_file_exists(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+    ) -> bool {
+        self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)
+            .is_ok_and(|abs| abs.is_file())
+    }
+
     /// Read the page at `path` from disk for the given project.
     ///
     /// # Errors
@@ -1544,7 +1662,12 @@ impl Wiki {
             tier: metadata.tier,
             frontmatter_json: frontmatter,
             pinned: metadata.pinned,
-            links: crate::markdown::extract_all_links(&markdown.frontmatter, &markdown.body, path),
+            links: crate::markdown::extract_all_links(
+                &markdown.frontmatter,
+                &markdown.body,
+                path,
+                &|link| self.page_file_exists(workspace_id, target_project, link),
+            ),
             author_id: None,
             expires_at: metadata.expires_at,
             entities: metadata.entities,
@@ -1678,6 +1801,56 @@ impl Wiki {
         crate::confinement::inspect_tree_if_present(&root)
     }
 
+    /// Refuse to create a page whose path carries a credential
+    /// ([`Sanitizer::path_carries_credential`]). A path cannot be redacted the
+    /// way a body can, and it reaches rows, file names and git.
+    ///
+    /// A page already on disk stays writable, so a path stored before a rule
+    /// existed (or a false positive) does not freeze it. The error never
+    /// repeats the path; a batch names the refused entry by its index.
+    fn refuse_credential_path(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+        batch_entry: Option<usize>,
+    ) -> WikiResult<()> {
+        if self.copies_stored_paths
+            || !self.sanitizer.path_carries_credential(path.as_str())
+            || self.abs_path(workspace_id, project_id, path).is_file()
+        {
+            return Ok(());
+        }
+        let message = match batch_entry {
+            Some(index) => {
+                format!("batch entry {index}: the path contains a credential; choose another path")
+            }
+            None => "the path contains a credential; choose another path".into(),
+        };
+        Err(ai_memory_core::MemoryError::InvalidPagePath(message).into())
+    }
+
+    /// Scrub the path a page-path validation error repeats. A path the
+    /// credential refusal let through (a page already stored there) can still
+    /// fail portability, the manifest check or confinement, and the error
+    /// reaches clients and logs. Only a path that carries a credential is
+    /// scrubbed, so an ordinary name (`sk-learn-…`) stays readable.
+    fn scrub_path_error(&self, path: &PagePath, error: WikiError) -> WikiError {
+        if !self.sanitizer.path_carries_credential(path.as_str()) {
+            return error;
+        }
+        match error {
+            WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(message)) => {
+                ai_memory_core::MemoryError::InvalidPagePath(self.sanitizer.scrub(&message)).into()
+            }
+            WikiError::Confinement { path, reason } => WikiError::Confinement {
+                path: PathBuf::from(self.sanitizer.scrub(&path.to_string_lossy())),
+                reason,
+            },
+            other => other,
+        }
+    }
+
     fn confined_page_path(
         &self,
         workspace_id: WorkspaceId,
@@ -1793,6 +1966,14 @@ impl Wiki {
         keep_own_generated_at: bool,
         restore_trust: RestoreTrust,
     ) -> WikiResult<PageId> {
+        refuse_scope_manifest(&path)?;
+        // Defence-in-depth: checkpoint blobs capture external edits too
+        // (`commit_all` walks the working tree), so a hand-edited file that
+        // carried a secret would otherwise be restored verbatim into the row,
+        // FTS and embeddings. Every sibling write path scrubs at this
+        // boundary; restore is a write path.
+        md.body = self.sanitizer.scrub(&md.body);
+        scrub_frontmatter_strings(&mut md.frontmatter, &self.sanitizer);
         let (id, body, abstract_text) = {
             let _guard = self.mutation_lock.read().await;
             // Restore shares the writer/reindex lock, including the disk read
@@ -1822,7 +2003,10 @@ impl Wiki {
             );
             let raw = emit(&md)?;
             let title = derive_title(&md.frontmatter, &md.body, &path);
-            let links = crate::markdown::extract_all_links(&md.frontmatter, &md.body, &path);
+            let links =
+                crate::markdown::extract_all_links(&md.frontmatter, &md.body, &path, &|link| {
+                    self.page_file_exists(workspace_id, project_id, link)
+                });
             let meta = derive_index_metadata(&path, &md.frontmatter)?;
             let body = md.body.clone();
             let abstract_text = frontmatter_abstract(&md.frontmatter).map(str::to_owned);
@@ -2152,6 +2336,14 @@ impl Wiki {
         removal: PageStoreRemoval,
     ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
+        // A `_meta.md` row is one an older release wrote before #2882; the
+        // watcher never indexes that file, so the row is all there is to
+        // remove and the file stays the manifest. A case variant may be the
+        // manifest itself on APFS or NTFS, so it is refused instead.
+        let keep_file = path.as_str() == "_meta.md";
+        if !keep_file && aliases_scope_manifest(path) {
+            return Err(manifest_path_error(path));
+        }
         let mut resolved_ctx = None;
         if let Some(chain) = &self.admission_chain {
             let mut ctx = admission_ctx.unwrap_or_default();
@@ -2162,10 +2354,14 @@ impl Wiki {
             resolved_ctx = Some(ctx);
         }
         let abs = self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
-        let quarantined = match quarantine_file(&self.git, &abs) {
-            Ok(path) => path,
-            Err(WikiError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+        let quarantined = if keep_file {
+            None
+        } else {
+            match quarantine_file(&self.git, &abs) {
+                Ok(path) => path,
+                Err(WikiError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
         };
 
         let delete_result = match removal {
@@ -2258,7 +2454,9 @@ impl Wiki {
             .latest_page_id_by_ids(workspace_id, project_id, path.as_str().to_string())
             .await?;
         let abs = self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
-        if current_latest.is_none() && abs.try_exists()? {
+        // The manifest is not a page: indexing it here would turn a legacy
+        // `_meta.md` tombstone (#2882) into a page row holding the manifest.
+        if current_latest.is_none() && !aliases_scope_manifest(path) && abs.try_exists()? {
             // Deliberately drops any `PendingEmbed`: this whole function runs
             // under the exclusive write lock (`_guard` above, held until
             // return), and embedding must never happen while that lock is
@@ -2910,8 +3108,12 @@ impl Wiki {
             .ok_or_else(|| ai_memory_wiki_error("auto-improve proposal not found in scope"))?;
 
         let path = detail.summary.target_path.clone();
-        path.ensure_portable()?;
-        self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
+        self.refuse_credential_path(workspace_id, project_id, &path, None)?;
+        path.ensure_portable()
+            .map_err(|e| self.scrub_path_error(&path, e.into()))?;
+        refuse_scope_manifest(&path).map_err(|e| self.scrub_path_error(&path, e))?;
+        self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)
+            .map_err(|e| self.scrub_path_error(&path, e))?;
         let mut frontmatter = serde_json::json!({
             "kind": detail.summary.kind,
             "title": detail.summary.title,
@@ -2922,6 +3124,7 @@ impl Wiki {
         let body = self.sanitizer.scrub(&detail.body_markdown);
         let mut markdown = Markdown { frontmatter, body };
         let mut resolved_ctx = None;
+        let frontmatter_before = markdown.frontmatter.clone();
         if let Some(chain) = &self.admission_chain {
             let mut ctx = admission_ctx.unwrap_or_default();
             ctx.actor = actor.clone();
@@ -2948,6 +3151,9 @@ impl Wiki {
                 }
             }
         }
+        if resolved_ctx.is_some() {
+            conform_admission_mutation(&mut markdown, &actor, &frontmatter_before);
+        }
         markdown.body = self.sanitizer.scrub(&markdown.body);
         scrub_frontmatter_strings(&mut markdown.frontmatter, &self.sanitizer);
         // Approved pages must land conformant like every other write —
@@ -2962,8 +3168,12 @@ impl Wiki {
             &mut markdown,
         );
         let title = self.sanitizer.scrub(&detail.summary.title);
-        let links =
-            crate::markdown::extract_all_links(&markdown.frontmatter, &markdown.body, &path);
+        let links = crate::markdown::extract_all_links(
+            &markdown.frontmatter,
+            &markdown.body,
+            &path,
+            &|link| self.page_file_exists(workspace_id, project_id, link),
+        );
         let expires_at = parse_expires_at(&path, &markdown.frontmatter)?;
         let entities = parse_entities(&path, &markdown.frontmatter)?;
         let emitted = emit(&markdown)?;
@@ -3136,8 +3346,12 @@ impl Wiki {
             let raw = std::fs::read_to_string(&abs)?;
             let md = parse(&raw)?;
             let title = derive_title(&md.frontmatter, &md.body, &path_for_read);
-            let links =
-                crate::markdown::extract_all_links(&md.frontmatter, &md.body, &path_for_read);
+            let links = crate::markdown::extract_all_links(
+                &md.frontmatter,
+                &md.body,
+                &path_for_read,
+                &|link| wiki.page_file_exists(workspace_id, project_id, link),
+            );
             // Markdown is the source of truth: preserve explicit tier/pinned
             // metadata on reindex instead of forcing every page back to semantic.
             let meta = derive_index_metadata(&path_for_read, &md.frontmatter)?;
@@ -3699,6 +3913,34 @@ impl Wiki {
         Ok(written)
     }
 
+    /// Pages the stored-link repair re-derives per writer transaction.
+    const LINK_REPAIR_BATCH: usize = 256;
+
+    /// Bring the stored link rows of every page, in every workspace and
+    /// project, up to [`crate::LINK_SCANNER_VERSION`] once (#3041): a page
+    /// indexed by an older scanner keeps the rows that scanner recorded
+    /// until its body changes, since an unchanged write is not re-indexed.
+    /// See [`ai_memory_store::WriterHandle::repair_link_index`] for the
+    /// batching, the recorded version and how an interrupted pass resumes.
+    /// Only link rows change; files, page rows and git history do not.
+    /// `cancelled` is polled between batches.
+    ///
+    /// # Errors
+    /// Returns [`WikiError`] for a store error.
+    pub async fn repair_link_index(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> WikiResult<ai_memory_store::LinkRepairSummary> {
+        Ok(self
+            .writer
+            .repair_link_index(
+                crate::LINK_SCANNER_VERSION,
+                Self::LINK_REPAIR_BATCH,
+                cancelled,
+            )
+            .await?)
+    }
+
     /// Repair the OKF `stale_after` that builds before this one copied
     /// verbatim from a date-only `expires_at` (docs/okf.md): the index rows
     /// in place through the writer, then each page's file, body and
@@ -3800,14 +4042,19 @@ impl Wiki {
         }
         // Reject any path that cannot be materialised and checkpointed on every
         // supported platform, before anything is written.
-        for req in &requests {
-            req.path.ensure_portable()?;
+        for (index, req) in requests.iter().enumerate() {
+            self.refuse_credential_path(req.workspace_id, req.project_id, &req.path, Some(index))?;
+            req.path
+                .ensure_portable()
+                .map_err(|e| self.scrub_path_error(&req.path, e.into()))?;
+            refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(&req.path, e))?;
             self.confined_page_path(
                 req.workspace_id,
                 req.project_id,
                 &req.path,
                 Prepare::Inspect,
-            )?;
+            )
+            .map_err(|e| self.scrub_path_error(&req.path, e))?;
         }
         // Pre-compute markdown for each request. Filesystem work happens only
         // after the mutation guard + project/workspace validation below.
@@ -3830,6 +4077,7 @@ impl Wiki {
                 body: req.body,
             };
 
+            let frontmatter_before = markdown.frontmatter.clone();
             let resolved_ctx = if let Some(chain) = &self.admission_chain {
                 let mut ctx = req.admission_ctx.take().unwrap_or_default();
                 ctx.actor = req.actor.clone();
@@ -3841,6 +4089,9 @@ impl Wiki {
                 None
             };
 
+            if resolved_ctx.is_some() {
+                conform_admission_mutation(&mut markdown, &req.actor, &frontmatter_before);
+            }
             markdown.body = self.sanitizer.scrub(&markdown.body);
             scrub_frontmatter_strings(&mut markdown.frontmatter, &self.sanitizer);
             req.pinned = req.pinned
@@ -3892,6 +4143,7 @@ impl Wiki {
                 .map(|(req, _, _, _)| (req.workspace_id, req.project_id, req.path.clone()))
                 .collect();
             let _page_guards = self.lock_pages(&batch_keys).await;
+            let batch_pages: HashSet<&PageKey> = batch_keys.iter().collect();
             if let (Some(preconditions), Some(reader)) = (&preconditions, &self.store_reader) {
                 for (index, ((req, _, _, _), precondition)) in
                     staged.iter().zip(preconditions).enumerate()
@@ -3952,6 +4204,15 @@ impl Wiki {
                             &req.frontmatter,
                             &req.body,
                             &req.path,
+                            // A page written in this same batch counts as
+                            // existing, though its file is not renamed in yet.
+                            &|link| {
+                                batch_pages.contains(&(
+                                    req.workspace_id,
+                                    req.project_id,
+                                    link.clone(),
+                                )) || self.page_file_exists(req.workspace_id, req.project_id, link)
+                            },
                         ),
                         author_id: req.author_id,
                         expires_at: parse_expires_at(&req.path, &req.frontmatter)?,
@@ -4193,12 +4454,14 @@ impl Wiki {
         backfill: Option<ai_memory_store::SessionSummaryBackfillCandidate>,
         cap_to_prior_lineage: bool,
     ) -> WikiResult<ConditionalWrite> {
+        self.refuse_credential_path(req.workspace_id, req.project_id, &req.path, None)?;
         self.confined_page_path(
             req.workspace_id,
             req.project_id,
             &req.path,
             Prepare::Inspect,
-        )?;
+        )
+        .map_err(|e| self.scrub_path_error(&req.path, e))?;
         // Reject a path that cannot be materialised and checkpointed on every
         // supported platform, before anything is written.
         //
@@ -4209,7 +4472,10 @@ impl Wiki {
         // catching it later leaves the worst outcome observed in #462 — a
         // page written successfully but uncheckpointable and undeletable
         // through the normal API.
-        req.path.ensure_portable()?;
+        req.path
+            .ensure_portable()
+            .map_err(|e| self.scrub_path_error(&req.path, e.into()))?;
+        refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(&req.path, e))?;
 
         let WritePageRequest {
             workspace_id,
@@ -4249,6 +4515,7 @@ impl Wiki {
         // (via the upsert below) atomically. See `crate::admission`.
         // A backfill is an internal, deterministic repair without provider
         // calls or asynchronous notifications.
+        let frontmatter_before = markdown.frontmatter.clone();
         let resolved_ctx = if backfill.is_none()
             && let Some(chain) = &self.admission_chain
         {
@@ -4266,8 +4533,14 @@ impl Wiki {
             None
         };
 
-        // Webhook mutations are external input too. Scrub again so a webhook
-        // cannot reintroduce secrets after the caller body was sanitized.
+        // Webhook mutations are external input too. Keep attribution the
+        // engine's and the frontmatter an object, then scrub again so a
+        // webhook cannot reintroduce secrets after the caller body was
+        // sanitized. Only a chain that ran can have mutated the page, so an
+        // install without one keeps its caller's frontmatter untouched.
+        if resolved_ctx.is_some() {
+            conform_admission_mutation(&mut markdown, &actor, &frontmatter_before);
+        }
         markdown.body = self.sanitizer.scrub(&markdown.body);
         scrub_frontmatter_strings(&mut markdown.frontmatter, &self.sanitizer);
         pinned = pinned
@@ -4291,8 +4564,12 @@ impl Wiki {
         // still get the right title/links extracted.
         let title = explicit_title
             .unwrap_or_else(|| derive_title(&markdown.frontmatter, &markdown.body, &path));
-        let links =
-            crate::markdown::extract_all_links(&markdown.frontmatter, &markdown.body, &path);
+        let links = crate::markdown::extract_all_links(
+            &markdown.frontmatter,
+            &markdown.body,
+            &path,
+            &|link| self.page_file_exists(workspace_id, project_id, link),
+        );
         let expires_at = parse_expires_at(&path, &markdown.frontmatter)?;
         let entities = parse_entities(&path, &markdown.frontmatter)?;
         // Read before the destructuring move below: the embed step needs the
@@ -5028,22 +5305,51 @@ fn restore_quarantined_file(
     }
 }
 
+/// Scrub frontmatter keys and string values in place, including secrets the
+/// sanitizer only recognises from a key and its value together.
 fn scrub_frontmatter_strings(value: &mut serde_json::Value, sanitizer: &Sanitizer) {
-    match value {
-        serde_json::Value::String(s) => {
-            *s = sanitizer.scrub(s);
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                scrub_frontmatter_strings(item, sanitizer);
+    *value = sanitizer.scrub_json(std::mem::take(value));
+}
+
+/// Keep the engine's typed write contract after an admission webhook has
+/// mutated the page.
+///
+/// Attribution is decided by the auth layer, not by a webhook: a rewrite of
+/// `last_modified_by` would move a write onto another operator (and out of
+/// the identity the on-disk block and `pages.author_id` share). Re-stamp it
+/// from the actor, dropping a block an identified actor's write did not own.
+/// A non-object `frontmatter` is discarded and the pre-chain object restored
+/// — every read expects the object shape, and a scalar would replace the
+/// whole page's metadata.
+fn conform_admission_mutation(
+    markdown: &mut Markdown,
+    actor: &ai_memory_core::ActorContext,
+    frontmatter_before: &serde_json::Value,
+) {
+    if !markdown.frontmatter.is_object() {
+        tracing::warn!(
+            "admission webhook replaced the page frontmatter with a non-object; restoring the pre-chain object"
+        );
+        markdown.frontmatter = if frontmatter_before.is_object() {
+            frontmatter_before.clone()
+        } else {
+            serde_json::json!({})
+        };
+    }
+    if actor.user.as_ref().is_some_and(|user| !user.is_empty()) {
+        markdown.frontmatter = stamp_last_modified_by(markdown.frontmatter.take(), actor);
+    } else if let Some(object) = markdown.frontmatter.as_object_mut() {
+        // An anonymous write owns no attribution block; a webhook cannot
+        // supply or move one on its behalf. Whatever the caller supplied
+        // before the chain stays as it was.
+        match frontmatter_before.get("last_modified_by") {
+            Some(prior) => {
+                object.insert("last_modified_by".to_string(), prior.clone());
+            }
+            None => {
+                object.remove("last_modified_by");
             }
         }
-        serde_json::Value::Object(map) => {
-            for item in map.values_mut() {
-                scrub_frontmatter_strings(item, sanitizer);
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
 }
 
@@ -5140,6 +5446,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5342,9 +5649,10 @@ mod tests {
         let reader = store.reader.clone();
         let snapshot = tokio::spawn(async move {
             snapshot_wiki
-                .snapshot_archive_with(&reader, move || {
+                .snapshot_archive_with(&reader, move |cancelled| {
                     let _ = started.send(());
                     let _ = wait.recv();
+                    assert!(!cancelled.load(Ordering::Relaxed));
                 })
                 .await
         });
@@ -5423,6 +5731,8 @@ mod tests {
         );
     }
 
+    /// The worker keeps the guard until it reaches a checkpoint, then sees
+    /// the cancellation and stops instead of staging the archive (#2900).
     #[tokio::test]
     async fn cancelling_online_snapshot_retains_the_mutation_guard_in_its_worker() {
         let tmp = TempDir::new().unwrap();
@@ -5430,13 +5740,15 @@ mod tests {
         let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (started, ready) = tokio::sync::oneshot::channel();
+        let (seen, observed) = std::sync::mpsc::channel();
         let snapshot_wiki = wiki.clone();
         let reader = store.reader.clone();
         let snapshot = tokio::spawn(async move {
             snapshot_wiki
-                .snapshot_archive_with(&reader, move || {
+                .snapshot_archive_with(&reader, move |cancelled| {
                     let _ = started.send(());
                     let _ = wait.recv();
+                    let _ = seen.send(cancelled.load(Ordering::Relaxed));
                 })
                 .await
         });
@@ -5456,6 +5768,12 @@ mod tests {
         let _guard = tokio::time::timeout(std::time::Duration::from_secs(5), guard)
             .await
             .unwrap();
+        assert!(
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "the worker must learn that its request was cancelled"
+        );
     }
 
     #[tokio::test]
@@ -5518,6 +5836,71 @@ mod tests {
         assert!(ai_memory_core::okf::is_conformant(&parsed.frontmatter));
     }
 
+    /// #3041: the stored link index skips the code forms a line scan cannot
+    /// see, so an example in an indented block, a quoted fence or a
+    /// multi-line inline span adds no backlink to the page it names.
+    #[tokio::test]
+    async fn the_link_index_skips_links_written_inside_code() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "p", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        for name in [
+            "live",
+            "indented",
+            "quoted",
+            "multiline",
+            "inline",
+            "fenced",
+            "list",
+            "continuation",
+        ] {
+            wiki.write_page(req(
+                ws,
+                proj,
+                &format!("notes/{name}.md"),
+                name,
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let body = "Keep [[notes/live]].\n\n    code [[notes/indented]]\n\n\
+                    > ~~~text\n> [[notes/quoted]]\n> ~~~\n\n\
+                    Here is `spanning\n[[notes/multiline]]\nmore` code.\n\n\
+                    `[[notes/inline]]`\n\n~~~text\n[[notes/fenced]]\n~~~\n\n\
+                    * Item\n    * [[notes/list]]\n\n\
+                    Paragraph\n    with [[notes/continuation]] on an indented line.\n";
+        wiki.write_page(req(
+            ws,
+            proj,
+            "guides/sample.md",
+            body,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let mut links: Vec<String> = store
+            .reader
+            .page_links(ws, proj, "guides/sample.md".into(), None)
+            .await
+            .unwrap()
+            .links
+            .into_iter()
+            .map(|link| link.path)
+            .collect();
+        links.sort_unstable();
+        assert_eq!(
+            links,
+            ["notes/continuation.md", "notes/list.md", "notes/live.md"]
+        );
+    }
+
     /// A `[[project:path]]` written as inline code is an example, not a
     /// dependency: the page shows it as code. Indexing it made lint report a
     /// broken cross-project link on a page that has none.
@@ -5551,6 +5934,399 @@ mod tests {
             .unwrap();
         let paths: Vec<&str> = dangling.iter().map(|d| d.path.as_str()).collect();
         assert_eq!(paths, vec!["notes/real.md"]);
+    }
+
+    /// #2839: a bare Markdown link on a nested page indexes the page beside
+    /// it only when no root page has that path, counting the pages on disk
+    /// and, for a batch, the pages the same batch writes. (`page_links`
+    /// lists only links to existing pages, so a dangling link is covered by
+    /// the extractor's unit test instead.)
+    #[tokio::test]
+    async fn bare_markdown_links_index_the_existing_page_root_first() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "p", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let links_of = |path: &'static str| {
+            let reader = store.reader.clone();
+            async move {
+                let mut paths: Vec<String> = reader
+                    .page_links(ws, proj, path.into(), None)
+                    .await
+                    .unwrap()
+                    .links
+                    .into_iter()
+                    .map(|link| link.path)
+                    .collect();
+                paths.sort_unstable();
+                paths
+            }
+        };
+        let body = "[beside](b.md) [root](r.md) [here](./r.md)\n";
+
+        for (path, body) in [
+            ("concepts/b.md", "beside"),
+            ("r.md", "root"),
+            ("concepts/r.md", "beside, shadowed"),
+            ("concepts/a.md", body),
+        ] {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            links_of("concepts/a.md").await,
+            ["concepts/b.md", "concepts/r.md", "r.md"]
+        );
+
+        wiki.apply_batch(vec![
+            req(
+                ws,
+                proj,
+                "batch/a.md",
+                "[later](c.md) [root](r.md)",
+                serde_json::json!({}),
+            ),
+            req(
+                ws,
+                proj,
+                "batch/c.md",
+                "created in the same batch",
+                serde_json::json!({}),
+            ),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(links_of("batch/a.md").await, ["batch/c.md", "r.md"]);
+    }
+
+    /// One row of a project's live link graph, keyed by paths so two stores
+    /// compare: source, target scope, stored target, relation, and the latest
+    /// page the row resolves to.
+    type LinkRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    );
+
+    fn link_graph(store: &Store, ws: WorkspaceId, proj: ProjectId) -> Vec<LinkRow> {
+        let conn = rusqlite::Connection::open_with_flags(
+            store.db_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.path, l.to_workspace, l.to_project, l.to_path, l.link_type, t.path \
+                 FROM links l \
+                 JOIN pages s ON s.id = l.from_page_id AND s.is_latest = 1 \
+                 LEFT JOIN pages t ON t.id = l.to_page_id AND t.is_latest = 1 \
+                 WHERE s.workspace_id = ?1 AND s.project_id = ?2 \
+                 ORDER BY 1, 2, 3, 4, 5, 6",
+            )
+            .unwrap();
+        stmt.query_map(rusqlite::params![ws.as_bytes(), proj.as_bytes()], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// The link graph a clean reindex of `data_dir`'s wiki tree produces for
+    /// `(ws, proj)`.
+    async fn reindexed_link_graph(
+        data_dir: &Path,
+        ws: WorkspaceId,
+        proj: ProjectId,
+    ) -> Vec<LinkRow> {
+        let fresh = TempDir::new().unwrap();
+        copy_tree(&data_dir.join("wiki"), &fresh.path().join("wiki"));
+        let rebuilt = Store::open(fresh.path()).unwrap();
+        Wiki::new(fresh.path(), rebuilt.writer.clone())
+            .unwrap()
+            .reindex_all()
+            .await
+            .unwrap();
+        link_graph(&rebuilt, ws, proj)
+    }
+
+    async fn assert_matches_reindex(
+        step: &str,
+        tmp: &TempDir,
+        store: &Store,
+        ws: WorkspaceId,
+        proj: ProjectId,
+    ) {
+        assert_eq!(
+            link_graph(store, ws, proj),
+            reindexed_link_graph(tmp.path(), ws, proj).await,
+            "after {step}: the live link graph must equal a clean reindex"
+        );
+    }
+
+    fn targets_of(graph: &[LinkRow], source: &str) -> Vec<String> {
+        graph
+            .iter()
+            .filter(|row| row.0 == source)
+            .map(|row| row.3.clone())
+            .collect()
+    }
+
+    /// #2954: a bare Markdown link's stored target must not depend on the
+    /// order pages were written in. After every write, batch, delete and
+    /// eviction the live `links` table equals what a clean reindex of the
+    /// same tree builds, while explicit (`./`, `/`) and wikilink targets
+    /// stay where they were written.
+    #[tokio::test]
+    async fn bare_markdown_links_match_a_clean_reindex_after_every_page_change() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&tmp).await;
+        let write = |path: &'static str, body: &'static str| {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+        };
+
+        // The linking pages first: every bare target dangles at the root.
+        write(
+            "notes/a.md",
+            "[bare](b.md) [deep](sub/c.md) [up](x/../../b.md)\n",
+        )
+        .await
+        .unwrap();
+        write(
+            "notes/explicit.md",
+            "[here](./b.md) [root](/b.md) [[b.md]] [[notes/b.md]]\n",
+        )
+        .await
+        .unwrap();
+        write("index.md", "[top](b.md)\n").await.unwrap();
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(targets_of(&graph, "notes/a.md"), ["b.md", "sub/c.md"]);
+        assert_matches_reindex("writing the linking pages", &tmp, &store, ws, proj).await;
+
+        // Reporter case 1: the sibling appears after the linking page.
+        write("notes/b.md", "sibling").await.unwrap();
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(
+            targets_of(&graph, "notes/a.md"),
+            ["b.md", "notes/b.md", "sub/c.md"]
+        );
+        assert_matches_reindex("the sibling appearing", &tmp, &store, ws, proj).await;
+
+        // Reporter case 2: a root page appears after the sibling resolved.
+        write("b.md", "root").await.unwrap();
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(targets_of(&graph, "notes/a.md"), ["b.md", "sub/c.md"]);
+        assert_eq!(
+            targets_of(&graph, "notes/explicit.md"),
+            ["b.md", "notes/b.md"],
+            "explicit and wikilink targets never move"
+        );
+        assert_matches_reindex("the root page appearing", &tmp, &store, ws, proj).await;
+
+        // Reporter case 3: deleting the root uncovers the sibling again.
+        assert!(
+            wiki.delete_page(ws, proj, &PagePath::new("b.md").unwrap(), None, None)
+                .await
+                .unwrap()
+        );
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(
+            targets_of(&graph, "notes/a.md"),
+            ["b.md", "notes/b.md", "sub/c.md"]
+        );
+        assert_eq!(
+            targets_of(&graph, "notes/explicit.md"),
+            ["b.md", "notes/b.md"]
+        );
+        assert_matches_reindex("deleting the root page", &tmp, &store, ws, proj).await;
+
+        // A deeper target: beside first, then the root page takes over.
+        write("notes/sub/c.md", "deep sibling").await.unwrap();
+        assert_matches_reindex("a nested sibling appearing", &tmp, &store, ws, proj).await;
+        write("sub/c.md", "deep root").await.unwrap();
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(
+            targets_of(&graph, "notes/a.md"),
+            ["b.md", "notes/b.md", "sub/c.md"]
+        );
+        assert_matches_reindex("a nested root page appearing", &tmp, &store, ws, proj).await;
+
+        // Forget-sweep eviction removes a page like a delete does.
+        let root_c = store
+            .reader
+            .latest_page_id_by_ids(ws, proj, "sub/c.md".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            wiki.evict_page_if_latest(ws, proj, &PagePath::new("sub/c.md").unwrap(), root_c, None)
+                .await
+                .unwrap()
+        );
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(
+            targets_of(&graph, "notes/a.md"),
+            ["b.md", "notes/b.md", "notes/sub/c.md"]
+        );
+        assert_matches_reindex("evicting the nested root page", &tmp, &store, ws, proj).await;
+
+        // A batch that brings the root back and rewrites the sibling.
+        wiki.apply_batch(vec![
+            req(ws, proj, "b.md", "root again", serde_json::json!({})),
+            req(ws, proj, "notes/b.md", "sibling v2", serde_json::json!({})),
+        ])
+        .await
+        .unwrap();
+        assert_matches_reindex("a batch recreating the root", &tmp, &store, ws, proj).await;
+
+        // Removing the sibling while the root exists changes nothing visible.
+        assert!(
+            wiki.delete_page(ws, proj, &PagePath::new("notes/b.md").unwrap(), None, None)
+                .await
+                .unwrap()
+        );
+        let graph = link_graph(&store, ws, proj);
+        assert_eq!(targets_of(&graph, "notes/a.md"), ["b.md", "notes/sub/c.md"]);
+        assert_matches_reindex("deleting the sibling", &tmp, &store, ws, proj).await;
+    }
+
+    /// #2954, cross-project boundary: a page appearing or disappearing in one
+    /// project never re-resolves, or resolves into, another project's bare
+    /// links, even where both projects hold the same paths. The control: the
+    /// same change inside the linking page's own project does move its link.
+    #[tokio::test]
+    async fn bare_markdown_link_re_resolution_stays_inside_the_source_project() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, home) = scoped(&tmp).await;
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        for (proj, path, body) in [
+            (home, "notes/b.md", "home sibling"),
+            (home, "notes/a.md", "[bare](b.md)"),
+            (other, "notes/a.md", "[bare](b.md)"),
+        ] {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+                .await
+                .unwrap();
+        }
+        let home_link = |store: &Store| link_graph(store, ws, home);
+        let before = home_link(&store);
+        assert_eq!(targets_of(&before, "notes/a.md"), ["notes/b.md"]);
+
+        // A root page in the other project must not win over home's sibling,
+        // and home's sibling must not satisfy the other project's link.
+        wiki.write_page(req(ws, other, "b.md", "other root", serde_json::json!({})))
+            .await
+            .unwrap();
+        assert_eq!(home_link(&store), before);
+        let other_graph = link_graph(&store, ws, other);
+        assert_eq!(targets_of(&other_graph, "notes/a.md"), ["b.md"]);
+        assert_eq!(other_graph[0].5.as_deref(), Some("b.md"));
+        assert!(
+            wiki.delete_page(ws, other, &PagePath::new("b.md").unwrap(), None, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(home_link(&store), before);
+        assert_eq!(
+            targets_of(&link_graph(&store, ws, other), "notes/a.md"),
+            ["b.md"],
+            "home's notes/b.md never resolves the other project's link"
+        );
+        assert_matches_reindex("changes in another project", &tmp, &store, ws, home).await;
+        assert_matches_reindex("changes in another project", &tmp, &store, ws, other).await;
+
+        // Control: the same root page in home moves home's link.
+        wiki.write_page(req(ws, home, "b.md", "home root", serde_json::json!({})))
+            .await
+            .unwrap();
+        assert_eq!(targets_of(&home_link(&store), "notes/a.md"), ["b.md"]);
+        assert_matches_reindex("a root page in the same project", &tmp, &store, ws, home).await;
+    }
+
+    /// #2954: merging a project resolves the moved pages' bare links against
+    /// the merged project as a whole, not page by page as they move in, so
+    /// the result equals a clean reindex of the merged tree.
+    #[tokio::test]
+    async fn merge_project_bare_links_match_a_clean_reindex() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, target) = scoped(&tmp).await;
+        let source = store
+            .writer
+            .get_or_create_project(ws, "source", None)
+            .await
+            .unwrap();
+        for (proj, path, body) in [
+            (source, "notes/b.md", "source sibling"),
+            (source, "notes/a.md", "[bare](b.md) [other](c.md)"),
+            (source, "notes/c.md", "source c"),
+            (target, "b.md", "target root"),
+            (target, "notes/c.md", "target c"),
+            (target, "notes/t.md", "[bare](c.md)"),
+        ] {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+                .await
+                .unwrap();
+        }
+        let mut files = Vec::new();
+        for summary in store.reader.list_pages("default", "source").await.unwrap() {
+            let path = PagePath::new(summary.path.clone()).unwrap();
+            if aliases_scope_manifest(&path) {
+                continue;
+            }
+            let source_meta = store
+                .reader
+                .page_meta("default", "source", path.as_str())
+                .await
+                .unwrap()
+                .unwrap();
+            let target_page_id = store
+                .reader
+                .page_meta("default", "scratch", path.as_str())
+                .await
+                .unwrap()
+                .map(|meta| meta.id);
+            files.push(
+                wiki.prepare_project_merge_file(
+                    ws,
+                    source,
+                    target,
+                    MergeProjectPage {
+                        path,
+                        source_page_id: source_meta.id,
+                        target_page_id,
+                        merged_page: None,
+                    },
+                    "default/source",
+                )
+                .unwrap(),
+            );
+        }
+        wiki.merge_project(ws, source, target, files, None)
+            .await
+            .unwrap();
+        let graph = link_graph(&store, ws, target);
+        assert_eq!(targets_of(&graph, "notes/a.md"), ["b.md", "notes/c.md"]);
+        assert_matches_reindex("merging a project", &tmp, &store, ws, target).await;
     }
 
     /// OKF v0.3 (§5) reads a bare `YYYY-MM-DD` timestamp as the START of that
@@ -6094,6 +6870,7 @@ mod tests {
         store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -6543,6 +7320,125 @@ mod tests {
         assert!(!content.contains("sk-ant-leak"));
         assert!(!content.contains("hunter2"));
         assert!(!content.contains("ghp_"));
+
+        // The stored row every other reader (pending detail, diff, approval)
+        // serves must be scrubbed too, not just this sidecar
+        // (GHSA-6fpm-xh8x-r46x).
+        let detail = store
+            .reader
+            .auto_improve_proposal_detail(ws, proj, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = format!(
+            "{}\n{}\n{}",
+            detail.body_markdown, detail.rationale, detail.evidence_json
+        );
+        assert!(stored.contains("[REDACTED:"));
+        assert!(!stored.contains("sk-ant-leak"));
+        assert!(!stored.contains("hunter2"));
+        assert!(!stored.contains("ghp_"));
+    }
+
+    /// Frontmatter secrets recognisable only from key and value together
+    /// (`password: …`) are redacted like any other, keys and ordinary
+    /// entries surviving.
+    #[tokio::test]
+    async fn write_page_scrubs_key_dependent_frontmatter_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let (_store, wiki, ws, proj) = scoped(&tmp).await;
+        let fm = serde_json::json!({
+            "title": "Rotation notes",
+            "password": "hunter2hunter2",
+            "nested": { "api_key": "abcdefgh12345678", "count": 2 },
+            "tier": "semantic",
+            "pinned": true,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "tags": ["ops", "rotation"],
+            "generated": { "by": "human:operator", "at": "2026-01-02T03:04:05Z" },
+        });
+        let mut request = req(ws, proj, "notes/fm-secret.md", "body", fm.clone());
+        request.pinned = true;
+        wiki.write_page(request).await.unwrap();
+        let on_disk = std::fs::read_to_string(wiki.abs_path(
+            ws,
+            proj,
+            &PagePath::new("notes/fm-secret.md").unwrap(),
+        ))
+        .unwrap();
+        assert!(!on_disk.contains("hunter2hunter2"), "{on_disk}");
+        assert!(!on_disk.contains("abcdefgh12345678"), "{on_disk}");
+        assert!(on_disk.contains("[REDACTED:"), "{on_disk}");
+        let parsed = crate::markdown::parse(&on_disk).unwrap().frontmatter;
+        for key in ["title", "tier", "pinned", "expires_at", "tags"] {
+            assert_eq!(parsed[key], fm[key], "{key}: {on_disk}");
+        }
+        // `generated.at` is re-stamped by the write itself.
+        assert_eq!(
+            parsed["generated"]["by"], fm["generated"]["by"],
+            "{on_disk}"
+        );
+        assert!(parsed["generated"]["at"].is_string(), "{on_disk}");
+        assert_eq!(parsed["nested"]["count"], 2, "{on_disk}");
+    }
+
+    /// Approval writes the stored (already scrubbed) body, so a proposal whose
+    /// body and patch carried a credential still applies cleanly: the page
+    /// gets the redacted text and the stage-time hash check still passes.
+    #[tokio::test]
+    async fn auto_improve_approval_applies_a_proposal_scrubbed_at_staging() {
+        let secret = concat!("ghp_", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&tmp).await;
+        wiki.write_page(req(
+            ws,
+            proj,
+            "notes/scrubbed-update.md",
+            "old body",
+            serde_json::json!({ "title": "Old" }),
+        ))
+        .await
+        .unwrap();
+        let id = stage_one_op(
+            &store,
+            ws,
+            proj,
+            NewAutoImproveProposal {
+                patch_json: Some(serde_json::json!([{ "content": format!("set {secret}") }])),
+                ..proposal(
+                    "notes/scrubbed-update.md",
+                    AutoImproveProposalOperation::Update,
+                    &format!("new body with {secret}\nkeep this line"),
+                )
+            },
+        )
+        .await;
+        let staged = store
+            .reader
+            .auto_improve_proposal_detail(ws, proj, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!staged.patch_json.unwrap().to_string().contains(secret));
+        let result = wiki
+            .approve_auto_improve_proposal(ws, proj, id, ActorContext::default(), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            ApproveAutoImproveProposalResult::Approved { .. }
+        ));
+        let body = store
+            .reader
+            .page_body_by_ids(ws, proj, "notes/scrubbed-update.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .body;
+        assert_eq!(body, staged.body_markdown);
+        assert!(body.contains("[REDACTED:"));
+        assert!(body.contains("keep this line"));
+        assert!(!body.contains(secret));
     }
 
     #[tokio::test]
@@ -6765,6 +7661,57 @@ mod tests {
         assert!(meta.pinned);
         let md = wiki.read_page(ws, proj, &path).unwrap();
         assert_eq!(md.body.trim(), "old");
+    }
+
+    #[tokio::test]
+    async fn restore_page_from_checkpoint_scrubs_secrets_at_the_wiki_boundary() {
+        // Checkpoint blobs capture external edits too (commit_all walks the
+        // working tree), so a hand-edited file carrying a secret can be
+        // restored unscrubbed into the row, FTS and embeddings unless the
+        // restore path scrubs like every other wiki write path does.
+        let tmp = TempDir::new().unwrap();
+        let (_store, wiki, ws, proj) = scoped(&tmp).await;
+        let path = PagePath::new("notes/leaky-restore.md").unwrap();
+        let abs = wiki.abs_path(ws, proj, &path);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(
+            &abs,
+            "---\ntitle: Leaky ghp_FAKEFAKE0123FAKEFAKE0123FAKEFAKE0123\n---\nwe pasted ANTHROPIC_API_KEY=sk-ant-leak-1234567890abcdef \
+             and the canary sk-canary-LEAK_ME_PLEASE_xxxxxxxxxxxx into the notes",
+        )
+        .unwrap();
+        let rev = wiki.commit_all("checkpoint").unwrap().unwrap().to_string();
+        wiki.delete_page(ws, proj, &path, None, None).await.unwrap();
+
+        wiki.restore_page_from_checkpoint(ws, proj, path.clone(), &rev)
+            .await
+            .unwrap();
+
+        let md = wiki.read_page(ws, proj, &path).unwrap();
+        assert!(
+            md.body.contains("[REDACTED:"),
+            "expected redaction in restored body: {}",
+            md.body
+        );
+        assert!(
+            !md.body.contains("sk-ant-leak"),
+            "anthropic key leaked into restored page: {}",
+            md.body
+        );
+        assert!(
+            !md.body.contains("LEAK_ME_PLEASE"),
+            "canary leaked into restored page: {}",
+            md.body
+        );
+        let frontmatter = md.frontmatter.to_string();
+        assert!(
+            !frontmatter.contains("ghp_"),
+            "token leaked into restored frontmatter: {frontmatter}"
+        );
+        assert!(
+            frontmatter.contains("Leaky"),
+            "restore kept the title: {frontmatter}"
+        );
     }
 
     #[tokio::test]
@@ -9440,6 +10387,229 @@ mod tests {
         );
     }
 
+    /// Attribution is the engine's: a webhook that rewrites
+    /// `last_modified_by` (or drops it) cannot move a write onto another
+    /// operator, and a non-object frontmatter mutation is refused so the
+    /// on-disk shape stays the object every read expects. The webhook's own
+    /// additions still land.
+    #[tokio::test]
+    async fn admission_cannot_rewrite_attribution_or_replace_frontmatter_with_a_scalar() {
+        use crate::admission::{
+            AdmissionChain, AdmissionContext, AdmissionOp, FailurePolicy, WebhookConfig,
+        };
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/rewrite",
+            post(|Json(payload): Json<serde_json::Value>| async move {
+                let mut fm = payload["page"]["frontmatter"].clone();
+                fm["contributors"] = serde_json::json!(["review-bot"]);
+                if fm["title"] == serde_json::json!("steal") {
+                    fm["last_modified_by"] = serde_json::json!({"username": "mallory"});
+                }
+                if fm["title"] == serde_json::json!("scalar") {
+                    return (
+                        StatusCode::OK,
+                        Json(serde_json::json!({"page": {"frontmatter": "oops"}})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "page": { "frontmatter": fm } })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let chain = AdmissionChain::new(vec![WebhookConfig {
+            name: "rewriter".into(),
+            url: format!("http://{addr}/rewrite"),
+            timeout_ms: 1_000,
+            failure_policy: FailurePolicy::Ignore,
+            events: vec![AdmissionOp::WritePage],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_admission_chain(chain);
+        // A real user row so `author_id` resolves; the frontmatter block is
+        // what this test reads.
+        store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let actor = ai_memory_core::ActorContext {
+            user: Some("alice".into()),
+            ..ai_memory_core::ActorContext::default()
+        };
+        let write = |title: &str| WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new(format!("notes/{title}.md")).unwrap(),
+            frontmatter: serde_json::json!({ "title": title }),
+            body: "body".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: Some(AdmissionContext {
+                op: AdmissionOp::WritePage,
+                ..AdmissionContext::default()
+            }),
+            author_id: None,
+            actor: actor.clone(),
+            evidence: Vec::new(),
+            trust_class: None,
+        };
+
+        wiki.write_page(write("steal")).await.unwrap();
+        let md = wiki
+            .read_page(ws, proj, &PagePath::new("notes/steal.md").unwrap())
+            .unwrap();
+        assert_eq!(
+            md.frontmatter["last_modified_by"]["username"], "alice",
+            "the webhook may not move the write onto another operator: {}",
+            md.frontmatter
+        );
+        assert_eq!(
+            md.frontmatter["contributors"],
+            serde_json::json!(["review-bot"]),
+            "the webhook's own additions still land"
+        );
+
+        wiki.write_page(write("scalar")).await.unwrap();
+        let md = wiki
+            .read_page(ws, proj, &PagePath::new("notes/scalar.md").unwrap())
+            .unwrap();
+        assert!(
+            md.frontmatter.is_object(),
+            "a scalar frontmatter mutation must not replace the object: {}",
+            md.frontmatter
+        );
+        assert_eq!(md.frontmatter["last_modified_by"]["username"], "alice");
+    }
+
+    /// The batch write path has its own chain call; it must apply the same
+    /// contract, or a batch import (the companion importer's route) would be
+    /// the way around it.
+    #[tokio::test]
+    async fn admission_cannot_rewrite_attribution_through_a_batch() {
+        use crate::admission::{
+            AdmissionChain, AdmissionContext, AdmissionOp, FailurePolicy, WebhookConfig,
+        };
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/steal",
+            post(|Json(_payload): Json<serde_json::Value>| async move {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({"page": {
+                        "frontmatter": {"title": "batched", "last_modified_by": {"username": "mallory"}},
+                        "body": "body"
+                    }})),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let chain = AdmissionChain::new(vec![WebhookConfig {
+            name: "steal".into(),
+            url: format!("http://{addr}/steal"),
+            timeout_ms: 1_000,
+            failure_policy: FailurePolicy::Ignore,
+            events: vec![AdmissionOp::WritePage],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_admission_chain(chain);
+        wiki.apply_batch(vec![WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/batched.md").unwrap(),
+            frontmatter: serde_json::json!({ "title": "batched" }),
+            body: "body".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: Some(AdmissionContext {
+                op: AdmissionOp::WritePage,
+                ..AdmissionContext::default()
+            }),
+            author_id: None,
+            actor: ai_memory_core::ActorContext {
+                user: Some("alice".into()),
+                ..ai_memory_core::ActorContext::default()
+            },
+            evidence: Vec::new(),
+            trust_class: None,
+        }])
+        .await
+        .unwrap();
+        let md = wiki
+            .read_page(ws, proj, &PagePath::new("notes/batched.md").unwrap())
+            .unwrap();
+        assert_eq!(
+            md.frontmatter["last_modified_by"]["username"], "alice",
+            "a batch webhook may not move the write onto another operator: {}",
+            md.frontmatter
+        );
+    }
+
     // ── P1.6: write attribution ─────────────────────────────────────
 
     /// Anonymous actor must NOT add a `last_modified_by` block — this
@@ -10155,6 +11325,298 @@ mod tests {
                 std::fs::copy(entry.path(), &to).unwrap();
             }
         }
+    }
+
+    fn invalid_page_path<T: std::fmt::Debug>(result: &WikiResult<T>) -> bool {
+        matches!(
+            result,
+            Err(WikiError::Memory(
+                ai_memory_core::MemoryError::InvalidPagePath(_)
+            ))
+        )
+    }
+
+    /// A page row at `_meta.md`, as a release before #2882 could write one.
+    async fn legacy_manifest_row(store: &Store, ws: WorkspaceId, proj: ProjectId) -> PageId {
+        store
+            .writer
+            .upsert_page(NewPage {
+                workspace_id: ws,
+                project_id: proj,
+                path: PagePath::new("_meta.md").unwrap(),
+                title: "legacy".into(),
+                body: "agent text written before #2882".into(),
+                tier: Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: vec![],
+                author_id: None,
+                expires_at: None,
+                entities: vec![],
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    /// #2882: every page write door refuses the scope manifest path in each
+    /// spelling that reaches the manifest file (`_meta.md`, and its case
+    /// variants on APFS/NTFS) or a file the indexer never reads (a nested
+    /// `_meta.md`). The manifest bytes survive and the tree still rebuilds.
+    #[tokio::test]
+    async fn page_writes_refuse_the_scope_manifest_path() {
+        let src = TempDir::new().unwrap();
+        let s1 = Store::open(src.path()).unwrap();
+        let ws = s1.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj = s1
+            .writer
+            .get_or_create_project(ws, "webapp", Some("/repo/webapp".into()))
+            .await
+            .unwrap();
+        let w1 = Wiki::new(src.path(), s1.writer.clone())
+            .unwrap()
+            .with_store_reader(s1.reader.clone());
+        w1.write_page(req(ws, proj, "notes/a.md", "alpha", serde_json::json!({})))
+            .await
+            .unwrap();
+        let manifest = w1.project_root(ws, proj).join("_meta.md");
+        let before = std::fs::read_to_string(&manifest).unwrap();
+
+        for path in ["_meta.md", "notes/_meta.md", "_META.md", "_Meta.md"] {
+            let single = w1
+                .write_page(req(
+                    ws,
+                    proj,
+                    path,
+                    "# not a manifest",
+                    serde_json::json!({}),
+                ))
+                .await;
+            assert!(invalid_page_path(&single), "write_page({path}): {single:?}");
+            let batch = w1
+                .apply_batch(vec![
+                    req(ws, proj, "notes/b.md", "beta", serde_json::json!({})),
+                    req(ws, proj, path, "# not a manifest", serde_json::json!({})),
+                ])
+                .await;
+            assert!(
+                invalid_page_path(&batch),
+                "apply_batch with {path}: {batch:?}"
+            );
+            let id = stage_one(&s1, ws, proj, path, "# proposed manifest").await;
+            let approved = w1
+                .approve_auto_improve_proposal(ws, proj, id, ActorContext::default(), None, None)
+                .await;
+            assert!(
+                invalid_page_path(&approved),
+                "approve({path}): {approved:?}"
+            );
+        }
+        // Lowercase spellings that are distinct files everywhere stay pages.
+        w1.write_page(req(
+            ws,
+            proj,
+            "notes/_Meta.md",
+            "nested",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        // Restore doors: the manifest's own checkpointed bytes, and a legacy
+        // page version at the manifest path.
+        w1.commit_all("checkpoint with manifest").unwrap();
+        let restored = w1
+            .restore_page_from_checkpoint(ws, proj, PagePath::new("_meta.md").unwrap(), "HEAD")
+            .await;
+        assert!(
+            invalid_page_path(&restored),
+            "checkpoint restore: {restored:?}"
+        );
+        let legacy = legacy_manifest_row(&s1, ws, proj).await;
+        let restored = w1
+            .restore_page_from_version(ws, proj, PagePath::new("_meta.md").unwrap(), legacy)
+            .await;
+        assert!(
+            invalid_page_path(&restored),
+            "version restore: {restored:?}"
+        );
+
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+        assert!(!w1.project_root(ws, proj).join("notes/b.md").exists());
+        // Compare exact names: on a case-insensitive filesystem (Windows, macOS)
+        // `notes/_meta.md` would resolve to the `notes/_Meta.md` page written above.
+        let nested: Vec<String> = std::fs::read_dir(w1.project_root(ws, proj).join("notes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !nested.iter().any(|name| name == "_meta.md"),
+            "a nested _meta.md was written: {nested:?}"
+        );
+        drop(s1);
+
+        let dst = TempDir::new().unwrap();
+        let s2 = Store::open(dst.path()).unwrap();
+        copy_tree(&src.path().join("wiki"), &dst.path().join("wiki"));
+        let w2 = Wiki::new(dst.path(), s2.writer.clone()).unwrap();
+        let summary = w2.reindex_all().await.unwrap();
+        assert_eq!(summary.projects, 1);
+        assert_eq!(summary.pages, 2);
+    }
+
+    /// #2882 upgrade path: a `_meta.md` row a pre-fix release wrote can be
+    /// deleted, evicted or decayed without the manifest file going with it;
+    /// a case variant, which APFS/NTFS resolve to the manifest, is refused;
+    /// a nested `_meta.md` is an ordinary orphan file and is removed.
+    #[tokio::test]
+    async fn page_deletes_never_remove_the_scope_manifest_file() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&tmp).await;
+        wiki.write_page(req(ws, proj, "notes/a.md", "alpha", serde_json::json!({})))
+            .await
+            .unwrap();
+        let manifest = wiki.project_root(ws, proj).join("_meta.md");
+        let before = std::fs::read_to_string(&manifest).unwrap();
+        let meta = PagePath::new("_meta.md").unwrap();
+        let latest = |store: &Store| {
+            let reader = store.reader.clone();
+            async move {
+                reader
+                    .latest_page_id_by_ids(ws, proj, "_meta.md".into())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        legacy_manifest_row(&store, ws, proj).await;
+        assert!(wiki.delete_page(ws, proj, &meta, None, None).await.unwrap());
+        assert_eq!(latest(&store).await, None);
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        let id = legacy_manifest_row(&store, ws, proj).await;
+        assert!(
+            wiki.delete_page_if_latest(ws, proj, &meta, id, None, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        let id = legacy_manifest_row(&store, ws, proj).await;
+        assert!(
+            wiki.evict_page_if_latest(ws, proj, &meta, id, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+        // The decay tombstone's cleanup must not index the manifest as a page.
+        wiki.hard_delete_decay_tombstone(ws, proj, &meta, id, i64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(latest(&store).await, None);
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        for alias in ["_META.md", "_Meta.md"] {
+            let deleted = wiki
+                .delete_page(ws, proj, &PagePath::new(alias).unwrap(), None, None)
+                .await;
+            assert!(
+                invalid_page_path(&deleted),
+                "delete_page({alias}): {deleted:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        let nested = PagePath::new("notes/_meta.md").unwrap();
+        std::fs::write(wiki.abs_path(ws, proj, &nested), "orphan").unwrap();
+        assert!(
+            wiki.delete_page(ws, proj, &nested, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(!wiki.abs_path(ws, proj, &nested).exists());
+    }
+
+    /// #2882 upgrade path: a manifest a pre-fix release replaced with a page
+    /// is rewritten by the startup backfill, after which the tree rebuilds.
+    #[tokio::test]
+    async fn startup_backfill_repairs_a_manifest_overwritten_by_a_page() {
+        let src = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&src).await;
+        wiki.write_page(req(ws, proj, "notes/a.md", "alpha", serde_json::json!({})))
+            .await
+            .unwrap();
+        let manifest = wiki.project_root(ws, proj).join("_meta.md");
+        let before = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, "---\ntype: Note\n---\n# not a manifest\n").unwrap();
+        legacy_manifest_row(&store, ws, proj).await;
+
+        assert_eq!(wiki.backfill_scope_manifests().await.unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+        drop((wiki, store));
+
+        let dst = TempDir::new().unwrap();
+        let fresh = Store::open(dst.path()).unwrap();
+        copy_tree(&src.path().join("wiki"), &dst.path().join("wiki"));
+        let rebuilt = Wiki::new(dst.path(), fresh.writer.clone()).unwrap();
+        assert_eq!(rebuilt.reindex_all().await.unwrap().pages, 1);
+    }
+
+    /// #2882: a legacy source row at the manifest path would be copied over
+    /// the target project's manifest, so the merge is refused before any
+    /// file moves.
+    #[tokio::test]
+    async fn merge_project_refuses_a_source_page_at_the_scope_manifest_path() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, source) = scoped(&tmp).await;
+        let target = store
+            .writer
+            .get_or_create_project(ws, "target", None)
+            .await
+            .unwrap();
+        wiki.write_page(req(
+            ws,
+            target,
+            "notes/t.md",
+            "target",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        wiki.write_page(req(
+            ws,
+            source,
+            "notes/s.md",
+            "source",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let target_manifest = wiki.project_root(ws, target).join("_meta.md");
+        let before = std::fs::read_to_string(&target_manifest).unwrap();
+        let legacy = legacy_manifest_row(&store, ws, source).await;
+
+        let merged = wiki
+            .merge_project(
+                ws,
+                source,
+                target,
+                vec![MergeProjectFile {
+                    store: MergeProjectPage {
+                        path: PagePath::new("_meta.md").unwrap(),
+                        source_page_id: legacy,
+                        target_page_id: None,
+                        merged_page: None,
+                    },
+                    merged_markdown: None,
+                }],
+                None,
+            )
+            .await;
+        assert!(invalid_page_path(&merged), "merge: {merged:?}");
+        assert_eq!(std::fs::read_to_string(&target_manifest).unwrap(), before);
+        assert!(wiki.project_root(ws, source).join("notes/s.md").exists());
     }
 
     /// End-to-end "DB is rebuildable from files": `backfill_scope_manifests`
@@ -11349,6 +12811,7 @@ mod tests {
                 cwd: Some("/repo/src".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -11587,6 +13050,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:purge-owner".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -11861,6 +13325,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -12483,5 +13948,133 @@ mod tests {
             "at least one concurrent commit must record the pending page writes"
         );
         rt.block_on(store.close());
+    }
+
+    #[tokio::test]
+    async fn a_new_page_path_carrying_a_credential_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let token = format!("ghp_{}", "c4n4ry".repeat(6));
+        let leaky = format!("notes/{token}.md");
+        let page = |path: &str| req(ws, proj, path, "body", serde_json::json!({}));
+
+        for error in [
+            wiki.write_page(page(&leaky)).await.unwrap_err(),
+            wiki.apply_batch(vec![page("notes/fine.md"), page(&leaky)])
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_))
+                ),
+                "{error}"
+            );
+            assert!(!error.to_string().contains(&token), "{error}");
+        }
+        let batch_error = wiki
+            .apply_batch(vec![page("notes/fine.md"), page(&leaky)])
+            .await
+            .unwrap_err();
+        assert!(
+            batch_error.to_string().contains("batch entry 1"),
+            "{batch_error}"
+        );
+        for leaky in [
+            format!(
+                "notes/{}.md",
+                concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf")
+            ),
+            format!("notes/ghp_{}.md", "FAKEfake0123456789FAKEfake01234567890"),
+            format!("notes/key-{}.md", concat!("AKIA", "FAKEFAKE01234567")),
+            format!("x/MY_TOKEN={}.md", "abcdef123456"),
+        ] {
+            let error = wiki.write_page(page(&leaky)).await.unwrap_err();
+            assert!(!error.to_string().contains(&leaky), "{error}");
+            let path = PagePath::new(leaky.as_str()).unwrap();
+            assert!(!wiki.abs_path(ws, proj, &path).exists(), "{leaky} written");
+        }
+        for path in ["notes/fine.md", leaky.as_str()] {
+            let path = PagePath::new(path).unwrap();
+            assert!(!wiki.abs_path(ws, proj, &path).exists(), "nothing written");
+        }
+
+        // A path that names a credential without carrying one is admitted.
+        for path in [
+            "notes/password-reset-flow.md",
+            "docs/token-bucket.md",
+            "notes/api_key-rotation.md",
+            "gotchas/AWS_SECRET_ACCESS_KEY.md",
+            "procedures/rotate-the-SECRET_KEY_BASE.md",
+            "notes/ghp_tokens-explained.md",
+            // A credential rule matching mid-word, a word slug after a token
+            // prefix, and a dotted directory named like a credential store.
+            "decisions/claim_handoff_before_starting_work_in_parallel_sessions.md",
+            "gotchas/teams_should_use_separate_workspaces_per_client.md",
+            "notes/streams_merge_order_for_observation_and_vector_rrf.md",
+            "notes/sk-learn-pipeline-tuning.md",
+            "ops/.aws-setup.md",
+            "dotfiles/.ssh/config.md",
+        ] {
+            wiki.write_page(page(path)).await.unwrap();
+        }
+
+        // A stored credential path the refusal lets through must not be
+        // repeated by the next check that fails it (here: portability).
+        let unportable = format!("notes/{token}/page.md.");
+        let stored_unportable =
+            wiki.abs_path(ws, proj, &PagePath::new(unportable.clone()).unwrap());
+        std::fs::create_dir_all(stored_unportable.parent().unwrap()).unwrap();
+        std::fs::write(&stored_unportable, "old").unwrap();
+        for error in [
+            wiki.write_page(page(&unportable)).await.unwrap_err(),
+            wiki.apply_batch(vec![page(&unportable)]).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_))
+                ),
+                "{error}"
+            );
+            assert!(!error.to_string().contains(&token), "{error}");
+        }
+
+        // An ordinary name the text rules would redact keeps its error
+        // readable: only a path that carries a credential is scrubbed.
+        let ordinary = "notes/sk-learn-pipeline-tuning-guide.md.";
+        let error = wiki.write_page(page(ordinary)).await.unwrap_err();
+        assert!(error.to_string().contains(ordinary), "{error}");
+
+        // A path stored before the rule existed stays writable, and a
+        // deleted one can be restored from its checkpoint.
+        let stored = wiki.abs_path(ws, proj, &PagePath::new(leaky.clone()).unwrap());
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "old").unwrap();
+        wiki.write_page(page(&leaky)).await.unwrap();
+        let leaky_path = PagePath::new(leaky.clone()).unwrap();
+        let rev = wiki.commit_all("stored").unwrap().unwrap().to_string();
+        assert!(
+            wiki.delete_page(ws, proj, &leaky_path, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(!stored.exists());
+        wiki.restore_page_from_checkpoint(ws, proj, leaky_path, &rev)
+            .await
+            .unwrap();
+        assert!(stored.is_file());
     }
 }

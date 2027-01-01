@@ -18,21 +18,22 @@ use ai_memory_workstream::{
     JailChecklistItem, JailHostFacts, JailRefusal, JailRisk, JailSupport, JailToggleChoice,
     JailToggleKind, LaunchMode, LaunchPlan, LaunchRoots, ManagedHarness, NativeSessionCandidate,
     ServerReach, ai_jail_contract, ai_jail_harness_name, ai_jail_support,
-    allows_native_session_adoption, antigravity_requests_continue, apply_jail_process_isolation,
-    apply_yolo, build_ai_jail_invocation, build_launch_plan, build_launch_plan_with_env_lookup,
-    checklist_reason, claude_continued_session, claude_continued_sessions,
-    claude_live_background_attach_id, claude_session_ran_in_background, clean_path, contract_flags,
-    contract_invocation, contract_status_invocation, crush_global_config_path,
-    discover_native_session, export_transcript, export_transcript_page,
-    find_kiro_v3_migrated_session, harness_env_names, has_native_session_selector,
-    inside_ai_jail_here, inspect_repository, is_interactive_session_invocation,
-    is_kiro_v3_session_id, jail_checklist, jail_spec, jail_toggle, kiro_explicit_session_id,
-    kiro_harness_from_source_cursor, kiro_selects_non_default_engine, kiro_selects_v2_engine,
-    kiro_selects_v3_engine, kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store,
-    kiro_yolo_engine_is_unverified, list_native_sessions, marked_choices, native_session_exists,
-    native_session_in_checkout, native_store_root, omp_profile_flag, omp_profile_flag_env,
-    parse_jail_toggles, parse_status, rewrite_antigravity_continue, server_reach, status_refusal,
-    store_override_vars, transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
+    allows_native_session_adoption, antigravity_cleared_from, antigravity_requests_continue,
+    apply_opencode_private_server, apply_yolo, build_ai_jail_invocation, build_launch_plan,
+    build_launch_plan_with_env_lookup, checklist_reason, claude_continued_session,
+    claude_continued_sessions, claude_live_background_attach_id, claude_session_ran_in_background,
+    clean_path, codex_no_daemon_position, contract_flags, contract_invocation,
+    contract_status_invocation, crush_global_config_path, discover_native_session,
+    export_transcript, export_transcript_page, find_kiro_v3_migrated_session, harness_env_names,
+    has_native_session_selector, inside_ai_jail_here, inspect_repository,
+    is_interactive_session_invocation, is_kiro_v3_session_id, jail_checklist, jail_spec,
+    jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
+    kiro_selects_non_default_engine, kiro_selects_v2_engine, kiro_selects_v3_engine,
+    kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified,
+    list_native_sessions, marked_choices, native_session_exists, native_session_in_checkout,
+    native_store_root, omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status,
+    rewrite_antigravity_continue, server_reach, status_refusal, store_override_vars,
+    transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
     wait_for_transcript_flush,
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -41,11 +42,13 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{RunArgs, RunHarnessChoice};
-use crate::commands::transcript_capture::{TranscriptCapture, TranscriptCaptureState};
+use crate::commands::transcript_capture::{
+    PageWindow, SPLIT_TOOL_TURN_LOSS, TranscriptCapture, TranscriptCaptureState,
+};
 use crate::commands::{path_util, resolve_scope_noting_marker_project};
 use crate::config::Config;
 use crate::http_client::{
-    ServerEndpoint, ServerProbe, ServerResponseError, augment_connect_error, get_json, post_empty,
+    ServerEndpoint, ServerProbe, ServerResponseError, UnreachableServer, get_json, post_empty,
     post_json, post_json_no_content, probe_server,
 };
 use crate::localization::diagnostic;
@@ -73,6 +76,8 @@ const MAX_EXPORT_PAGES_PER_RUN: usize = 16;
 const ADOPTION_CANDIDATE_LIMIT: usize = 8;
 /// Bound on `claude agents --json`, which only reads the daemon's session list.
 const CLAUDE_AGENTS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on `codex --help`, which only prints.
+const CODEX_HELP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Default)]
 pub(crate) struct EffectiveChildEnv {
@@ -644,6 +649,8 @@ const fn run_harness_choice(harness: ManagedHarness) -> RunHarnessChoice {
         ManagedHarness::Antigravity => RunHarnessChoice::Antigravity,
         ManagedHarness::Copilot => RunHarnessChoice::Copilot,
         ManagedHarness::Gemini => RunHarnessChoice::Gemini,
+        ManagedHarness::Qwen => RunHarnessChoice::Qwen,
+        ManagedHarness::Junie => RunHarnessChoice::Junie,
     }
 }
 
@@ -667,7 +674,9 @@ async fn run_once_with_wiring(
         yolo: false,
         no_autowire: args.no_autowire,
         workspace: args.workspace.clone(),
-        project: args.project.clone(),
+        // `--project` would override the ID in the repeated command; inside
+        // the checkout its binding selects the same project again.
+        project: args.project.clone().filter(|_| args.project_id.is_none()),
         profile: args.profile.clone(),
         env_file: args.env_file.clone(),
         had_env: !args.env.is_empty(),
@@ -807,6 +816,10 @@ async fn run_once_with_wiring(
     )?;
     next_run.yolo = yolo_requested;
     next_run.no_autowire = no_autowire;
+    // The jail's private home is not the harness's real config home. The
+    // `--jail` re-exec already gets `AI_MEMORY_RUN_AUTOWIRE=false`; a jail the
+    // user started by hand must not re-wire hooks there either.
+    let no_autowire = no_autowire || jailed;
     // Inside the jail the folders are already mounted; the forwarded flags
     // only describe them.
     let jail_inputs = JailInputs {
@@ -868,6 +881,28 @@ async fn run_once_with_wiring(
                 return Err(anyhow!("aborted: --yolo not confirmed"));
             }
         }
+        if config.run_autowire
+            && !no_autowire
+            && requested_harness.is_some()
+            && super::run_autowire::wiring_pending_on_host(
+                config,
+                provisional_harness,
+                &repository.cwd,
+            )
+        {
+            eprintln!(
+                "{}",
+                crate::localization::diagnostic(
+                    &config.i18n,
+                    format!(
+                        "ai-memory: a jailed launch does not wire {0}; run `ai-memory run {0}` \
+                         once without --jail (or `ai-memory setup`) so its hooks and MCP entry \
+                         are current.",
+                        provisional_harness.as_str()
+                    )
+                )
+            );
+        }
         let exit_code = exec_under_ai_jail(
             ai_jail,
             config,
@@ -907,20 +942,24 @@ async fn run_once_with_wiring(
     } else {
         None
     };
-    // Probe before any server work: a homelab down for maintenance must
-    // downgrade (or, with --require-server, fail) in ~2s, not after a
-    // TCP-level timeout on the prepare POST. Any HTTP answer counts as
-    // reachable — including 404/405 from a server older than /healthz.
-    let require_server = args.require_server || config.run.require_server || project_id.is_some();
+    // Probe before prepare. Any HTTP answer counts as reachable, including
+    // 404/405 from a server older than /healthz.
+    // Offline capture and recovery route by name, so ID selection requires
+    // server confirmation before the harness can start.
+    let required = args.require_server || config.run.require_server;
+    let required_by_id = project_id.filter(|_| !required).map(|id| IdSelection {
+        id,
+        saved: args.project_id.is_none(),
+    });
     if let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await {
-        if require_server {
-            // Fail closed exactly like the prepare below would: same
-            // augmented diagnosis, same "the agent was not started" context.
-            let url = endpoint.build_url("/workstream/runs");
-            return Err(augment_connect_error(probe_error, &endpoint, &url)
-                .context("opening managed workstream; the agent was not started"));
+        if required || required_by_id.is_some() {
+            return Err(required_server_unreachable(
+                &endpoint,
+                probe_error,
+                required_by_id,
+            ));
         }
-        if jailed && apply_jail_process_isolation(provisional_harness, &mut native_args) {
+        if jailed && apply_opencode_private_server(provisional_harness, &mut native_args) {
             eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
         }
         return run_degraded_offline(
@@ -1173,8 +1212,15 @@ async fn run_once_with_wiring(
         } else {
             (resolved_harness, prepared.native_session_id.clone())
         };
-    if jailed && apply_jail_process_isolation(harness, &mut native_args) {
-        eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
+    if apply_opencode_private_server(harness, &mut native_args) {
+        let notice = if jailed {
+            config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail")
+        } else {
+            config.i18n.diagnostic(
+                "ai-memory: OpenCode is running --standalone so its plugin reports to this run",
+            )
+        };
+        eprintln!("{notice}");
     }
     if automatic_harness
         && matches!(
@@ -1402,6 +1448,18 @@ async fn run_once_with_wiring(
                 )
             ),
         }
+    }
+    // Adopting an existing session above can replace the initial launch plan.
+    if let Some(position) = codex_no_daemon_position(harness, &plan.args)
+        && codex_knows_no_daemon(&plan.program, &child_env, executable_search).await
+    {
+        plan.args.insert(position, OsString::from("--no-daemon"));
+        eprintln!(
+            "{}",
+            config.i18n.diagnostic(
+                "ai-memory: Codex is running --no-daemon so its hooks report to this run"
+            )
+        );
     }
     if yolo_requested {
         // Kiro's v2 and v3 engines take `--trust-all-tools`; an engine no
@@ -1855,7 +1913,7 @@ async fn run_once_with_wiring(
     let left_behind_session_ids = if let (Some(own), Some(followed)) =
         (own_session_id.as_deref(), native_session_id.as_deref())
     {
-        match claude_left_behind_session_ids(
+        match left_behind_session_ids(
             harness,
             &home,
             &repository.cwd,
@@ -1871,7 +1929,7 @@ async fn run_once_with_wiring(
                     diagnostic(
                         &config.i18n,
                         format!(
-                            "ai-memory: could not enumerate Claude sessions left behind by continuation ({error:#}); only the followed session will be imported"
+                            "ai-memory: could not enumerate sessions left behind by continuation ({error:#}); only the followed session will be imported"
                         )
                     )
                 );
@@ -1939,7 +1997,7 @@ async fn run_once_with_wiring(
                     diagnostic(
                         &config.i18n,
                         format!(
-                            "ai-memory: offline recovery records only the followed session; verify the left-behind Claude session(s) {} after the server returns",
+                            "ai-memory: offline recovery records only the followed session; verify the left-behind session(s) {} after the server returns",
                             left_behind_session_ids
                                 .iter()
                                 .map(|id| display_session_id(id))
@@ -2003,15 +2061,18 @@ async fn run_once_with_wiring(
         )
     );
     interrupt_task.abort();
-    if let Some((session, finalized)) = finalize_hookless_session(
-        config,
-        harness,
-        own_session_id.as_deref(),
-        &workspace,
-        &project,
-    )
-    .await
-    {
+    // `agy` ends no conversation its `/clear` closes; the last one goes last so
+    // its handoff is the newest.
+    let replaced = left_behind_session_ids
+        .iter()
+        .filter(|_| harness == ManagedHarness::Antigravity)
+        .map(String::as_str);
+    for own in replaced.chain(own_session_id.as_deref()) {
+        let Some((session, finalized)) =
+            finalize_hookless_session(config, harness, Some(own), &workspace, &project).await
+        else {
+            continue;
+        };
         let agent = harness.agent_kind().as_str();
         let session = display_session_id(&session.to_string());
         match finalized {
@@ -2072,13 +2133,47 @@ struct DegradedLaunch<'a> {
     wire_overrides: &'a super::run_autowire::WireOverrides,
 }
 
+/// The `--require-server` failure for a launch whose health probe nothing
+/// answered. Fails closed with the same "the agent was not started" context
+/// the prepare request would add, but names the `/healthz` URL that was
+/// actually probed: the workstream route was never requested (#3335). When
+/// the project ID alone made the server required, it names the ID and where
+/// it came from, since the same command without one launches offline (#3349).
+fn required_server_unreachable(
+    endpoint: &ServerEndpoint,
+    probe_error: UnreachableServer,
+    required_by_id: Option<IdSelection>,
+) -> anyhow::Error {
+    let diagnosis = probe_error.into_diagnosis(endpoint);
+    let diagnosis = match required_by_id {
+        None => diagnosis,
+        Some(IdSelection { id, saved: false }) => diagnosis.context(format!(
+            "--project-id {id} selects the project and requires a reachable server because \
+             offline recovery uses workspace and project names"
+        )),
+        Some(IdSelection { id, saved: true }) => diagnosis.context(format!(
+            "the checkout's saved binding selects project ID {id} and requires a reachable \
+             server because offline recovery uses workspace and project names"
+        )),
+    };
+    diagnosis.context("opening managed workstream; the agent was not started")
+}
+
+/// The project ID that alone made a launch require the server, and whether it
+/// came from the checkout's saved binding rather than `--project-id`.
+#[derive(Clone, Copy)]
+struct IdSelection {
+    id: ai_memory_core::ProjectId,
+    saved: bool,
+}
+
 /// Launch the harness without the server: warn loudly, do no server work at
 /// all, and return the child's exit code. See `docs/managed-workstreams.md`
 /// ("Degraded offline launches") for the exact lost/kept contract.
 async fn run_degraded_offline(
     config: &Config,
     launch: DegradedLaunch<'_>,
-    probe_error: reqwest::Error,
+    probe_error: UnreachableServer,
 ) -> Result<RunOutcome> {
     eprintln!(
         "{}",
@@ -2583,16 +2678,16 @@ fn spooled_events_note(spool: &super::hook_spool::SpoolHealth) -> String {
 }
 
 /// The loud one-time warning a degraded launch prints: what is lost, what
-/// still works, and how the local spool is bounded. Reuses
-/// [`augment_connect_error`]'s diagnosis so the operator sees the same
-/// server-URL explanation a hard failure would print.
+/// still works, and how the local spool is bounded. Reuses the probe's
+/// diagnosis, naming the `/healthz` URL it requested, so the operator sees the
+/// same server-URL explanation a hard failure would print.
 fn offline_launch_warning(
     endpoint: &ServerEndpoint,
     harness: ManagedHarness,
     spool_max_attempts: u32,
-    probe_error: reqwest::Error,
+    probe_error: UnreachableServer,
 ) -> String {
-    let diagnosis = augment_connect_error(probe_error, endpoint, &endpoint.build_url(""));
+    let diagnosis = probe_error.into_diagnosis(endpoint);
     format!(
         "ai-memory: WARNING: the ai-memory server at {} is unreachable — launching {} \
          WITHOUT server support.\n  {diagnosis:#}\n  Lost this run: no workstream lease or \
@@ -2858,11 +2953,13 @@ impl ChildSignalListeners {
 fn send_signal_to_pid(pid: u32, signal: sysinfo::Signal) -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = Pid::from_u32(pid);
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
-        ProcessRefreshKind::new(),
+        ProcessRefreshKind::nothing(),
     );
     system
         .process(pid)
@@ -3589,8 +3686,9 @@ fn read_jail_checklist(
 }
 
 /// The one-line account of what the jailed re-run enables, grouped the way
-/// the risk differs: credentials the agent can use, host capabilities, the
-/// user's own `no-X` entries, and — for an explicit selection — the visible
+/// the risk differs: credentials the agent can use, host capabilities,
+/// restrictions switched on, the user's own `no-X` entries, and — for an
+/// explicit selection — the visible
 /// rows it left out (forced off, summarized rather than spelled out) — and
 /// whether the project `.ai-jail` supplies the rest.
 fn jail_summary(
@@ -3611,6 +3709,7 @@ fn jail_summary(
     for (heading, kind) in [
         ("credentials", JailToggleKind::Credential),
         ("capabilities", JailToggleKind::Capability),
+        ("restrictions", JailToggleKind::Restriction),
     ] {
         let names = labels(kind);
         if !names.is_empty() {
@@ -4245,6 +4344,14 @@ async fn exec_under_ai_jail(
     let jail_lease_owner = mint_jail_lease_owner();
     let mut resolved = jail_resolved_env(config);
     resolved.push((JAIL_LEASE_OWNER_ENV, jail_lease_owner.clone()));
+    // ai-jail's ephemeral private home hides `config.toml`, `bearer_token_file`,
+    // and `<data_dir>/autowire-state/` while `--agent-state` mounts the host's
+    // harness configs read-write. Running auto-wire inside that re-exec would
+    // re-fire on every jailed launch with `AI_MEMORY_SERVER_URL` and the jailed
+    // `AI_MEMORY_AUTH_TOKEN`, overwriting host configs (for example replacing a
+    // token-free `mcp-bridge` entry with a static HTTP entry carrying the jail
+    // token). Wiring belongs on the host outside `--jail`.
+    resolved.push(("AI_MEMORY_RUN_AUTOWIRE", "false".to_owned()));
     if let Some(command) = next_run {
         resolved.push((NEXT_RUN_ENV, command));
     }
@@ -4539,9 +4646,23 @@ fn own_native_session(
         return Ok(None);
     }
     if let Some(native_session_id) = &plan.expected_session_id {
-        return Ok(Some(
-            NativeSessionIdentity::parse(native_session_id, sanitizer)?.into_string(),
-        ));
+        let expected = NativeSessionIdentity::parse(native_session_id, sanitizer)?.into_string();
+        if harness == ManagedHarness::Antigravity
+            && let Some(linked) = server_status
+                .filter(|status| status.native_session_linked)
+                .and_then(|status| status.native_session_id.as_deref())
+            && linked != expected
+            // An unreadable history only means no `/clear` can be proven, so
+            // the run keeps the session it launched, as it did before.
+            && antigravity_replaced_sessions(home, cwd, plan.session_dir.as_deref(), linked, None)
+                .unwrap_or_default()
+                .contains(&expected)
+        {
+            return Ok(Some(
+                NativeSessionIdentity::parse(linked, sanitizer)?.into_string(),
+            ));
+        }
+        return Ok(Some(expected));
     }
     let Some(linked) = server_status
         .filter(|status| status.native_session_linked)
@@ -4607,6 +4728,66 @@ fn follow_claude_continued_session(
             own
         }
     }
+}
+
+/// Sessions this run worked in before the one it ended in, oldest first.
+#[allow(clippy::too_many_arguments)]
+fn left_behind_session_ids(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    own_session_id: &str,
+    followed_session_id: &str,
+    started_at: SystemTime,
+) -> Result<Vec<String>> {
+    if harness == ManagedHarness::Antigravity {
+        antigravity_replaced_sessions(
+            home,
+            cwd,
+            session_dir,
+            followed_session_id,
+            Some(started_at),
+        )
+    } else {
+        claude_left_behind_session_ids(
+            harness,
+            home,
+            cwd,
+            session_dir,
+            own_session_id,
+            followed_session_id,
+            started_at,
+        )
+    }
+}
+
+/// The Antigravity conversations that in-app `/clear`s typed `since` then
+/// replaced on the way to `session`, oldest first. The hooks move the run past
+/// each one, so the conversation it is linked to is the last.
+fn antigravity_replaced_sessions(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    since: Option<SystemTime>,
+) -> Result<Vec<String>> {
+    let mut sessions = Vec::new();
+    let mut current = session.to_owned();
+    while let Some((replaced, typed_at)) =
+        antigravity_cleared_from(home, cwd, session_dir, &current)?
+    {
+        if since.is_some_and(|since| typed_at < since)
+            || replaced == session
+            || sessions.contains(&replaced)
+        {
+            break;
+        }
+        sessions.push(replaced.clone());
+        current = replaced;
+    }
+    sessions.reverse();
+    Ok(sessions)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5295,27 +5476,8 @@ fn effective_store(
     } else {
         cwd.join(root)
     };
-    std::fs::canonicalize(&absolute).unwrap_or_else(|_| canonical_prefix(&clean_path(&absolute)))
-}
-
-/// Canonicalize the deepest existing ancestor and keep the missing tail, so a
-/// store that does not exist yet still compares equal to the same directory
-/// once it does (on macOS, `/var` vs `/private/var`).
-fn canonical_prefix(path: &Path) -> PathBuf {
-    let mut tail = Vec::new();
-    let mut existing = path;
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            return tail.iter().rev().fold(real, |acc, part| acc.join(part));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
+    std::fs::canonicalize(&absolute)
+        .unwrap_or_else(|_| path_util::canonical_prefix(&clean_path(&absolute)))
 }
 
 fn remember_session_store(
@@ -5500,6 +5662,28 @@ async fn claude_background_attach_id(
         return None;
     }
     claude_live_background_attach_id(&output.stdout, native_session_id, cwd)
+}
+
+/// Whether this Codex has `--no-daemon`: a release from before the shared
+/// daemon rejects the option. A failed probe leaves the launch unchanged, and
+/// the server's stale-run recovery still covers it.
+async fn codex_knows_no_daemon(
+    program: &OsStr,
+    env: &EffectiveChildEnv,
+    search: ExecutableSearch<'_>,
+) -> bool {
+    let program = resolve_program(program, search).unwrap_or_else(|| program.into());
+    let mut command = Command::new(&program);
+    env.apply_to_tokio(&mut command);
+    command
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(CODEX_HELP_TIMEOUT, command.output()).await,
+        Ok(Ok(output)) if String::from_utf8_lossy(&output.stdout).contains("--no-daemon")
+    )
 }
 
 /// Resolve `program` to a concrete path the OS can actually start, or `None`
@@ -5719,6 +5903,8 @@ fn previous_harness_candidates(agent: AgentKind) -> &'static [ManagedHarness] {
         AgentKind::AntigravityCli => &[ManagedHarness::Antigravity],
         AgentKind::CopilotCli => &[ManagedHarness::Copilot],
         AgentKind::GeminiCli => &[ManagedHarness::Gemini],
+        AgentKind::QwenCode => &[ManagedHarness::Qwen],
+        AgentKind::Junie => &[ManagedHarness::Junie],
         _ => &[],
     }
 }
@@ -6318,8 +6504,9 @@ async fn import_managed_run_transcripts(
             .then(|| prepared_source_cursor.map(str::to_owned))
             .flatten();
         let mut session_state = capture.session_state();
+        let mut window = PageWindow::new(MAX_EXPORT_PAGES_PER_RUN);
         let mut pages = 0_usize;
-        while pages < MAX_EXPORT_PAGES_PER_RUN {
+        while window.allows(pages) {
             pages += 1;
             match export_transcript_page(
                 harness,
@@ -6336,16 +6523,17 @@ async fn import_managed_run_transcripts(
                         push_unique_loss(
                             &mut losses,
                             format!(
-                                "Claude session {} was left behind before continuation: {loss}",
+                                "session {} was left behind before continuation: {loss}",
                                 display_session_id(session_id)
                             ),
                         );
                     }
-                    if page.has_more && pages >= MAX_EXPORT_PAGES_PER_RUN {
+                    let is_last = window.is_last(pages, page.has_more, &page.transcript.events);
+                    if page.has_more && is_last {
                         push_unique_loss(
                             &mut losses,
                             format!(
-                                "Claude session {} was left behind before continuation: native transcript import reached the per-run window limit",
+                                "session {} was left behind before continuation: native transcript import reached the per-run window limit",
                                 display_session_id(session_id)
                             ),
                         );
@@ -6389,7 +6577,7 @@ async fn import_managed_run_transcripts(
                         }
                     }
                     cursor = next_cursor;
-                    if !has_more || cursor.is_none() {
+                    if is_last || !has_more || cursor.is_none() {
                         break;
                     }
                 }
@@ -6397,7 +6585,7 @@ async fn import_managed_run_transcripts(
                     push_unique_loss(
                         &mut losses,
                         format!(
-                            "Claude session {} was left behind before continuation: native transcript import failed: {error}",
+                            "session {} was left behind before continuation: native transcript import failed: {error}",
                             display_session_id(session_id)
                         ),
                     );
@@ -6407,9 +6595,7 @@ async fn import_managed_run_transcripts(
         }
     }
 
-    if mode != LaunchMode::Session
-        || harness.transcript_capability() != ai_memory_workstream::TranscriptCapability::Export
-    {
+    if mode != LaunchMode::Session {
         let transcript = ExportedTranscript {
             native_session_id: followed_session_id.unwrap_or_default().to_owned(),
             losses,
@@ -6477,6 +6663,7 @@ async fn import_managed_run_transcripts(
     flush_transcript_best_effort(i18n, harness, home, cwd, session_dir, followed_id).await;
 
     let mut capture_state = capture.session_state();
+    let mut window = PageWindow::new(MAX_EXPORT_PAGES_PER_RUN);
     let mut last_advanced_cursor = recovery_start_cursor.map(str::to_owned);
     let mut pages = 0_usize;
     loop {
@@ -6536,12 +6723,15 @@ async fn import_managed_run_transcripts(
                 for loss in page.transcript.losses {
                     push_unique_loss(&mut losses, loss);
                 }
-                let is_final_page = !page.has_more || pages >= MAX_EXPORT_PAGES_PER_RUN;
-                if page.has_more && pages >= MAX_EXPORT_PAGES_PER_RUN {
+                let is_final_page = window.is_last(pages, page.has_more, &page.transcript.events);
+                if page.has_more && is_final_page {
                     push_unique_loss(
                         &mut losses,
                         "native transcript import reached the per-run window limit; cursor advanced and remaining events will import on the next run".to_owned(),
                     );
+                    if window.split_tool_turn() {
+                        push_unique_loss(&mut losses, SPLIT_TOOL_TURN_LOSS.to_owned());
+                    }
                 }
                 let filtered_events = capture
                     .filter_ledger_events_stateful(&mut capture_state, page.transcript.events);
@@ -7090,6 +7280,7 @@ fn nonempty_session(value: &str) -> Option<String> {
 
 fn lease_owner() -> String {
     let host = sysinfo::System::host_name()
+        .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())
         .filter(|value| !value.trim().is_empty());
     lease_owner_label(host.as_deref(), std::process::id())
@@ -7157,6 +7348,8 @@ const fn managed_harness(choice: RunHarnessChoice) -> ManagedHarness {
         RunHarnessChoice::Antigravity => ManagedHarness::Antigravity,
         RunHarnessChoice::Copilot => ManagedHarness::Copilot,
         RunHarnessChoice::Gemini => ManagedHarness::Gemini,
+        RunHarnessChoice::Qwen => ManagedHarness::Qwen,
+        RunHarnessChoice::Junie => ManagedHarness::Junie,
     }
 }
 
@@ -7183,6 +7376,8 @@ const fn managed_harness_from_agent(agent: AgentKind) -> Option<ManagedHarness> 
         AgentKind::AntigravityCli => Some(ManagedHarness::Antigravity),
         AgentKind::CopilotCli => Some(ManagedHarness::Copilot),
         AgentKind::GeminiCli => Some(ManagedHarness::Gemini),
+        AgentKind::QwenCode => Some(ManagedHarness::Qwen),
+        AgentKind::Junie => Some(ManagedHarness::Junie),
         _ => None,
     }
 }
@@ -7208,6 +7403,8 @@ pub(crate) fn harness_from_journal_name(name: &str) -> Option<ManagedHarness> {
         "antigravity" => Some(ManagedHarness::Antigravity),
         "copilot" => Some(ManagedHarness::Copilot),
         "gemini" => Some(ManagedHarness::Gemini),
+        "qwen" => Some(ManagedHarness::Qwen),
+        "junie" => Some(ManagedHarness::Junie),
         _ => None,
     }
 }
@@ -7267,6 +7464,8 @@ mod tests {
         ManagedHarness::Antigravity,
         ManagedHarness::Copilot,
         ManagedHarness::Gemini,
+        ManagedHarness::Qwen,
+        ManagedHarness::Junie,
     ];
 
     /// The exact spelling `append_journal_entry` records for each harness,
@@ -7291,6 +7490,8 @@ mod tests {
             ManagedHarness::Antigravity => "antigravity",
             ManagedHarness::Copilot => "copilot",
             ManagedHarness::Gemini => "gemini",
+            ManagedHarness::Qwen => "qwen",
+            ManagedHarness::Junie => "junie",
         }
     }
 
@@ -8380,6 +8581,15 @@ mod tests {
             jail_summary(&[implied_off("docker")], false, &[]),
             "ai-memory: re-running inside ai-jail (everything else in the checklist off)"
         );
+        assert_eq!(
+            jail_summary(
+                &[choice("gpu", true), choice("protect-git-metadata", true)],
+                false,
+                &[]
+            ),
+            "ai-memory: re-running inside ai-jail (capabilities: GPU devices; \
+             restrictions: Git metadata protection)"
+        );
     }
 
     #[test]
@@ -8559,7 +8769,7 @@ mod tests {
         let name = "re\u{1b}]52;c;cHduZWQ=\u{7}search\u{1b}[2J\u{202e}";
         let id = "new\u{1b}[31mest";
         let has_control = |text: &str| text.contains(['\u{1b}', '\u{7}', '\u{202e}']);
-        for language in [Language::English, Language::PortugueseBrazil] {
+        for &language in Language::ALL {
             let i18n = Localizer::new(language);
             let mut output = Vec::new();
             choose_after_run(
@@ -10528,6 +10738,68 @@ mod tests {
     }
 
     #[test]
+    fn qwen_aliases_select_the_managed_adapter() {
+        for name in ["qwen", "qwen-code", "qwencode"] {
+            let cli = Cli::try_parse_from([
+                OsStr::new("ai-memory"),
+                OsStr::new("run"),
+                OsStr::new(name),
+                OsStr::new("-m"),
+                OsStr::new("qwen3"),
+            ])
+            .unwrap();
+            let CliCommand::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let choice = args.harness.expect("explicit harness");
+            assert_eq!(choice, crate::cli::RunHarnessChoice::Qwen, "{name}");
+            assert_eq!(managed_harness(choice), ManagedHarness::Qwen);
+            assert_eq!(run_harness_choice(ManagedHarness::Qwen), choice);
+            assert_eq!(
+                args.native_args,
+                ["-m", "qwen3"].map(OsString::from).to_vec()
+            );
+        }
+        assert_eq!(
+            managed_harness_from_agent(AgentKind::QwenCode),
+            Some(ManagedHarness::Qwen)
+        );
+        assert_eq!(
+            previous_harness_candidates(AgentKind::QwenCode),
+            [ManagedHarness::Qwen]
+        );
+    }
+
+    #[test]
+    fn junie_aliases_select_the_managed_adapter() {
+        for name in ["junie", "junie-cli"] {
+            let cli = Cli::try_parse_from([
+                OsStr::new("ai-memory"),
+                OsStr::new("run"),
+                OsStr::new(name),
+                OsStr::new("--model"),
+                OsStr::new("sonnet"),
+            ])
+            .unwrap();
+            let CliCommand::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let choice = args.harness.expect("explicit harness");
+            assert_eq!(choice, crate::cli::RunHarnessChoice::Junie, "{name}");
+            assert_eq!(managed_harness(choice), ManagedHarness::Junie);
+            assert_eq!(run_harness_choice(ManagedHarness::Junie), choice);
+            assert_eq!(
+                args.native_args,
+                ["--model", "sonnet"].map(OsString::from).to_vec()
+            );
+        }
+        assert_eq!(
+            managed_harness_from_agent(AgentKind::Junie),
+            Some(ManagedHarness::Junie)
+        );
+    }
+
+    #[test]
     fn command_code_aliases_select_the_managed_adapter() {
         for name in ["command-code", "commandcode", "cmdc", "cmd"] {
             let cli = Cli::try_parse_from([
@@ -11810,10 +12082,7 @@ mod tests {
             captured_args.display().to_string(),
         )];
 
-        for (index, language) in [Language::English, Language::PortugueseBrazil]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, &language) in Language::ALL.iter().enumerate() {
             config.language = language;
             config.i18n = Localizer::new(language);
             let error =
@@ -11840,10 +12109,12 @@ mod tests {
                 let report = crate::localization::failure_report(
                     &crate::localization::localize_failure(error, language),
                 );
-                assert!(
-                    report.contains("Outro serviço pode estar usando"),
-                    "{report}"
-                );
+                let localized = match language {
+                    Language::PortugueseBrazil => "Outro serviço pode estar usando",
+                    Language::SpanishArgentina => "Puede que otro servicio esté usando",
+                    Language::English => unreachable!("English is checked above"),
+                };
+                assert!(report.contains(localized), "{report}");
                 assert!(report.contains("405 Method Not Allowed"), "{report}");
                 assert!(!report.contains("Another service may"), "{report}");
                 assert!(!report.contains("<html>foreign</html>"), "{report}");
@@ -12084,6 +12355,115 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_id_selection_explains_why_offline_launch_is_refused() {
+        let (temp, mut config, mut resume) = offline_run_fixture(7).await;
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        config.runtime_env = crate::config::RuntimeEnv::for_checkout_tests(
+            repo.to_string_lossy(),
+            home.to_string_lossy(),
+            None,
+            false,
+        );
+        config.run.require_server = false;
+        resume.workspace = None;
+        resume.project = None;
+        resume.harness = Some(RunHarnessChoice::Codex);
+        resume.native_args = vec!["--resume".into()];
+        let captured = temp.path().join("captured-args");
+        resume.env = vec![
+            (
+                "CAPTURED_ENV".into(),
+                temp.path().join("captured-env").display().to_string(),
+            ),
+            ("CAPTURED_ARGS".into(), captured.display().to_string()),
+        ];
+        let wiring = WireOverrides::default();
+        let run = |args| run_from_with_wiring(&config, args, &repo, &wiring);
+        assert_eq!(run(resume.clone()).await.unwrap(), 7);
+        std::fs::remove_file(&captured).unwrap();
+
+        let endpoint = ServerEndpoint::for_checkout_at(&config, &repo)
+            .await
+            .unwrap();
+        let (workspace, project, _) =
+            resolve_scope_noting_marker_project(&config, None, None).unwrap();
+        let scope = ai_memory_core::ManagedProjectScope {
+            workspace_id: ai_memory_core::WorkspaceId::new(),
+            project_id: ai_memory_core::ProjectId::new(),
+            workspace: workspace.clone(),
+            project: project.clone(),
+        };
+        let assert_refused = |error: anyhow::Error, cause: &str| {
+            let detail = format!("{error:#}");
+            assert_eq!(
+                error.to_string(),
+                "opening managed workstream; the agent was not started"
+            );
+            assert!(detail.contains(cause), "{detail}");
+            assert!(
+                detail.contains("offline recovery uses workspace and project names"),
+                "{detail}"
+            );
+            let url = endpoint.build_url("/healthz");
+            assert!(
+                detail.contains(&format!("could not reach {url}")),
+                "{detail}"
+            );
+            assert!(
+                !captured.exists(),
+                "an ID-selected launch must not start the harness"
+            );
+        };
+        let mut explicit = resume.clone();
+        explicit.project_id = Some(scope.project_id);
+        let flag_id = scope.project_id;
+        let flag = format!("--project-id {flag_id} selects the project");
+        assert_refused(run(explicit).await.unwrap_err(), &flag);
+
+        let fingerprints = ai_memory_workstream::inspect_repository_fingerprints(&repo).unwrap();
+        crate::commands::project_registry::record_project_binding(
+            &config,
+            &endpoint,
+            &project,
+            &repo,
+            &scope,
+            &fingerprints,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::commands::project_registry::project_binding(
+                &config, &endpoint, &workspace, &project, &repo
+            )
+            .unwrap(),
+            Some(scope)
+        );
+        let mut new = resume.clone();
+        new.native_args.clear();
+        new.new_workstream = Some("separate".into());
+        let saved = format!("the checkout's saved binding selects project ID {flag_id}");
+        assert_refused(run(resume.clone()).await.unwrap_err(), &saved);
+        assert_refused(run(new).await.unwrap_err(), &saved);
+
+        // An operator who already required the server gets the plain
+        // diagnosis: the ID is not why the launch stopped.
+        let mut strict = resume.clone();
+        strict.require_server = true;
+        let detail = format!("{:#}", run(strict).await.unwrap_err());
+        assert!(!detail.contains("project ID"), "{detail}");
+        assert!(detail.contains("the agent was not started"), "{detail}");
+        assert!(!captured.exists());
+
+        resume.project = Some(project);
+        assert_eq!(run(resume).await.unwrap(), 7);
+        assert!(
+            captured.exists(),
+            "an explicit project name bypasses the cached ID"
+        );
+    }
+
     /// `--require-server` restores the fail-closed behavior with the same
     /// augmented diagnosis — including "the agent was not started" — and the
     /// harness never runs.
@@ -12107,11 +12487,12 @@ mod tests {
         );
         let full = format!("{error:#}");
         assert!(
-            full.contains("could not reach")
-                && full.contains("/workstream/runs")
-                && full.contains(&config.server_url),
+            full.contains("could not reach") && full.contains(&config.server_url),
             "the augmented connect diagnosis is reused verbatim: {full}"
         );
+        // The probe, not the workstream request, is what failed (#3335).
+        assert!(full.contains("/healthz"), "{full}");
+        assert!(!full.contains("/workstream/runs"), "{full}");
         assert!(
             !temp.path().join("repo").join("capture-harness").exists()
                 || std::fs::read_to_string(temp.path().join("captured-args")).is_err(),
@@ -12140,6 +12521,29 @@ mod tests {
         );
     }
 
+    /// #3335: a `--require-server` launch whose health probe nothing
+    /// answered names the probed `/healthz` URL, mount prefix included, not
+    /// the workstream route it never requested.
+    #[tokio::test]
+    async fn required_server_failure_names_the_probed_healthz_url() {
+        let endpoint =
+            ServerEndpoint::from_pair(Some(format!("{}/memory", offline_server_url())), None);
+        let ServerProbe::Unreachable(probe_error) = probe_server(&endpoint).await else {
+            panic!("the no-answer endpoint is unreachable");
+        };
+        let error = format!(
+            "{:#}",
+            required_server_unreachable(&endpoint, probe_error, None)
+        );
+
+        assert!(
+            error.contains(&format!("could not reach {}/memory/healthz", endpoint.url)),
+            "{error}"
+        );
+        assert!(!error.contains("/workstream/runs"), "{error}");
+        assert!(error.contains("the agent was not started"), "{error}");
+    }
+
     /// The degraded-launch warning names everything the operator needs: the
     /// server URL, what is unavailable, what remains recoverable, the bounded
     /// retention, and the opt-outs.
@@ -12158,6 +12562,10 @@ mod tests {
 
         assert!(warning.contains(&endpoint.url), "{warning}");
         assert!(warning.contains("could not reach"), "{warning}");
+        assert!(
+            warning.contains(&format!("could not reach {}/healthz", endpoint.url)),
+            "the diagnosis names the probed URL (#3335): {warning}"
+        );
         assert!(warning.contains("Lost this run"), "{warning}");
         assert!(warning.contains("Still works"), "{warning}");
         assert!(warning.contains("spool"), "{warning}");
@@ -13801,7 +14209,9 @@ mod tests {
         confirms.store(false, Ordering::SeqCst);
         args.project = None;
         args.project_id = Some(scope.project_id);
-        let error = run_from(&config, args, repo.path()).await.unwrap_err();
+        let error = run_from(&config, args.clone(), repo.path())
+            .await
+            .unwrap_err();
         assert!(
             error.to_string().contains("did not confirm project-ID"),
             "{error:#}"
@@ -13812,9 +14222,33 @@ mod tests {
             "old-server response must not start the child"
         );
         assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        // A launcher outside the checkout (show, continue, resume) passes the
+        // checkout's own name with the ID. The ID still selects the project,
+        // and the binding answers that name afterwards (#3239).
+        confirms.store(true, Ordering::SeqCst);
+        args.project = Some("checkout-name".into());
+        args.project_id = Some(scope.project_id);
+        assert_eq!(
+            run_from(&config, args.clone(), repo.path()).await.unwrap(),
+            0
+        );
+        let endpoint = ServerEndpoint::for_checkout_at(&config, repo.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            super::super::project_registry::project_binding(
+                &config,
+                &endpoint,
+                "ws",
+                "checkout-name",
+                repo.path(),
+            )
+            .unwrap(),
+            Some(scope.clone())
+        );
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
-        for index in [0, 1, 3] {
+        assert_eq!(requests.len(), 5);
+        for index in [0, 1, 3, 4] {
             assert_eq!(requests[index].project_id, Some(scope.project_id));
             assert!(
                 requests[index].project.is_empty(),
@@ -15291,6 +15725,41 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn antigravity_resume_keeps_its_session_when_the_clear_history_cannot_be_read() {
+        // A `/clear` can only move a resumed run when the history proves it. A
+        // checkout that no longer resolves must leave the launched session.
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join("agy");
+        std::fs::create_dir_all(store.join("conversations")).unwrap();
+        std::fs::write(store.join("history.jsonl"), "{}\n").unwrap();
+        let mut plan =
+            build_launch_plan(ManagedHarness::Antigravity, None, Vec::new(), None).unwrap();
+        plan.session_dir = Some(store.join("conversations"));
+        let expected = "0b8f6c2e-5d1a-4c3e-9f7a-1e2d3c4b5a69";
+        plan.expected_session_id = Some(expected.into());
+        let status = ManagedRunStatus {
+            run_id: ManagedRunId::new(),
+            workstream_id: WorkstreamId::new(),
+            agent: AgentKind::AntigravityCli,
+            native_session_id: Some("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f".into()),
+            native_session_linked: true,
+            context_delivered: false,
+            state: "active".into(),
+        };
+        let sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig::default()).unwrap();
+        let own = own_native_session(
+            &plan,
+            ManagedHarness::Antigravity,
+            home.path(),
+            &home.path().join("removed-checkout"),
+            Some(&status),
+            &sanitizer,
+        )
+        .unwrap();
+        assert_eq!(own.as_deref(), Some(expected));
+    }
+
     #[tokio::test]
     async fn native_identity_run_status_and_expected_refuse_before_discovery() {
         let home = tempfile::tempdir().unwrap();
@@ -15913,6 +16382,81 @@ mod tests {
             "untrusted harness child must never inherit AI_MEMORY_JAIL_LEASE_OWNER"
         );
         server.abort();
+    }
+
+    /// The jailed re-exec runs inside ai-jail's ephemeral private home where
+    /// `config.toml`, `bearer_token_file`, and `<data_dir>/autowire-state/` are
+    /// hidden while `--agent-state` mounts the host's harness configs. Forwarding
+    /// `AI_MEMORY_RUN_AUTOWIRE=false` into the jailed child keeps that re-exec
+    /// from overwriting host MCP/hook configs on every jailed launch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_under_ai_jail_disables_autowire_in_the_jailed_reexec() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let argv_file = tmp.path().join("jail-argv.txt");
+        let autowire_file = tmp.path().join("jail-autowire.txt");
+        let fake_jail = tmp.path().join("ai-jail");
+        std::fs::write(
+            &fake_jail,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 printf '%s' \"${{AI_MEMORY_RUN_AUTOWIRE-unset}}\" > '{}'\n",
+                argv_file.display(),
+                autowire_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = Config::default();
+        config.server_url = "https://memory.example.invalid".into();
+        config.runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[
+            ("AI_MEMORY_AUTH_TOKEN", "aim_jail_token"),
+            ("AI_MEMORY_RUN_AUTOWIRE", "true"),
+        ]);
+
+        let support = JailSupport::default();
+        let code = exec_under_ai_jail(
+            &fake_jail,
+            &config,
+            JailSupervisorScope {
+                cwd: tmp.path(),
+                workspace: "default",
+                project: "app",
+                explicit_project_id: None,
+            },
+            JailLaunch {
+                support: &support,
+                contract: None,
+                harness: Some(ManagedHarness::Antigravity),
+            },
+            &[],
+            false,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--env", "AI_MEMORY_RUN_AUTOWIRE"]),
+            "ai-jail must forward AI_MEMORY_RUN_AUTOWIRE into the jailed re-exec: {argv:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&autowire_file).unwrap(),
+            "false",
+            "jailed re-exec must receive AI_MEMORY_RUN_AUTOWIRE=false even if host env set true"
+        );
     }
 
     #[cfg(unix)]

@@ -178,6 +178,7 @@ impl TranscriptCapture {
     /// one. A record the exporter skipped as oversized could have been one of
     /// the turn's calls, so its marker counts as an orphan call there and an
     /// id-less result of that turn fails closed with it.
+    #[cfg(test)]
     pub(crate) fn decide(&self, events: &[NewWorkstreamEvent]) -> Vec<EventCapture> {
         let mut state = self.session_state();
         self.decide_stateful(&mut state, events)
@@ -435,6 +436,104 @@ fn inspect_call(
     EventCapture::from_decision(decision)
 }
 
+/// Pages an import may read past its window to finish a tool turn the window
+/// would otherwise split.
+const MAX_TOOL_TURN_EXTENSION_PAGES: usize = 2;
+
+/// How many transcript pages one import reads (#2880).
+///
+/// The capture state that pairs a tool result with its call lives only for
+/// one import. A window that ends between a call and its result leaves the
+/// result to the next hook or run, which has no call to inherit from and,
+/// under `[capture] ignore_paths`, drops it. So a page that ends inside a
+/// tool turn extends the window, up to [`MAX_TOOL_TURN_EXTENSION_PAGES`]
+/// extra pages, and the pair lands in the same import.
+pub(crate) struct PageWindow {
+    limit: usize,
+    extensions_left: usize,
+    split_tool_turn: bool,
+}
+
+/// The loss an import records when its window still ends inside a tool turn.
+pub(crate) const SPLIT_TOOL_TURN_LOSS: &str = "native transcript import window ended inside a tool turn; a tool result read by the next import has no call to pair with, so its output is withheld";
+
+impl PageWindow {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            extensions_left: MAX_TOOL_TURN_EXTENSION_PAGES,
+            split_tool_turn: false,
+        }
+    }
+
+    /// Whether the window closed inside a tool turn after its extensions ran
+    /// out, so the next import may drop that turn's results.
+    pub(crate) const fn split_tool_turn(&self) -> bool {
+        self.split_tool_turn
+    }
+
+    /// Whether another page may be read after `pages` pages.
+    pub(crate) const fn allows(&self, pages: usize) -> bool {
+        pages < self.limit
+    }
+
+    /// Whether the import stops after its `pages`-th page, which holds
+    /// `events` and is followed by more records when `has_more`. Call it
+    /// once per page, before the page's events are filtered.
+    pub(crate) fn is_last(
+        &mut self,
+        pages: usize,
+        has_more: bool,
+        events: &[NewWorkstreamEvent],
+    ) -> bool {
+        if !has_more {
+            return true;
+        }
+        if pages < self.limit {
+            return false;
+        }
+        if ends_inside_tool_turn(events) {
+            if self.extensions_left > 0 {
+                self.extensions_left -= 1;
+                self.limit += 1;
+                return false;
+            }
+            self.split_tool_turn = true;
+        }
+        true
+    }
+}
+
+/// Whether the last turn of `events` has a tool call whose result is not in
+/// `events`: a call with an id no later result answers, or more id-less calls
+/// than id-less results. A user message ends the turn, so a call interrupted
+/// before an earlier prompt does not count.
+fn ends_inside_tool_turn(events: &[NewWorkstreamEvent]) -> bool {
+    let mut answered: Vec<&str> = Vec::new();
+    let mut idless_results = 0_usize;
+    for event in events.iter().rev() {
+        match event.kind {
+            WorkstreamEventKind::Message
+                if matches!(event.role.as_deref(), Some("user" | "human")) =>
+            {
+                break;
+            }
+            WorkstreamEventKind::ToolResult => match call_id(event) {
+                Some(id) => answered.push(id),
+                None => idless_results += 1,
+            },
+            WorkstreamEventKind::ToolCall => match call_id(event) {
+                Some(id) if !answered.contains(&id) => return true,
+                Some(_) => {}
+                None if idless_results == 0 => return true,
+                None => idless_results -= 1,
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The absolute working directory the event's own record names, if any.
 fn record_cwd(event: &NewWorkstreamEvent) -> Option<&str> {
     event
@@ -609,6 +708,53 @@ mod tests {
             .collect()
     }
 
+    /// #2880: a page that ends between a call and its result extends the
+    /// window, at most twice; a complete turn, a call interrupted before a
+    /// later prompt, or the last page do not.
+    #[test]
+    fn a_page_window_extends_only_to_finish_a_tool_turn() {
+        let path = Path::new("/repo/src/main.rs");
+        let user = event(WorkstreamEventKind::Message, "user", "go", json!({}));
+        let open = [user.clone(), read_call(path, Some("a"))];
+        let answered = [
+            user.clone(),
+            read_call(path, Some("a")),
+            result("out", Some("a")),
+        ];
+        let parallel = [
+            user.clone(),
+            read_call(path, Some("a")),
+            read_call(path, Some("b")),
+            result("out", Some("a")),
+        ];
+        let idless = [
+            user.clone(),
+            read_call(path, None),
+            read_call(path, None),
+            result("out", None),
+        ];
+        let interrupted = [read_call(path, Some("a")), user];
+        assert!(ends_inside_tool_turn(&open));
+        assert!(ends_inside_tool_turn(&parallel));
+        assert!(ends_inside_tool_turn(&idless));
+        assert!(!ends_inside_tool_turn(&answered));
+        assert!(!ends_inside_tool_turn(&interrupted));
+
+        let mut window = PageWindow::new(1);
+        assert!(window.is_last(1, true, &answered));
+        assert!(window.is_last(1, false, &open), "nothing left to read");
+        assert!(!window.is_last(1, true, &open));
+        assert!(window.allows(1));
+        assert!(!window.is_last(2, true, &open));
+        assert!(!window.split_tool_turn());
+        assert!(window.is_last(3, true, &open), "two extensions at most");
+        assert!(!window.allows(3));
+        assert!(
+            window.split_tool_turn(),
+            "a window that still splits a turn says so"
+        );
+    }
+
     /// Paired by id, an excluded read drops both halves while a public read in
     /// the same turn is kept — even when the results answer out of order.
     #[test]
@@ -710,6 +856,79 @@ mod tests {
                 "{tool} without arguments must drop under active ignore_paths"
             );
         }
+    }
+
+    /// A Junie session exported from `events.jsonl` meets the checkout's
+    /// `ignore_paths` the way the live hook does: a viewed or shell-read file
+    /// under the ignored path is dropped, a public one is kept, and a tool
+    /// block whose input is prose keeps no output under the policy.
+    #[tokio::test]
+    async fn junie_exported_tool_calls_honor_capture_exclusions() {
+        let repo = checkout(Some("secret/**"));
+        let id = "session-261214-103654-1dby";
+        let sessions = tempfile::tempdir().unwrap();
+        let dir = sessions.path().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("summary.json"),
+            json!({"sessionId": id, "projectDir": repo.path()}).to_string(),
+        )
+        .unwrap();
+        let block = |kind: &str, fields: Value| {
+            let mut event = json!({"kind": kind, "status": "COMPLETED"});
+            for (key, value) in fields.as_object().unwrap() {
+                event[key] = value.clone();
+            }
+            json!({"kind": "SessionA2uxEvent", "event": {"agentEvent": event}}).to_string()
+        };
+        let lines = [
+            json!({"kind": "UserPromptEvent", "prompt": "look around"}).to_string(),
+            block(
+                "ViewFilesBlockUpdatedEvent",
+                json!({"stepId": "v1", "files": [
+                    repo.path().join("secret/token.env"),
+                    repo.path().join("src/lib.rs"),
+                ]}),
+            ),
+            block(
+                "TerminalBlockUpdatedEvent",
+                json!({"stepId": "t1", "command": "cat secret/token.env"}),
+            ),
+            block(
+                "TerminalBlockUpdatedEvent",
+                json!({"stepId": "t2", "command": "cargo test"}),
+            ),
+            block(
+                "ToolBlockUpdatedEvent",
+                json!({"stepId": "b1", "toolType": "Bash", "text": "printed the token",
+                       "details": "EXCLUDED_CONTENT_CANARY"}),
+            ),
+        ];
+        std::fs::write(dir.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let exported = ai_memory_workstream::export_transcript(
+            ai_memory_workstream::ManagedHarness::Junie,
+            sessions.path(),
+            repo.path(),
+            Some(sessions.path()),
+            id,
+            None,
+        )
+        .await
+        .unwrap();
+        let contents: Vec<_> = exported.events.iter().map(|e| e.content.as_str()).collect();
+        let capture = TranscriptCapture::for_checkout(repo.path(), repo.path());
+        assert_eq!(
+            kinds(&capture.decide(&exported.events)),
+            ["keep", "drop", "keep", "drop", "keep", "drop", "drop"],
+            "{contents:#?}"
+        );
+        let kept = capture.filter_ledger_events(exported.events);
+        assert!(
+            kept.iter()
+                .all(|e| !e.content.contains("token") && !e.content.contains("CANARY")),
+            "{kept:#?}"
+        );
     }
 
     /// Without ids, a result takes the strictest decision of its turn, so a

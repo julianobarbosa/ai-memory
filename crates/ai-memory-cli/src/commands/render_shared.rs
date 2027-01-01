@@ -48,7 +48,8 @@ use crate::commands::path_util::strip_windows_verbatim_prefix;
 /// it in `reason` (<https://code.claude.com/docs/en/changelog>, v2.1.335). It
 /// reuses the stop script the same way, and the server reads both from the
 /// payload. A Claude Code older than v2.1.335 ignores an event it does not
-/// know with a settings warning, as it does for `StopFailure`.
+/// know with a settings warning at every launch, so `install-hooks` leaves
+/// `Interrupt` out for one (`claude_version`, #3062).
 ///
 /// Adding a hook event means updating this list AND adding the matching `.sh`
 /// and `.ps1` files under `hooks/claude-code/` (a reused script like
@@ -333,6 +334,61 @@ pub(crate) const QWEN_CODE_EVENTS: [(&str, &str); 11] = [
     ("SubagentStart", "subagent-start.sh"),
     ("SubagentStop", "subagent-stop.sh"),
 ];
+
+/// MiniMax Code lifecycle events ai-memory hooks, as declared in the
+/// `hooks/hooks.json` of the local plugin `install-hooks --agent mcode`
+/// writes. Each pair is `(event-name-in-hooks.json, native hook-event script
+/// stem)`; mcode has no script bundle, so the `.sh` name only carries the
+/// event token the native command is rendered with.
+///
+/// mcode 0.8.3 accepts Claude Code's vocabulary in a `.claude-plugin`
+/// package (`SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`,
+/// `PermissionRequest`, `PostToolUse`, `SubagentStart`, `SubagentStop`,
+/// `Stop`, `PreCompact`, `PostCompact`; `@minimax-ai/code`
+/// `chunks/chunk-THW4GV6G.js`). `PermissionRequest` carries nothing to
+/// remember and `PostCompact` has no native hook event, so neither is wired.
+/// Subagent events arrive under the parent session's id, as Claude Code's
+/// do. `SessionEnd` fires when a session is archived or after 30 idle
+/// minutes in a process that is still running, so a short-lived run closes
+/// with `ai-memory finalize-session --agent mcode`.
+pub(crate) const MCODE_EVENTS: [(&str, &str); 9] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+    ("SubagentStart", "subagent-start.sh"),
+    ("SubagentStop", "subagent-stop.sh"),
+];
+
+/// JetBrains Junie CLI lifecycle events ai-memory hooks. Each pair is
+/// `(event-name-in-$JUNIE_HOME/config.json, native hook-event script stem)`;
+/// Junie has no script bundle, so the `.sh` name only carries the event token
+/// the native command is rendered with.
+///
+/// Junie CLI documents `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+/// `PostToolUse`, `Stop`, `StopFailure`, and `SessionEnd` (plus `ModelResolve`
+/// and `PermissionRequest`, which do not carry memory data). `StopFailure`
+/// follows Claude Code's wire protocol and maps to `stop`. Junie fires no
+/// `PreCompact` event, though `SessionStart` fires with `source: "compact"`.
+pub(crate) const JUNIE_EVENTS: [(&str, &str); 7] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("Stop", "stop.sh"),
+    ("StopFailure", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+];
+
+/// Seconds MiniMax Code waits for one ai-memory hook. mcode reads a
+/// handler's `timeout` as whole seconds from 1 to 10 and rejects any other
+/// value as `HOOK_SCHEMA_INVALID`, dropping the handler; without one it
+/// waits 5 (mcode 0.8.3). The ceiling leaves `SessionStart` room to fetch a
+/// handoff, which a killed hook would claim without delivering.
+pub(crate) const MCODE_HOOK_TIMEOUT_SECS: u64 = 10;
 
 /// Seconds Muse waits for one ai-memory hook. Muse reads `timeout` in
 /// seconds, like the Claude Code plugins it loads. The capture POST is
@@ -906,8 +962,9 @@ function captureFoldSegments(parts: string[], rooted: boolean): string[] { const
 function captureFileRelative(target: string, base: string, checkout: string, windowsHost: boolean): { path: string } | { skipped: string } { const own = captureFileParts(target, windowsHost); const from = captureFileParts(base, windowsHost); const joined = own.prefix ? own : { prefix: from.prefix, rooted: own.rooted || from.rooted, segments: own.rooted ? own.segments : captureFoldSegments([...from.segments, ...own.segments], from.rooted) }; const root = captureFileParts(checkout, windowsHost); if (joined.prefix !== root.prefix || joined.rooted !== root.rooted || root.segments.some((segment, index) => joined.segments[index] !== segment)) return { skipped: "outside_checkout" }; const key = joined.segments.slice(root.segments.length).join("/"); return captureFileKey(key) ? { path: key } : { skipped: "refused" }; }
 // The file an OMP `read` or `write` path names (`captureOmpReadings`), as OMP resolves it: the full name when a file has it, else the longest part before a `:` or `?` that names one (`src/app.ts:5-9` is `src/app.ts`, `vault.zip:notes/a.md` the archive), else the full name; any other path is itself.
 function captureOmpTarget(path: string, readings: string[] | undefined, base: string): string { if (!readings?.length || captureExists(resolve(base, path))) return path; for (let i = readings.length - 1; i >= 0; i--) if (captureExists(resolve(base, readings[i]))) return readings[i]; return path; }
+// Pi always uses its normalized path, even if the literal spelling also exists. Only OMP uses existence to choose a reading.
 // The reserved `_ai_memory_file` field of a kept file-tool post (#1843): the one file the call names, relative to the checkout root of the lexical cwd, or why it has none; undefined when the call names no single file. An event without a cwd has no checkout to key the path to, so it is `no_checkout` rather than an absent field, which the server would count as an older client. The key is relative to the event's own checkout: these integrations do not reroute a tool event into the checkout an absolute target names, as the native `tool_location_routing_cwd` does, so such a target is `outside_checkout` here. Lexical like the policy, so a symlinked cwd is not resolved, and relative to the nearest `.git` rather than the marker, so two worktrees produce the same key. The path rules follow the OS the plugin runs on, as the native client's `Path` does, not the cwd's spelling (a POSIX `//home/u` is no share), and the base is the cwd as spelled, not the policy's Windows respelling (`\\?\C:\repo` stays verbatim); mirrors `file_path_field`.
-function captureFileField(tool: CaptureTool, cwd: string | undefined): { version: 1; path?: string; skipped?: string } | undefined { const targets = tool.paths ?? tool.patch; if (tool.family !== "file" || targets?.length !== 1 || tool.globs) return undefined; const base = cwd && resolve(cwd); const root = base ? captureCheckoutRoot(base) : undefined; return { version: 1, ...(root === undefined ? { skipped: "no_checkout" } : captureFileRelative(captureOmpTarget(targets[0], tool.readings, base), base, root, typeof process !== "undefined" && process.platform === "win32")) }; }
+function captureFileField(tool: CaptureTool, cwd: string | undefined): { version: 1; path?: string; skipped?: string } | undefined { const targets = tool.paths ?? tool.patch; if (tool.family !== "file" || targets?.length !== 1 || tool.globs) return undefined; const base = cwd && resolve(cwd); const root = base ? captureCheckoutRoot(base) : undefined; const agent: string = typeof AGENT === "string" ? AGENT : ""; return { version: 1, ...(root === undefined ? { skipped: "no_checkout" } : captureFileRelative(agent === "pi" ? (tool.readings?.[0] ?? targets[0]) : captureOmpTarget(targets[0], tool.readings, base), base, root, typeof process !== "undefined" && process.platform === "win32")) }; }
 function capturePolicy(payload: Record<string, unknown>, cwd: string | undefined, event?: string): { disposition: CaptureDisposition; protocol?: CaptureProtocol; serverRoutedProfile?: string; payload: Record<string, unknown> } { if (captureOwnedExternally()) return { disposition: "drop", payload }; const serverRoute = captureServerRouted(cwd); if (serverRoute) return { disposition: "drop", ...(serverRoute.profile ? { serverRoutedProfile: serverRoute.profile } : {}), payload }; const markerPresent = !!findMarker(cwd); if (CAPTURE_MODE === "allowlist" && !markerPresent) return { disposition: "drop", payload }; const own = findMarker(cwd); let config = captureConfigAt(own, cwd); const tool = captureTool(payload); let disposition = captureDecide(tool, config); if (disposition !== "drop" && tool.family !== "unknown") for (const other of captureForeignConfigs(tool, config, cwd, own)) { const decided = captureDecide(tool, other); if (captureRank[decided] > captureRank[disposition]) { disposition = decided; config = other; } } const file = event === "post-tool-use" && disposition === "keep" ? captureFileField(tool, cwd) : undefined; if (config.state === "inactive") return { disposition, payload: file ? { ...payload, _ai_memory_file: file } : payload }; const extraction = config.state === "active" && tool.family === "search-list" ? "not-applicable" : tool.extraction === "not-applicable" ? "extracted" : tool.extraction; const protocol: CaptureProtocol = { version: CAPTURE_POLICY_V1, disposition, policy_state: config.state, tool_family: tool.family, path_count: tool.paths?.length ?? 0, extraction_state: extraction }; if (disposition === "metadata-only") { const session = payload.sessionID ?? payload.sessionId ?? payload.session_id; const routing = typeof payload.cwd === "string" ? payload.cwd : cwd; return { disposition, protocol, payload: { ...(typeof session === "string" ? { session_id: session } : {}), ...(typeof routing === "string" ? { cwd: routing } : {}), tool_family: tool.family, tool_name: tool.family, ...(tool.callID ? { tool_call_id: tool.callID } : {}), _ai_memory_capture: protocol } }; } if (disposition === "keep") return { disposition, protocol, payload: { ...payload, _ai_memory_capture: protocol, ...(file ? { _ai_memory_file: file } : {}) } }; return { disposition, protocol, payload }; }
 "##;
     let names = |names: &[&str]| {
@@ -1398,9 +1455,8 @@ pub(crate) const HERMES_HOOK_TIMEOUT_SECONDS: u64 = 20;
 /// `KEY=value script` prefix every shell-run harness gets would be parsed as
 /// extra argv entries. The native platform already emits the argv form
 /// (`<exe> [--data-dir …] hook --event … --agent hermes --server-url …`), and
-/// the YAML single-quote keeps any POSIX quoting inside it intact. ai-memory
-/// deliberately does not write the file: it is YAML the installer would have
-/// to splice, and Hermes gates user hooks behind its own acceptance prompt.
+/// the YAML single-quote keeps any POSIX quoting inside it intact. Both
+/// preview and apply leave approval to Hermes.
 #[must_use]
 pub(crate) fn build_hermes_hooks_yaml(
     server_url: &str,
@@ -1609,6 +1665,52 @@ pub(crate) fn build_muse_hooks_payload(
     payload
 }
 
+/// `{"hooks": <event map>}` for MiniMax Code: the `hooks/hooks.json` of the
+/// local `ai-memory` plugin under `$MINIMAX_DATA_DIR/plugins`, in Claude
+/// Code's nested shape with an empty matcher (every tool, every
+/// `SessionStart` source). A `.claude-plugin` package makes mcode run each
+/// `command` with the Claude Code-shaped event JSON on stdin and only a
+/// short allowlist of the environment (`PATH`, `HOME`, `LANG`, `TERM`,
+/// `SHELL`, `USER`, `TMPDIR`, ...), so every entry invokes the native
+/// `ai-memory hook` command with its server, data dir and agent baked in;
+/// there is no script bundle. Each handler carries
+/// [`MCODE_HOOK_TIMEOUT_SECS`].
+pub(crate) fn build_mcode_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+    absolute_paths: bool,
+) -> Value {
+    let mut payload = build_hook_payload_for_platform(
+        &MCODE_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "mcode",
+            data_dir,
+            project_strategy,
+        )
+        .with_absolute_paths(absolute_paths),
+    );
+    if let Some(events) = payload.get_mut("hooks").and_then(Value::as_object_mut) {
+        for groups in events.values_mut().filter_map(Value::as_array_mut) {
+            for handler in groups
+                .iter_mut()
+                .filter_map(|group| group.get_mut("hooks").and_then(Value::as_array_mut))
+                .flatten()
+                .filter_map(Value::as_object_mut)
+            {
+                handler.insert("timeout".into(), Value::from(MCODE_HOOK_TIMEOUT_SECS));
+            }
+        }
+    }
+    payload
+}
+
 /// `{"hooks": <event map>}` for Tencent CodeBuddy Code (#1299). The `hooks`
 /// key of `~/.codebuddy/settings.json` holds Claude Code's nested shape
 /// (`"Event": [{"matcher": "", "hooks": [{"type": "command", "command": …}]}]`).
@@ -1740,6 +1842,34 @@ pub(crate) fn build_qwen_code_hooks_payload(
             data_dir,
             project_strategy,
         ),
+    )
+}
+
+/// `{"hooks": <event map>}` for JetBrains Junie CLI's `$JUNIE_HOME/config.json`
+/// (default `~/.junie/config.json`). Junie uses Claude Code's nested shape
+/// without `matcher` (`UserPromptSubmit` and `Stop` do not support `matcher`,
+/// and omitting it matches every value on the other events). Every entry runs
+/// ai-memory's native `hook` command directly; there is no script bundle.
+pub(crate) fn build_junie_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+    capture_assistant: bool,
+) -> Value {
+    build_hook_payload_for_platform(
+        &JUNIE_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::NestedWithoutMatcher,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "junie",
+            data_dir,
+            project_strategy,
+        )
+        .with_capture_assistant(capture_assistant),
     )
 }
 
@@ -2083,11 +2213,18 @@ pub(crate) fn build_antigravity_statusline_command(
     absolute_paths: bool,
     chain_command: Option<&str>,
 ) -> String {
-    let exe = if absolute_paths {
-        embedded_exe_from(std::env::current_exe().ok())
-    } else {
-        PathBuf::from(FALLBACK_HOOK_EXE)
-    };
+    // Resolve the binary the way the native lifecycle hooks in the same
+    // refresh do (`hook_command`), whether or not absolute paths were asked
+    // for. `upgrade` re-renders with `absolute_paths: false`, and a bare name
+    // breaks the status line for a binary that is not on PATH while the hooks
+    // beside it keep working (#2870). Script platforms (the Docker wrappers
+    // force one) keep the bare name: the host resolves the wrapper from PATH,
+    // and this process's own path would be the one inside the container.
+    let exe = antigravity_statusline_exe(
+        absolute_paths,
+        local_hook_policy_v1_supported(),
+        hook_embedded_exe_path,
+    );
     // The status line uses cmd /c on Windows, like the lifecycle hooks.
     // https://antigravity.google/docs/cli/statusline/#configuration
     let quote = if cfg!(windows) {
@@ -2096,6 +2233,20 @@ pub(crate) fn build_antigravity_statusline_command(
         NativeQuote::Posix
     };
     antigravity_statusline_command_with_exe(&exe, data_dir, chain_command, quote)
+}
+
+/// The binary [`build_antigravity_statusline_command`] names, with the
+/// platform check and the embedded path injected for tests.
+fn antigravity_statusline_exe(
+    absolute_paths: bool,
+    native_platform: bool,
+    embedded: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    if absolute_paths || native_platform {
+        embedded()
+    } else {
+        PathBuf::from(FALLBACK_HOOK_EXE)
+    }
 }
 
 fn antigravity_statusline_command_with_exe(
@@ -4980,8 +5131,10 @@ for (const [payload, cwd, event, expected, label] of [
   // A POSIX cwd spelled with a leading `//` is still POSIX for the index, as for the native client on that OS.
   [{{ tool: "read", args: {{ filePath: "a\\b.rs" }} }}, `/${{fileRepo}}`, post, filePath("a\\b.rs"), "file-posix-double-slash-cwd"],
 ] as [Record<string, unknown>, string | undefined, string | undefined, string | undefined, string][]) {{ const got = JSON.stringify(fileOf(payload, cwd, event)); check(got === expected, `${{label}}: ${{got}}`); }}
-// OMP keys the file its path names (`captureOmpTarget`): the full name when a file has it, else the part before the selector or archive member that does; Pi reads the name it is given.
+// OMP keys the file its path names (`captureOmpTarget`): the full name when a file has it, else the part before the selector or archive member that does; Pi strips a leading @ even when both spellings exist.
 mkdirSync(join(fileRepo, "omp"), {{ recursive: true }});
+mkdirSync(join(fileRepo, "@omp"), {{ recursive: true }});
+writeFileSync(join(fileRepo, "@omp", "app.ts"), "literal");
 for (const name of ["app.ts", "vault.zip", "odd:1-5"]) writeFileSync(join(fileRepo, "omp", name), "x");
 for (const [agent, path, expected, label] of [
   ["omp", "omp/app.ts:5-9", "omp/app.ts", "omp-file-selector"],
@@ -4990,6 +5143,8 @@ for (const [agent, path, expected, label] of [
   ["omp", "omp/gone.ts:1-5", "omp/gone.ts:1-5", "omp-file-missing"],
   ["pi", "omp/app.ts:5-9", "omp/app.ts:5-9", "pi-file-literal"],
   ["pi", "@omp/app.ts", "omp/app.ts", "pi-file-at-prefix"],
+  ["pi", "./@omp/app.ts", "@omp/app.ts", "pi-file-at-literal"],
+  ["pi", "@omp/gone.ts", "omp/gone.ts", "pi-file-at-missing"],
   ["omp", "@omp/app.ts", "@omp/app.ts", "omp-file-at-literal"],
 ] as [string, string, string, string][]) {{ AGENT = agent; const got = JSON.stringify(fileOf({{ tool: "read", args: {{ path }} }}, fileRepo, post)); check(got === filePath(expected), `${{label}}: ${{got}}`); }}
 AGENT = "";
@@ -6113,6 +6268,55 @@ if (inheritOnly) {
         assert_eq!(
             posix,
             "'/tmp/ai memory/bin/ai-memory' --data-dir '/tmp/memory data' hook --event statusline --agent antigravity-cli"
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_keeps_the_hook_binary_without_absolute_paths() {
+        // `upgrade` refreshes the status line with `absolute_paths: false`;
+        // it must name the same binary as the native lifecycle hooks, not a
+        // bare name that only resolves through PATH (#2870).
+        if !local_hook_policy_v1_supported() {
+            return;
+        }
+        let exe = hook_embedded_exe_path();
+        assert_ne!(exe, PathBuf::from(FALLBACK_HOOK_EXE));
+        let data_dir = Path::new("ai-memory-data");
+        let quote = if cfg!(windows) {
+            NativeQuote::WindowsBare
+        } else {
+            NativeQuote::Posix
+        };
+        let expected = antigravity_statusline_command_with_exe(&exe, data_dir, None, quote);
+        assert_eq!(
+            build_antigravity_statusline_command(data_dir, false, None),
+            expected
+        );
+        assert_eq!(
+            build_antigravity_statusline_command(data_dir, true, None),
+            expected
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_exe_follows_the_hook_platform() {
+        let embedded = || PathBuf::from("/opt/ai-memory/bin/ai-memory");
+        // Native hooks embed the binary whether or not absolute paths were
+        // asked for: `upgrade` re-renders with them off (#2870).
+        assert_eq!(
+            antigravity_statusline_exe(false, true, embedded),
+            embedded()
+        );
+        assert_eq!(antigravity_statusline_exe(true, true, embedded), embedded());
+        // A script platform (the Docker wrappers) keeps the bare name the host
+        // resolves from PATH, unless absolute paths were asked for.
+        assert_eq!(
+            antigravity_statusline_exe(false, false, embedded),
+            PathBuf::from(FALLBACK_HOOK_EXE)
+        );
+        assert_eq!(
+            antigravity_statusline_exe(true, false, embedded),
+            embedded()
         );
     }
 
@@ -7311,7 +7515,7 @@ $payload = [Console]::In.ReadToEnd()
 
     /// The 13 shell agents, each through the builder `install-hooks` calls.
     #[cfg(unix)]
-    fn portable_shell_builders() -> [(&'static str, PortableBuilder); 13] {
+    fn portable_shell_builders() -> [(&'static str, PortableBuilder); 14] {
         [
             row("claude-code", |data: &Path| {
                 payload_commands(&build_claude_code_payload_with_data_dir(
@@ -7434,6 +7638,15 @@ $payload = [Console]::In.ReadToEnd()
                     None,
                     Some(data),
                     None,
+                ))
+            }),
+            row("mcode", |data: &Path| {
+                payload_commands(&build_mcode_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
                 ))
             }),
         ]

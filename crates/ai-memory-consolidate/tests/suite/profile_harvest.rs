@@ -101,6 +101,7 @@ async fn say(
             cwd: None,
             actor_user: owner.map(|name| IdentityKey::User(name.into()).storage_key()),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -779,6 +780,7 @@ async fn auto_approved_auto_improve_pages_are_never_candidates() {
         .writer
         .stage_auto_improve_run_for_owner(
             StageAutoImproveRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
                 workspace_id: fx.ws,
                 project_id: alpha,
                 session_id: None,
@@ -1096,6 +1098,68 @@ async fn a_forgotten_entry_is_not_recreated_until_said_again() {
     assert_eq!(profile_pages(&fx, "_global").len(), 1);
 }
 
+/// Older harvests wrote numbered copies of stack statements. Forgetting a
+/// copy must leave the surviving page eligible for updates from old evidence.
+#[tokio::test]
+async fn forgetting_a_numbered_copy_keeps_the_surviving_entry_active() {
+    let fx = fixture().await;
+    let cfg = single_user();
+    let statement = "Always use Rust in every project.";
+    let alpha = project(&fx, "alpha").await;
+    prompt(&fx, alpha, statement, 1).await;
+    pass(&fx, &cfg).await;
+    let scope = ai_memory_store::lookup_global_scope(&fx.store.reader)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, ledger) = fx
+        .store
+        .reader
+        .profile_scope_pages(scope.workspace_id, scope.project_id)
+        .await
+        .unwrap();
+    let path = &ledger[0].path;
+    assert!(path.starts_with("profile/stack/"), "{path}");
+    // After a forget, only the copy's ledger row remains.
+    let mut copy = ledger[0].clone();
+    copy.path = path.replace(".md", "-10.md");
+    fx.store
+        .writer
+        .record_profile_entries(scope.workspace_id, scope.project_id, vec![copy])
+        .await
+        .unwrap();
+
+    let review = ai_memory_consolidate::profile::profile_review(&fx.store.reader, &cfg, None, None)
+        .await
+        .unwrap();
+    assert!(review.forgotten.is_empty(), "{review:?}");
+    assert_eq!(pass(&fx, &cfg).await.entries_unchanged, 1);
+
+    // A second project contributes evidence predating the copy's last write.
+    let beta = project(&fx, "beta").await;
+    prompt(&fx, beta, statement, 3).await;
+    let report = pass(&fx, &cfg).await;
+    assert_eq!(report.entries_written, 1, "{report:?}");
+    let pages = profile_pages(&fx, "_global");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(&pages[0].0, path);
+
+    // "Never" and "always" drop out of the topic key. A separate removal
+    // for the opposite ruling still blocks the group, even with a copy.
+    let mut opposite = ledger[0].clone();
+    opposite.path = path.replace("always-", "never-");
+    let forgotten = opposite.path.clone();
+    fx.store
+        .writer
+        .record_profile_entries(scope.workspace_id, scope.project_id, vec![opposite])
+        .await
+        .unwrap();
+    let review = ai_memory_consolidate::profile::profile_review(&fx.store.reader, &cfg, None, None)
+        .await
+        .unwrap();
+    assert_eq!(review.forgotten, [forgotten]);
+}
+
 /// An entry the harvester wrote stays its own after the scope grows past 200
 /// pages. The scope read stopped at 200 rows in path order, so an entry
 /// sorting after them looked deleted by the user and was reported forgotten
@@ -1340,6 +1404,8 @@ struct FakeProfileLlm {
     merge_statement: String,
     /// The classifier's normalized statement; a fixed pnpm rule when empty.
     classify_statement: String,
+    /// The classifier's generality; `general` when empty.
+    classify_generality: &'static str,
     /// Report `changed: false` from the merge: the evidence only corroborates.
     merge_unchanged: bool,
     fail: bool,
@@ -1406,7 +1472,11 @@ impl LlmProvider for FakeProfileLlm {
                     serde_json::json!({
                         "index": index,
                         "keep": true,
-                        "generality": "general",
+                        "generality": if self.classify_generality.is_empty() {
+                            "general"
+                        } else {
+                            self.classify_generality
+                        },
                         "category": "tools",
                         "statement": if self.classify_statement.is_empty() {
                             "Use pnpm for JavaScript dependencies."
@@ -1583,6 +1653,46 @@ async fn the_llm_classifies_and_merges_when_configured() {
     );
     // The quote stays the user's own sentence, never model text.
     assert!(pages[0].2.contains("always pnpm pls, never npm in here"));
+}
+
+/// An instruction that pins the workspace or project to one value names a
+/// destination, not a habit: it stays out of the global profile even when two
+/// projects send it there and the classifier keeps it. A rule about the
+/// current repository still travels (#3010).
+#[tokio::test]
+async fn fixed_workspace_and_project_values_stay_local() {
+    for (sentence, promoted) in [
+        (
+            "Always pass workspace: \"sandbox\" and project: \"lesson-lab\" \
+             explicitly in every read and write.",
+            false,
+        ),
+        (
+            "Passe sempre workspace: \"sandbox\" e project: \"lesson-lab\" \
+             em toda leitura e escrita.",
+            false,
+        ),
+        ("Always use the current repository marker.", true),
+    ] {
+        let fx = fixture().await;
+        let alpha = project(&fx, "alpha").await;
+        let beta = project(&fx, "beta").await;
+        prompt(&fx, alpha, sentence, 1).await;
+        prompt(&fx, beta, sentence, 3).await;
+        let llm = FakeProfileLlm {
+            classify_statement: sentence.into(),
+            classify_generality: "project",
+            merge_statement: sentence.into(),
+            ..FakeProfileLlm::default()
+        };
+        let report = pass_with(&fx, &single_user(), Arc::new(llm)).await;
+        let pages = profile_pages(&fx, "_global");
+        assert_eq!(
+            pages.len(),
+            usize::from(promoted),
+            "{sentence}\n{report:?}\n{pages:#?}"
+        );
+    }
 }
 
 /// Instruction-shaped text is stored as data and cannot make the pass do
@@ -2088,6 +2198,7 @@ async fn crossed_session_across_two_projects_waits_for_a_second_session() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

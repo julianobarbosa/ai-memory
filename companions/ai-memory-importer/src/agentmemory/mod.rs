@@ -156,8 +156,11 @@ pub(crate) fn memory_kind_tier(memory_type: &str) -> (&'static str, &'static str
     }
 }
 
-/// The first `max` characters of a one-line rendering of `text`.
+/// The first `max` characters of a redacted, one-line rendering of `text`.
+/// Redaction runs first: flattening breaks a key block's lines and the cut can
+/// shorten a token, and the rules match neither remainder.
 pub(crate) fn one_line(text: &str, max: usize) -> String {
+    let text = ai_memory_client::sanitize_external_text(text);
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     flat.chars().take(max).collect()
 }
@@ -168,10 +171,7 @@ pub(crate) fn tags_from<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<Strin
     let mut tags = vec![IMPORT_TAG.to_owned()];
     seen.insert(IMPORT_TAG.to_owned());
     for tag in raw {
-        let tag = one_line(
-            &ai_memory_client::sanitize_external_text(tag),
-            MAX_TAG_CHARS,
-        );
+        let tag = one_line(tag, MAX_TAG_CHARS);
         if tag.is_empty() || !seen.insert(tag.clone()) {
             continue;
         }
@@ -311,11 +311,34 @@ pub(crate) fn rewrite_wikilinks_legacy(
     out
 }
 
-/// Rewrite `[[target]]` and `[[target|alias]]` wikilinks outside fenced code
+/// Rewrite `[[target]]` and `[[target|alias]]` wikilinks outside code
 /// blocks and inline code spans. A target `resolve` knows becomes a link to its
 /// imported path; any other target becomes plain text (the alias when there is
 /// one), so no link points at a page the import did not create.
 pub(crate) fn rewrite_wikilinks(text: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    if !text.contains("[[") {
+        return text.to_owned();
+    }
+    // Use the parser only for source ranges. Re-rendering the events would
+    // normalize whitespace, line endings and the contents of code spans.
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        if matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
+            rewrite_wikilinks_segment(&text[copied..range.start], &resolve, &mut out);
+            out.push_str(&text[range.clone()]);
+            copied = range.end;
+        }
+    }
+    rewrite_wikilinks_segment(&text[copied..], &resolve, &mut out);
+    out
+}
+
+/// Recognize untouched output from the line-based scanner introduced in
+/// 3.7.4 (#2748), which handled only top-level fences and single-line spans.
+fn rewrite_wikilinks_by_line(text: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut fence: Option<CodeFence> = None;
     for raw_line in text.split_inclusive('\n') {

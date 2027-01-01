@@ -7,7 +7,8 @@
 //!    modified, we read it from disk, parse the frontmatter, and
 //!    `reindex_page` against the store. Own-writes are absorbed by the
 //!    store's sha256 short-circuit, so the loop terminates after one no-op
-//!    reindex.
+//!    reindex. Directory events trigger one project walk per project
+//!    in each batch the debouncer releases.
 //! 2. **Reconciliation tick** every 300s walks the entire wiki tree and
 //!    reindexes page markdown files (excluding `_meta.md`, bootstrap files,
 //!    raw event ledgers, and symlinks). Catches any events the OS dropped
@@ -412,12 +413,7 @@ async fn run_loop_with_interval(
                 }
             }, if next_flush.is_some() => {
                 let ready = pending.drain_ready(tokio::time::Instant::now());
-                for (path, kind) in ready {
-                    if shutdown.is_requested() {
-                        break;
-                    }
-                    handle_event_with_shutdown(&wiki, kind, &path, &mut shutdown).await;
-                }
+                handle_ready_events(&wiki, ready, &mut shutdown).await;
             }
             _ = tick.tick() => {
                 let first_seeded_pass = !fingerprints_seeded;
@@ -493,15 +489,37 @@ fn is_git_internal(root: &Path, path: &Path) -> bool {
     })
 }
 
+async fn handle_ready_events(
+    wiki: &Wiki,
+    ready: Vec<(PathBuf, EventKind)>,
+    shutdown: &mut ShutdownSignal,
+) {
+    // Each directory event walks its whole project. A tree copied into the
+    // wiki can report many subdirectories in the same debounce flush.
+    let mut scanned = HashSet::new();
+    for (path, kind) in ready {
+        if shutdown.is_requested() {
+            break;
+        }
+        handle_event_with_shutdown(wiki, kind, &path, &mut scanned, shutdown).await;
+    }
+}
+
 #[cfg(test)]
 async fn handle_event(wiki: &Wiki, kind: EventKind, raw_path: &Path) {
-    handle_event_with_shutdown(wiki, kind, raw_path, &mut ShutdownSignal::never()).await;
+    handle_ready_events(
+        wiki,
+        vec![(raw_path.to_owned(), kind)],
+        &mut ShutdownSignal::never(),
+    )
+    .await;
 }
 
 async fn handle_event_with_shutdown(
     wiki: &Wiki,
     kind: EventKind,
     raw_path: &Path,
+    scanned: &mut HashSet<PathBuf>,
     shutdown: &mut ShutdownSignal,
 ) {
     // Nothing to index, but the next auto-commit must stage it.
@@ -546,10 +564,11 @@ async fn handle_event_with_shutdown(
         let Some((ws, proj, proj_root)) = extract_project_dir_ids(wiki.root(), raw_path) else {
             return;
         };
-        if wiki.validate_project_root(ws, proj).is_err() {
-            return;
+        if !scanned.contains(&proj_root)
+            && reindex_project_dir_with_shutdown(wiki, ws, proj, proj_root.clone(), shutdown).await
+        {
+            scanned.insert(proj_root);
         }
-        reindex_project_dir_with_shutdown(wiki, ws, proj, proj_root, shutdown).await;
         return;
     }
     if !ft.is_file() || is_tempfile(raw_path) {
@@ -590,9 +609,7 @@ async fn handle_event_with_shutdown(
     }
 }
 
-/// Returns `false` when the directory was skipped because the store has no
-/// row for it — the same orphan case `reconcile` counts as `skipped_orphans`,
-/// surfaced here so the skip is testable on this path too.
+/// Returns `false` if the scope was skipped or the directory walk failed.
 #[cfg(test)]
 async fn reindex_project_dir(
     wiki: &Wiki,
@@ -642,11 +659,11 @@ async fn reindex_project_dir_with_shutdown(
         Ok(Ok(pages)) => pages,
         Ok(Err(e)) => {
             warn!(error = %e, "watcher directory walk failed");
-            return true;
+            return false;
         }
         Err(e) => {
             warn!(error = %e, "watcher directory walk task failed");
-            return true;
+            return false;
         }
     };
 
@@ -880,6 +897,8 @@ fn reconcile_delete_breaker_threshold(total_candidates: usize) -> usize {
 /// walk structurally never returns, so their absence from a walk's page list
 /// proves nothing about whether their file still exists — without this
 /// filter every one of them would look "missing" on every single pass.
+/// The walk also skips non-Markdown and temporary files. Counting live rows
+/// with those names as missing can trip the circuit breaker for the scope.
 ///
 /// More conservative than the walk's own ledger check
 /// ([`is_reserved_page_file`]), which reads a candidate ledger file's first
@@ -903,7 +922,8 @@ fn reconcile_delete_breaker_threshold(total_candidates: usize) -> usize {
 /// is excluded until `move-session` is fixed to relocate the file too
 /// (tracked as a follow-up).
 fn could_have_been_walked(path: &PagePath) -> bool {
-    if is_pending_path(path) {
+    let file = Path::new(path.as_str());
+    if !is_markdown(file) || is_tempfile(file) || is_pending_path(path) {
         return false;
     }
     if is_manifest_filename(path) || path.as_str() == "bootstrap.md" {
@@ -938,10 +958,6 @@ async fn reconcile_missing_pages(
     streaks: &mut MissingStreaks,
     stats: &mut ReconcileStats,
 ) {
-    if pre_walk_snapshot.is_empty() {
-        return;
-    }
-
     // A page found on disk this pass can never contribute to a future
     // tombstone from an earlier streak — clear it regardless of what happens
     // to the rest of this scope below. This runs even on a partial walk
@@ -949,9 +965,12 @@ async fn reconcile_missing_pages(
     // suspect (design item #3, below) — presence evidence a partial walk DID
     // manage to observe is exactly as trustworthy as any other pass's, and
     // losing it would needlessly re-arm a streak the page had already
-    // cleared.
-    for (_, path) in pre_walk_snapshot.iter().filter(|(_, p)| walked.contains(p)) {
-        streaks.remove(&(ws, proj, path.clone()));
+    // cleared. The same holds when the snapshot is empty because its store
+    // read failed, so this comes before that early return.
+    streaks.retain(|(w, p, path), _| !(*w == ws && *p == proj && walked.contains(path)));
+
+    if pre_walk_snapshot.is_empty() {
+        return;
     }
 
     if walk_partial {
@@ -1607,6 +1626,9 @@ async fn reconcile_core(
     }
 
     if !stats.cancelled {
+        // A project can move away and back with the same page IDs. A miss
+        // before the move must not count toward a tombstone after its return.
+        missing_streaks.retain(|(ws, proj, _), _| visited_valid_scopes.contains(&(*ws, *proj)));
         indexed_fingerprints
             .retain(|(k_ws, k_proj, _), _| visited_valid_scopes.contains(&(*k_ws, *k_proj)));
         if let Some(persisted) = persisted_fingerprints {
@@ -1861,12 +1883,18 @@ fn is_tempfile(path: &Path) -> bool {
 /// name, repo path, and optional repository identity coordinates) so the wiki
 /// tree is self-describing. It describes the
 /// scope, it is never a wiki page.
-fn is_manifest_filename(page_path: &PagePath) -> bool {
+pub(crate) fn is_manifest_filename(page_path: &PagePath) -> bool {
+    // Match the writer's rule exactly (`refuse_scope_manifest`): an exact
+    // `_meta.md` basename is refused at any depth (the indexer never reads a
+    // nested one either), while a case variant is refused only at the
+    // project root, where APFS/NTFS resolve `_META.md` to the manifest
+    // (#462). A nested `notes/_Meta.md` stays an ordinary page.
     page_path
         .as_str()
         .rsplit('/')
         .next()
         .is_some_and(|name| name == "_meta.md")
+        || crate::wiki::aliases_scope_manifest(page_path)
 }
 
 /// Returns `true` for markdown files that are NOT wiki pages and must be
@@ -1982,6 +2010,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2079,6 +2108,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2324,6 +2354,45 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path.as_str(), "external.md");
+    }
+
+    #[tokio::test]
+    async fn directory_events_scan_each_project_once_per_flush() {
+        let (log, _guard, _companion) = crate::markdown::log_capture::capture_warns();
+        let (tmp, store, wiki, ws, proj) = setup().await;
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let mut ready = Vec::new();
+        for (id, name) in [(proj, "first.md"), (other, "second.md")] {
+            let root = proj_dir(&tmp, ws, id);
+            let nested = root.join("notes");
+            std::fs::create_dir_all(&nested).unwrap();
+            // Each parse emits a warning even if the store skips the unchanged page.
+            std::fs::write(
+                root.join(name),
+                "---\nrelations:\n  fixes: [\"notes/draft.txt\"]\n---\n\nbody\n",
+            )
+            .unwrap();
+            ready.push((root, EventKind::Modify(notify::event::ModifyKind::Any)));
+            ready.push((nested, EventKind::Create(notify::event::CreateKind::Folder)));
+        }
+
+        for flush in 1..=2 {
+            handle_ready_events(&wiki, ready.clone(), &mut ShutdownSignal::never()).await;
+            for name in ["first.md", "second.md"] {
+                let parses = log
+                    .text()
+                    .lines()
+                    .filter(|line| {
+                        line.contains("relation target is not a page") && line.contains(name)
+                    })
+                    .count();
+                assert_eq!(parses, flush, "{name} after flush {flush}");
+            }
+        }
     }
 
     /// The watcher reports what the next auto-commit must stage: removals,
@@ -3022,6 +3091,33 @@ mod tests {
         drop(store);
     }
 
+    /// `_META.md` / `_Meta.md` are the same file as `_meta.md` on APFS and
+    /// NTFS, which is why the writer folds case via `aliases_scope_manifest`
+    /// (#462). The watcher's reserved-name check is exact-match, so a
+    /// case variant on a case-sensitive filesystem is indexed as an ordinary
+    /// page — a row at a path the writer refuses to manage.
+    #[test]
+    fn is_manifest_filename_folds_case_like_the_writer() {
+        for name in ["_meta.md", "_META.md", "_Meta.md", "notes/_meta.md"] {
+            assert!(
+                is_manifest_filename(&PagePath::new(name).unwrap()),
+                "{name} must be treated as the scope manifest"
+            );
+        }
+        for name in [
+            "notes/meta.md",
+            "notes/_Meta.md",
+            "_metadata.md",
+            "_meta.md.bak",
+            "bootstrap.md",
+        ] {
+            assert!(
+                !is_manifest_filename(&PagePath::new(name).unwrap()),
+                "{name} is not the scope manifest"
+            );
+        }
+    }
+
     /// Defence: an attacker who can write to wiki/ shouldn't be able
     /// to make the watcher index arbitrary files via symlinks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3333,6 +3429,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reconcile_delete_counts_only_files_the_walk_can_return() {
+        let (tmp, store, wiki, ws, proj) = setup_reconcile_delete().await;
+        // Three live rows skipped by the walk plus one real deletion used
+        // to exceed the breaker threshold of three for this five-page wiki.
+        let pages = [
+            "legacy/one",
+            "legacy/two",
+            "legacy/three",
+            "notes/live.md",
+            "notes/gone.md",
+        ];
+        for path in pages {
+            write_and_index(&wiki, &tmp, ws, proj, path, "indexed").await;
+        }
+        std::fs::remove_file(proj_dir(&tmp, ws, proj).join("notes/gone.md")).unwrap();
+
+        let mut streaks = MissingStreaks::new();
+        for expected in [0, 1] {
+            let stats = reconcile(&wiki, &mut streaks, &mut IndexedFingerprints::new())
+                .await
+                .unwrap();
+            assert_eq!(stats.circuit_broken_scopes, 0);
+            assert_eq!(stats.tombstoned_missing, expected);
+        }
+        for path in pages {
+            let latest = store
+                .reader
+                .latest_page_id_by_ids(ws, proj, path.into())
+                .await
+                .unwrap();
+            assert_eq!(latest.is_some(), path != "notes/gone.md", "{path}");
+        }
+    }
+
     /// `could_have_been_walked` (design item #1, plus the B2 sessions
     /// exclusion) is the path-only filter applied to the DB-side candidate
     /// snapshot, mirroring the walk's own skip rules. `_pending/` sidecars
@@ -3350,6 +3481,9 @@ mod tests {
             "bootstrap.md",
             "_meta.md",
             "notes/_meta.md",
+            "notes/extensionless",
+            "notes/upper.MD",
+            "notes/.ai-memory-tmp.draft.md",
             "log.md",
             "log-2024-01.md",
             session_path.as_str(),
@@ -3541,6 +3675,64 @@ mod tests {
                 .unwrap(),
             None,
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_delete_forgets_a_miss_when_the_project_moves_away_and_back() {
+        let (tmp, store, wiki, ws, proj) = setup_reconcile_delete().await;
+        let other = store.writer.get_or_create_workspace("other").await.unwrap();
+        let id = write_and_index(&wiki, &tmp, ws, proj, "note.md", "same body").await;
+        // Keep the empty-walk breaker out of both missing passes.
+        write_and_index(&wiki, &tmp, ws, proj, "control.md", "always here").await;
+        let mut streaks = MissingStreaks::new();
+        let mut fingerprints = IndexedFingerprints::new();
+
+        std::fs::remove_file(proj_dir(&tmp, ws, proj).join("note.md")).unwrap();
+        let first = reconcile(&wiki, &mut streaks, &mut fingerprints)
+            .await
+            .unwrap();
+        assert_eq!(first.tombstoned_missing, 0);
+        assert_eq!(streaks.len(), 1);
+
+        // A workspace move preserves the page ID. The intervening pass must
+        // break the old streak even though it sees the page in another scope.
+        wiki.move_project_workspace(proj, ws, other, None)
+            .await
+            .unwrap();
+        std::fs::write(proj_dir(&tmp, other, proj).join("note.md"), "same body").unwrap();
+        let present = reconcile(&wiki, &mut streaks, &mut fingerprints)
+            .await
+            .unwrap();
+        assert_eq!(present.tombstoned_missing, 0);
+        assert_eq!(
+            store
+                .reader
+                .latest_page_id_by_ids(other, proj, "note.md".into())
+                .await
+                .unwrap(),
+            Some(id)
+        );
+
+        wiki.move_project_workspace(proj, other, ws, None)
+            .await
+            .unwrap();
+        std::fs::remove_file(proj_dir(&tmp, ws, proj).join("note.md")).unwrap();
+        let fresh = reconcile(&wiki, &mut streaks, &mut fingerprints)
+            .await
+            .unwrap();
+        assert_eq!(fresh.tombstoned_missing, 0, "first miss after moving back");
+        assert_eq!(
+            store
+                .reader
+                .latest_page_id_by_ids(ws, proj, "note.md".into())
+                .await
+                .unwrap(),
+            Some(id)
+        );
+        let second = reconcile(&wiki, &mut streaks, &mut fingerprints)
+            .await
+            .unwrap();
+        assert_eq!(second.tombstoned_missing, 1);
     }
 
     /// Circuit breaker (design item #4): when most of a scope's candidates
@@ -3810,6 +4002,34 @@ mod tests {
         // seeded streak survives untouched.
     }
 
+    /// The snapshot is empty when the store read for it failed. The walk still
+    /// saw the page on disk, so its streak must not survive the pass.
+    #[tokio::test]
+    async fn reconcile_delete_empty_snapshot_still_clears_streaks_for_walked_pages() {
+        let (tmp, _store, wiki, ws, proj) = setup_reconcile_delete().await;
+        let present = PagePath::new("present.md").unwrap();
+        let absent = PagePath::new("absent.md").unwrap();
+        let id = write_and_index(&wiki, &tmp, ws, proj, present.as_str(), "here").await;
+        let mut streaks = MissingStreaks::new();
+        streaks.insert((ws, proj, present.clone()), (id, 1));
+        streaks.insert((ws, proj, absent.clone()), (id, 1));
+
+        reconcile_missing_pages(
+            &wiki,
+            ws,
+            proj,
+            &[],
+            &HashSet::from([present.clone()]),
+            false,
+            &mut streaks,
+            &mut ReconcileStats::default(),
+        )
+        .await;
+
+        assert!(!streaks.contains_key(&(ws, proj, present)));
+        assert_eq!(streaks.get(&(ws, proj, absent)), Some(&(id, 1)));
+    }
+
     /// Cross-project isolation (the same adversarial shape #929's rejected
     /// prior attempt was tested against): two projects with a page at the
     /// same relative path, only one of which loses its file, must not let
@@ -3900,6 +4120,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

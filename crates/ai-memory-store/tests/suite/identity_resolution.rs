@@ -1210,6 +1210,7 @@ async fn authorized_write_promotes_in_place_and_preserves_dependents_and_legacy_
             cwd: Some("/clone/api".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1220,7 +1221,7 @@ async fn authorized_write_promotes_in_place_and_preserves_dependents_and_legacy_
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: project,
             from_session_id: Some(session),
@@ -1232,7 +1233,7 @@ async fn authorized_write_promotes_in_place_and_preserves_dependents_and_legacy_
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -1488,12 +1489,13 @@ async fn audit_failure_rolls_back_promotion_and_keeps_the_writer_alive() {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: project,
             from_session_id: Some(session),
@@ -1505,7 +1507,7 @@ async fn audit_failure_rolls_back_promotion_and_keeps_the_writer_alive() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
     let conn = rusqlite::Connection::open(store.db_path()).unwrap();
@@ -1991,14 +1993,19 @@ async fn assert_messages_keep_canonical_twin_nonempty(mailbox: ai_memory_core::M
         to_workspace_id: ws,
         to_project_id: recipient,
         to_agent: None,
+        to_session: None,
         subject: Some("pending work".into()),
         body: "The legacy project still owns this message.".into(),
         nature: MessageNature::Unknown,
+        intent: None,
+        to_environment: None,
         evidence: None,
+        expires_at: None,
+        broadcast: false,
     };
     let unrelated = store
         .writer
-        .insert_message(message(owner, peer))
+        .insert_message(sanitized(message(owner, peer)))
         .await
         .unwrap();
     assert_eq!(
@@ -2015,7 +2022,7 @@ async fn assert_messages_keep_canonical_twin_nonempty(mailbox: ai_memory_core::M
     };
     let own = store
         .writer
-        .insert_message(message(sender, recipient))
+        .insert_message(sanitized(message(sender, recipient)))
         .await
         .unwrap();
     let direct = store
@@ -2105,6 +2112,7 @@ async fn a_twin_with_data_or_a_restricted_candidate_stays_ambiguous_with_a_way_f
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2148,4 +2156,9 @@ async fn a_twin_with_data_or_a_restricted_candidate_stays_ambiguous_with_a_way_f
     );
     assert!(!message.contains("github.com/acme/api"));
     assert!(!message.contains(&owner.to_string()));
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

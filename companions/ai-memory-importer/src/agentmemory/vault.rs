@@ -18,8 +18,8 @@ use walkdir::WalkDir;
 use super::{
     DEFAULT_DEST_PREFIX, Destination, MAX_EXPLICIT_TITLE_CHARS, Manifest, PlannedPage,
     PlannedVersion, apply_pages, ingest_key, link_target, memory_kind_tier, one_line, preflight,
-    print_done, print_plan, provenance_line, rewrite_wikilinks, rewrite_wikilinks_legacy,
-    tags_from, validate_dest_prefix, validate_id, validate_planned_path,
+    print_done, print_plan, provenance_line, rewrite_wikilinks, rewrite_wikilinks_by_line,
+    rewrite_wikilinks_legacy, tags_from, validate_dest_prefix, validate_id, validate_planned_path,
 };
 use crate::{
     DEFAULT_SERVER_URL, ImportClient, YamlMap, first_h1_line, reject_manifest_input, sha256_hex,
@@ -54,6 +54,8 @@ pub(crate) struct VaultArgs {
     pub(crate) dest_prefix: String,
     #[arg(long, env = "AI_MEMORY_SERVER_URL", default_value = DEFAULT_SERVER_URL)]
     pub(crate) server_url: String,
+    #[command(flatten)]
+    pub(crate) auth: crate::AuthArgs,
     /// Write the pages. Without this flag the command only prints a plan.
     #[arg(long)]
     pub(crate) apply: bool,
@@ -135,7 +137,11 @@ pub(crate) async fn run(args: VaultArgs) -> Result<()> {
         .as_deref()
         .ok_or_else(|| anyhow!("--apply requires --manifest-out <path>"))?;
     manifest.write(manifest_path)?;
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     let destinations = plan.pages.iter().map(|p| p.destination.clone()).collect();
     if let Err(error) = preflight(&client, &destinations, args.create_destination).await {
         return Err(manifest.fail(manifest_path, error));
@@ -235,13 +241,19 @@ pub(crate) fn plan(
                 .unwrap_or(&rel);
             let mut segments: Vec<String> = inner.split('/').map(str::to_owned).collect();
             let file = segments.pop().unwrap_or_default();
+            // Redact before slugging, as document and OMC imports do, so a
+            // credential in a vault directory or file name never reaches the
+            // wiki path or rewritten wikilinks.
             let mut path = format!("{prefix}/{folder}");
             for segment in &segments {
+                let safe = ai_memory_client::sanitize_external_text(segment);
                 path.push('/');
-                path.push_str(&slugify(segment));
+                path.push_str(&slugify(&safe));
             }
+            let file_stem = file.trim_end_matches(".md");
+            let safe_file = ai_memory_client::sanitize_external_text(file_stem);
             path.push('/');
-            path.push_str(&slugify(file.trim_end_matches(".md")));
+            path.push_str(&slugify(&safe_file));
             path.push_str(".md");
             validate_planned_path(&path, prefix)?;
             if let Some(other) = destinations.insert(path.clone(), rel.clone()) {
@@ -294,7 +306,6 @@ pub(crate) fn plan(
     for page in pages {
         let resolve = |target: &str| links.get(target.trim_end_matches(".md")).cloned();
         let linked = rewrite_wikilinks(&page.body, resolve);
-        let legacy_linked = rewrite_wikilinks_legacy(&page.body, resolve);
         let body = ai_memory_client::sanitize_external_text(&linked);
         let title = first_h1_line(&body)
             .map(|title| one_line(title, MAX_EXPLICIT_TITLE_CHARS))
@@ -318,10 +329,16 @@ pub(crate) fn plan(
         let provenance = provenance_line(page.record, &page.id, version, &key);
         let body = format!("{}\n\n---\n{provenance}\n", body.trim_end());
         let mut previous_bodies = Vec::new();
-        if legacy_linked != linked {
+        for legacy_linked in [
+            rewrite_wikilinks_legacy(&page.body, resolve),
+            rewrite_wikilinks_by_line(&page.body, resolve),
+        ] {
+            if legacy_linked == linked {
+                continue;
+            }
             let legacy_sanitized = ai_memory_client::sanitize_external_text(&legacy_linked);
             let legacy_body = format!("{}\n\n---\n{provenance}\n", legacy_sanitized.trim_end());
-            if legacy_body != body {
+            if legacy_body != body && !previous_bodies.contains(&legacy_body) {
                 previous_bodies.push(legacy_body);
             }
         }
@@ -578,6 +595,7 @@ pub(crate) mod tests {
             project: Some("p".into()),
             dest_prefix: DEFAULT_DEST_PREFIX.into(),
             server_url: url.into(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.to_path_buf()),
             create_destination: false,
@@ -809,6 +827,48 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn nested_and_multiline_code_stays_literal_and_both_older_bodies_are_recognized() {
+        let td = tempdir().unwrap();
+        let code = concat!(
+            "> ```bash\r\n> if [[ -f file ]]; then echo [[beta]]; fi\r\n> ```\r\n\r\n",
+            "- JSON\r\n\r\n    ~~~json\r\n    [[1,2],[3,4]]\r\n    ~~~\r\n\r\n",
+            "Try `test\r\n[[ -e data ]]`.\r\nUse `[[other]]`.\r\n\r\n",
+            "    echo [[beta]]\r\n\r\n",
+        );
+        put(
+            td.path(),
+            "memories/alpha.md",
+            &format!("{code}See [[beta]] and [[missing|fallback]]."),
+        );
+        put(td.path(), "memories/beta.md", "# Beta");
+        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
+        let version = &planned.pages[0].versions[0];
+        assert!(
+            version.body.starts_with(&format!(
+                "{code}See [[imported/agentmemory/memories/beta]] and fallback."
+            )),
+            "{}",
+            version.body
+        );
+
+        // A page with both a single-line span and nested code had two
+        // distinct renderings before the importer understood both forms.
+        let old = version
+            .body
+            .replace("[[ -f file ]]", "-f file")
+            .replace("[[beta]]", "[[imported/agentmemory/memories/beta]]")
+            .replace("[[1,2],[3,4]]", "1,2],[3,4")
+            .replace("[[ -e data ]]", "-e data");
+        assert_eq!(version.previous_bodies.len(), 2);
+        assert!(version.previous_bodies.contains(&old));
+        assert!(
+            version
+                .previous_bodies
+                .contains(&old.replace("[[other]]", "other"))
+        );
+    }
+
     #[tokio::test]
     async fn code_spans_stay_literal_and_rerun_upgrades_earlier_vault_output_only_when_unedited() {
         let td = tempdir().unwrap();
@@ -905,5 +965,71 @@ pub(crate) mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Credentials in vault file or subdirectory names stay out of destination
+    /// paths and rewritten wikilinks, as in document (#3269) and OMC imports;
+    /// ordinary names keep the same slugs.
+    #[test]
+    fn vault_destination_paths_redact_file_and_directory_credentials() {
+        let td = tempdir().unwrap();
+        let sk_token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        let aws_key = concat!("AKIA", "FAKE0123456789AB"); // split for secret scanners
+        put(
+            td.path(),
+            &format!("memories/notes-{sk_token}.md"),
+            "---\nid: \"mem_note\"\n---\n# Secret note\n",
+        );
+        put(
+            td.path(),
+            &format!("memories/team-{aws_key}/deploy.md"),
+            "# Deploy\n\nSee [[mem_note]].\n",
+        );
+        let plain_path = "memories/team-notes/Plain Note.md";
+        let plain_src = format!(
+            "---\nid: \"mem_plain\"\n---\n# Plain\n\nSee [[deploy]] and [[notes-{sk_token}]].\n"
+        );
+        put(td.path(), plain_path, &plain_src);
+
+        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
+        assert_eq!(planned.pages.len(), 3);
+        for page in &planned.pages {
+            let lower_path = page.path.to_ascii_lowercase();
+            let lower_body = page.versions[0].body.to_ascii_lowercase();
+            for leak in ["sk-123", "1234567890", "akiafake", "0123456789ab"] {
+                assert!(!lower_path.contains(leak), "{lower_path}");
+                assert!(!lower_body.contains(leak), "{lower_body}");
+            }
+        }
+
+        let by_id = |id: &str| {
+            planned
+                .pages
+                .iter()
+                .find(|p| p.versions[0].source_id == id)
+                .unwrap()
+        };
+        let secret_note = by_id("mem_note");
+        let p = &secret_note.path;
+        assert!(p.contains("redacted"), "{p}");
+        assert!(p.ends_with(".md"), "{p}");
+
+        let deploy = by_id("deploy");
+        let p = &deploy.path;
+        assert!(p.contains("redacted"), "{p}");
+        assert!(p.ends_with("/deploy.md"), "{p}");
+        let note_link = format!("[[{}]]", link_target(&secret_note.path));
+        let body = &deploy.versions[0].body;
+        assert!(body.contains(&note_link), "{body}");
+
+        // Control: ordinary directory and file names keep their exact slugs,
+        // and wikilinks (by id and by raw stem) resolve to the redacted paths.
+        let plain = by_id("mem_plain");
+        let want = "imported/agentmemory/memories/team-notes/plain-note.md";
+        assert_eq!(plain.path, want);
+        let deploy_link = format!("[[{}]]", link_target(&deploy.path));
+        let body = &plain.versions[0].body;
+        assert!(body.contains(&deploy_link), "{body}");
+        assert!(body.contains(&note_link), "{body}");
     }
 }

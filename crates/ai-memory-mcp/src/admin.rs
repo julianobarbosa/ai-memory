@@ -28,6 +28,8 @@
 //! - `POST /admin/purge-project`  — delete a project's rows and wiki files
 //!   (logical unless `compact` is set; see `ai_memory_store::Compaction`).
 //! - `POST /admin/purge-session`  — delete one session and what it derived.
+//! - `POST /admin/messages/purge` — delete finished (claimed or cancelled)
+//!   agent messages older than a cutoff; a preview unless `confirm` is set.
 //! - `POST /admin/sessions/backfill-summaries` — preview or backfill ended session summaries.
 //! - `POST /admin/repair-session-times` — correct `started_at`/`ended_at` of
 //!   already-imported sessions from caller-supplied candidate times (the CLI
@@ -61,6 +63,7 @@ use std::sync::Arc;
 
 use std::future::Future;
 use std::io::Seek;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
@@ -777,6 +780,7 @@ pub fn admin_router_with_token_tool_retention(
         .route("/admin/messages/send", post(crate::messages::send))
         .route("/admin/messages/pop", post(crate::messages::pop))
         .route("/admin/messages/cancel", post(crate::messages::cancel))
+        .route("/admin/messages/purge", post(handle_purge_messages))
         .route("/admin/pending-writes", get(handle_pending_writes_list))
         .route(
             "/admin/pending-writes/{id}",
@@ -1042,11 +1046,13 @@ async fn handle_export_okf(
 ) -> Response {
     let workspace = q.workspace.trim();
     let project = q.project.trim();
-    let ids = match lookup_ws_proj_no_create(&state, workspace, project).await {
-        Ok(ids) => ids,
-        Err((status, body)) => return (status, body).into_response(),
-    };
-    match build_okf_bundle_file(&state, ids.0, ids.1, (workspace, project)).await {
+    // A derived key can select a project, but wikilinks name it literally.
+    let (ws, proj, stored_name) =
+        match resolve_target_for_admin(&state, workspace, Some(project), None).await {
+            Ok(target) => target,
+            Err((status, body)) => return (status, body).into_response(),
+        };
+    match build_okf_bundle_file(&state, ws, proj, (workspace, &stored_name)).await {
         Ok(file) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/gzip")
@@ -1110,19 +1116,7 @@ async fn build_okf_bundle_file(
         existing_root_index_fm = Some(parsed.frontmatter);
     }
 
-    let mut families: Vec<String> = root_entries
-        .iter()
-        .filter_map(|(path, file_type)| {
-            if !file_type.is_dir() {
-                return None;
-            }
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            // OKF v0.3 §3.2 rule 4: dot-prefixed entries are not part of the bundle.
-            (name != "_pending" && !name.starts_with('.')).then_some(name)
-        })
-        .collect();
-    families.sort();
-
+    let reserved = |name: &str| matches!(name, "index.md" | "log.md");
     let mut legacy_entries = Vec::new();
     let legacy_members =
         if declared_bundle_version.as_deref() != Some(ai_memory_core::okf::OKF_VERSION) {
@@ -1131,16 +1125,49 @@ async fn build_okf_bundle_file(
             // entries so fallback resolution and archive membership agree.
             visit_okf_export_pages(&bundle_dir, &root_entries, |path, name, rel_path| {
                 legacy_entries.push((path.to_path_buf(), name.to_string(), rel_path.to_string()));
-                Ok(())
+                Ok(ControlFlow::Continue(()))
             })?;
             std::iter::once("index.md")
                 .chain(legacy_entries.iter().filter_map(|(_, name, rel_path)| {
-                    (!matches!(name.as_str(), "index.md" | "log.md")).then_some(rel_path.as_str())
+                    (!reserved(name)).then_some(rel_path.as_str())
                 }))
                 .collect()
         } else {
             std::collections::HashSet::new()
         };
+
+    // The archive omits directory entries. Linking a directory left empty
+    // by delete-page would leave a dangling link in the extracted bundle.
+    let mut families = Vec::new();
+    if legacy_members.is_empty() {
+        // Keep v0.3 streaming and index.md first. Stop at the first member
+        // in each directory to keep memory usage bounded.
+        for entry in root_entries.iter().filter(|(_, kind)| kind.is_dir()) {
+            visit_okf_export_pages(
+                &bundle_dir,
+                std::slice::from_ref(entry),
+                |_, name, rel_path| {
+                    if !reserved(name)
+                        && let Some((family, _)) = rel_path.split_once('/')
+                    {
+                        families.push(family.to_owned());
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+        }
+        families.sort();
+    } else {
+        // Legacy path resolution already has the exact archive membership.
+        families = legacy_members
+            .iter()
+            .filter_map(|path| path.split_once('/').map(|(family, _)| family))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    }
 
     let mut tar_file = tempfile::tempfile()?;
     let encoder = GzEncoder::new(&mut tar_file, Compression::default());
@@ -1165,7 +1192,7 @@ async fn build_okf_bundle_file(
     // Read, validate and archive each page before loading the next one.
     // The completed temporary file is returned only after every page passes.
     let mut append_page = |path: &Path, name: &str, rel_str: &str| -> anyhow::Result<()> {
-        if name == "index.md" || name == "log.md" {
+        if reserved(name) {
             // The bundle's own `index.md` is generated above and `log.md`
             // is the raw event ledger (git is the log), so neither is
             // adopted as a concept. A concept page with `type` frontmatter
@@ -1234,7 +1261,9 @@ async fn build_okf_bundle_file(
         Ok(())
     };
     if legacy_members.is_empty() {
-        visit_okf_export_pages(&bundle_dir, &root_entries, append_page)?;
+        visit_okf_export_pages(&bundle_dir, &root_entries, |path, name, rel| {
+            append_page(path, name, rel).map(ControlFlow::Continue)
+        })?;
     } else {
         for (path, name, rel_path) in &legacy_entries {
             append_page(path, name, rel_path)?;
@@ -1257,7 +1286,7 @@ fn okf_export_entry(
 fn visit_okf_export_pages(
     bundle_dir: &Path,
     root_entries: &[(PathBuf, std::fs::FileType)],
-    mut visit: impl FnMut(&Path, &str, &str) -> anyhow::Result<()>,
+    mut visit: impl FnMut(&Path, &str, &str) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
     let mut root_entries = root_entries.iter().cloned();
     let mut stack = vec![bundle_dir.to_path_buf()];
@@ -1283,6 +1312,24 @@ fn visit_okf_export_pages(
             if file_type.is_dir() {
                 stack.push(path);
             } else if file_type.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e != "md" && e.eq_ignore_ascii_case("md"))
+            {
+                // A native page may end in `.MD` or `.Md`, but OKF v0.3
+                // paths are case-sensitive (§6) and only a name ending in
+                // `.md` is a concept (§3.2). Skipping it would return a
+                // bundle that silently lacks the page (#2863).
+                let rel_path = path
+                    .strip_prefix(bundle_dir)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                anyhow::bail!(
+                    "page {rel_path} does not end in a lowercase `.md` extension, so \
+                     an OKF bundle cannot carry it as a concept (OKF v0.3 §3.2, §6 \
+                     paths are case-sensitive); rename it to end in `.md` before exporting"
+                );
+            } else if file_type.is_file()
                 && path.extension().is_some_and(|e| e == "md")
                 && !(dir == bundle_dir && name == "index.md")
             {
@@ -1295,7 +1342,9 @@ fn visit_okf_export_pages(
                     .strip_prefix(bundle_dir)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                visit(&path, &name, &rel_path)?;
+                if visit(&path, &name, &rel_path)?.is_break() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -2482,11 +2531,13 @@ async fn handle_read_page(
 
     match state.wiki.read_page_async(ws, proj, &page_path).await {
         Ok(md) => {
-            let title = md
-                .frontmatter
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            // `memory_read_page`'s rule, so a blank or absent frontmatter
+            // title falls back to the H1, then the path stem (#599, #2889).
+            let title = Some(ai_memory_wiki::derive_title(
+                &md.frontmatter,
+                &md.body,
+                &page_path,
+            ));
             let resp = ReadPageResponse {
                 path: page_path.to_string(),
                 workspace: query.workspace,
@@ -2512,11 +2563,11 @@ async fn handle_read_page(
             Ok(Some(stored)) => {
                 let frontmatter: serde_json::Value = serde_json::from_str(&stored.frontmatter_json)
                     .unwrap_or(serde_json::Value::Null);
-                let title = frontmatter
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .or(Some(stored.title));
+                let title = Some(ai_memory_wiki::derive_title(
+                    &frontmatter,
+                    &stored.body,
+                    &page_path,
+                ));
                 let resp = ReadPageResponse {
                     path: page_path.to_string(),
                     workspace: query.workspace,
@@ -3001,6 +3052,7 @@ async fn handle_auto_improve(
         min_session_duration_secs: req.min_session_duration_secs,
         min_confidence: req.min_confidence,
         max_input_tokens: req.max_input_tokens,
+        max_output_tokens: state.auto_improve_review_config.max_output_tokens,
         max_proposals_per_run: req.max_proposals_per_run,
         include_raw_fallback: req.include_raw_fallback,
         // Server-owned like the eval policy: the admin body cannot widen what
@@ -3028,6 +3080,7 @@ async fn handle_auto_improve(
         max_rule_page_tokens: req.max_rule_page_tokens,
         max_procedure_page_tokens: req.max_procedure_page_tokens,
         eval: state.auto_improve_review_config.eval.clone(),
+        sanitizer: state.wiki.sanitizer().clone(),
         output_language: state.auto_improve_review_config.output_language.clone(),
     };
 
@@ -3367,6 +3420,7 @@ async fn stage_auto_improve_report(
         .writer
         .stage_auto_improve_run_for_owner(
             StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(session_id),
@@ -3509,6 +3563,7 @@ async fn handle_auto_improve_report(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -3635,6 +3690,7 @@ async fn handle_curator(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: state.wiki.sanitizer().clone(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -3805,6 +3861,93 @@ async fn handle_expire_handoffs(
                 "expired": expired,
                 "workspace": req.workspace,
                 "project": req.project,
+            })),
+        ),
+        Err(e) => internal_err(e.to_string()),
+    }
+}
+
+/// `POST /admin/messages/purge` request body.
+#[derive(Deserialize)]
+struct PurgeMessagesRequest {
+    /// Purge messages that finished (were claimed or cancelled) at least this
+    /// many days ago. Required, at least 1.
+    older_than_days: u32,
+    /// Limit the purge to messages sent from or to this workspace.
+    #[serde(default)]
+    workspace: Option<String>,
+    /// With `workspace`, limit it to messages sent from or to this project.
+    #[serde(default)]
+    project: Option<String>,
+    /// Without `confirm: true` the server only reports what would go.
+    #[serde(default)]
+    confirm: bool,
+    /// Explicit preview override: `dry_run: true` always wins over `confirm: true`.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /admin/messages/purge` — delete claimed and cancelled agent messages
+/// that finished at least `older_than_days` ago (#2694).
+///
+/// Pending and editing messages are never touched. Without `confirm` (or when
+/// `dry_run` is `true`, which always wins over `confirm`) this is a preview
+/// that deletes nothing. Either way the reply names every project the messages
+/// were sent from or to, with how many each would keep: a project left with
+/// none no longer has mail holding it back from the scheduled empty-project
+/// cleanup.
+async fn handle_purge_messages(
+    State(state): State<Arc<AdminState>>,
+    Json(req): Json<PurgeMessagesRequest>,
+) -> impl IntoResponse {
+    if req.older_than_days == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "older_than_days must be at least 1" })),
+        );
+    }
+    let scope = match (req.workspace.as_deref(), req.project.as_deref()) {
+        (None, None) => ai_memory_store::MessagePurgeScope::All,
+        (Some(workspace), None) => match lookup_ws_no_create(&state, workspace).await {
+            Ok(ws) => ai_memory_store::MessagePurgeScope::Workspace(ws),
+            Err(e) => return e,
+        },
+        (Some(workspace), Some(project)) => {
+            match lookup_ws_proj_no_create(&state, workspace, project).await {
+                Ok((ws, proj)) => ai_memory_store::MessagePurgeScope::Project(ws, proj),
+                Err(e) => return e,
+            }
+        }
+        (None, Some(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "project requires workspace" })),
+            );
+        }
+    };
+    // Saturating like the other `*_days` windows here: a span past the
+    // timestamp range is "older than anything", not a wrapped future cutoff.
+    let cutoff_us = jiff::Timestamp::now()
+        .as_microsecond()
+        .saturating_sub(i64::from(req.older_than_days).saturating_mul(US_PER_DAY));
+    let dry_run = req.dry_run || !req.confirm;
+    let mode = if dry_run {
+        ai_memory_store::PurgeMode::Preview
+    } else {
+        ai_memory_store::PurgeMode::Commit
+    };
+    match state
+        .writer
+        .purge_finished_messages(scope, cutoff_us, mode)
+        .await
+    {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "dry_run": dry_run,
+                "older_than_days": req.older_than_days,
+                "removed": summary.removed,
+                "projects": summary.projects,
             })),
         ),
         Err(e) => internal_err(e.to_string()),
@@ -4474,8 +4617,12 @@ struct EmbedRequest {
 /// Summary response from `POST /admin/embed`.
 #[derive(Debug, Serialize)]
 pub struct EmbedReport {
-    /// Pages that were actually embedded (zero in dry-run).
+    /// Pages whose body vector was written (zero in dry-run).
     pub embedded: usize,
+    /// Frontmatter `abstract:` vectors written into the L0 abstract stream
+    /// (zero in dry-run). Counted apart from `embedded`, so a page that only
+    /// needed its abstract vector still shows the work done (#3042).
+    pub abstracts_embedded: usize,
     /// Pages skipped because a matching embedding already existed.
     pub skipped: usize,
     /// Pages that failed to embed (read error or provider error).
@@ -4560,7 +4707,7 @@ async fn handle_embed(
                     .delete_stale_page_embeddings(ws, None, provider.clone(), model.clone(), dim)
                     .await
                     .map_err(|e| internal_err(e.to_string()))?;
-                info!(purged, provider = %provider, model = %model, "purged stale page_embeddings before workspace re-embed");
+                info!(purged, provider = %provider, model = %model, "purged stale body and abstract vectors before workspace re-embed");
             }
 
             let summaries = state
@@ -4594,13 +4741,14 @@ async fn handle_embed(
                 .delete_stale_page_embeddings(ws, Some(proj), provider.clone(), model.clone(), dim)
                 .await
                 .map_err(|e| internal_err(e.to_string()))?;
-            info!(purged, provider = %provider, model = %model, "purged stale page_embeddings before project re-embed");
+            info!(purged, provider = %provider, model = %model, "purged stale body and abstract vectors before project re-embed");
         }
         totals = embed_project_pages(&state, &embedder, ws, proj, req.reembed, req.dry_run).await?;
     }
 
     let report = EmbedReport {
         embedded: totals.embedded,
+        abstracts_embedded: totals.abstracts_embedded,
         skipped: totals.skipped,
         failed: totals.failed,
         would_embed: totals.would_embed,
@@ -5651,6 +5799,8 @@ struct PurgeProjectRequest {
 pub struct PurgeProjectReport {
     /// Human-readable `workspace/project` label.
     pub label: String,
+    /// Stable id resolved for the purge, so the client can forget its binding.
+    pub project_id: String,
     /// Number of `pages` rows deleted (all versions).
     pub pages_deleted: u64,
     /// Number of `sessions` rows deleted.
@@ -5910,6 +6060,7 @@ async fn handle_purge_project(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -6011,6 +6162,7 @@ async fn purge_project_preview(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -6729,6 +6881,9 @@ pub struct RenameProjectSummary {
     pub from: String,
     /// New project name.
     pub to: String,
+    /// Stable id of the renamed project, so a client can rewrite the local
+    /// state keyed by it without re-resolving the old name.
+    pub project_id: String,
     /// Number of `is_latest=1` pages now under the renamed project.
     /// No files move — this is purely an informational count.
     pub pages: u64,
@@ -6836,6 +6991,7 @@ async fn handle_rename_project(
         workspace: req.workspace.clone(),
         from: project_name.clone(),
         to: req.to.clone(),
+        project_id: proj_id.to_string(),
         pages,
         checkpoint,
         manifest_warning,
@@ -7071,6 +7227,28 @@ async fn handle_merge_project(
         .map(|axum::Extension(actor)| actor)
         .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
     let result: Result<MergeProjectReport, MoveErr> = async {
+        let reserved_scope_err = |label: &str, name: &str| -> MoveErr {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "reserved scope '{name}' cannot be used as the {label} of a project merge"
+                    )
+                })),
+            )
+        };
+        // Refuse reserved names before lookup so a missing `_global` or
+        // `_profile*` scope returns 422 rather than 404.
+        if let Some(name) = req.from.as_deref().map(str::trim)
+            && ai_memory_core::profile::is_reserved_scope_project(name)
+        {
+            return Err(reserved_scope_err("source", name));
+        }
+        if let Some(name) = req.into.as_deref().map(str::trim)
+            && ai_memory_core::profile::is_reserved_scope_project(name)
+        {
+            return Err(reserved_scope_err("target", name));
+        }
         let (source_ws, source, source_name) = resolve_target_for_admin(
             &state,
             &req.workspace,
@@ -7085,6 +7263,12 @@ async fn handle_merge_project(
             req.into_project_id.as_deref(),
         )
         .await?;
+        if ai_memory_core::profile::is_reserved_scope_project(&source_name) {
+            return Err(reserved_scope_err("source", &source_name));
+        }
+        if ai_memory_core::profile::is_reserved_scope_project(&target_name) {
+            return Err(reserved_scope_err("target", &target_name));
+        }
         if source_ws != target_ws {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -7129,6 +7313,10 @@ async fn handle_merge_project(
                             "error": "project pages changed while the merge was committing"
                         })),
                     ),
+                    WikiError::Store(StoreError::InvalidProjectName(msg)) => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({"error": msg})),
+                    ),
                     WikiError::Store(StoreError::ManagedRunActive { .. })
                     | WikiError::Store(StoreError::ProjectSessionsOpen { .. })
                     | WikiError::Store(StoreError::Duplicate(_))
@@ -7145,6 +7333,10 @@ async fn handle_merge_project(
                 .merge_project(source_ws, source, target, store_pages, false)
                 .await
                 .map_err(|error| match error {
+                    StoreError::InvalidProjectName(msg) => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({"error": msg})),
+                    ),
                     StoreError::ManagedRunActive { .. }
                     | StoreError::ProjectSessionsOpen { .. }
                     | StoreError::Duplicate(_)
@@ -7278,6 +7470,9 @@ pub struct MoveProjectReport {
     pub from: String,
     /// `to_workspace/project` label.
     pub to: String,
+    /// Only a true move keeps the managed project's identity and history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_scope: Option<ai_memory_core::ManagedProjectScope>,
     /// `true` when the destination workspace already held a same-named
     /// project — the copy MERGED into it rather than creating a fresh one.
     pub merged_into_existing: bool,
@@ -7415,6 +7610,12 @@ async fn true_move_project(
         .await
     {
         Ok(s) => s,
+        Err(WikiError::Store(StoreError::InvalidProjectName(msg))) => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": msg })),
+            ));
+        }
         Err(WikiError::Store(StoreError::NotFound(msg))) => {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -7458,6 +7659,12 @@ async fn true_move_project(
     let report = MoveProjectReport {
         from: format!("{}/{}", req.from_workspace, project_name),
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: Some(ai_memory_core::ManagedProjectScope {
+            workspace_id: dst_ws,
+            project_id: src_proj,
+            workspace: req.to_workspace.clone(),
+            project: project_name.to_owned(),
+        }),
         merged_into_existing: false,
         moved_via: "true-move",
         pages_copied: summary.pages_moved,
@@ -7644,6 +7851,21 @@ async fn handle_move_project(
     }
 }
 
+/// Why a project named `name` may not leave its workspace, or `None` when it
+/// may. `_global` and a private profile (`_profile.<user id>`) are found in
+/// `default` by name, so a move would strand them, and another workspace's
+/// `_global` moved into `default` would become the read-open global scope. A
+/// workspace `_profile` moves with its workspace (#3036).
+fn workspace_pinned_project_error(name: &str) -> Option<&'static str> {
+    if name == ai_memory_core::GLOBAL_SCOPE_PROJECT {
+        Some("the _global preferences scope stays in the default workspace and cannot be moved")
+    } else if name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
+        Some("a private cross-project profile stays in the default workspace and cannot be moved")
+    } else {
+        None
+    }
+}
+
 /// Validate one move request, pick the true-move vs copy-purge path, and
 /// execute it — returning the report as data (or the HTTP error a handler
 /// surfaces verbatim). Shared by `handle_move_project` (one move) and
@@ -7675,19 +7897,18 @@ async fn move_project_core(
         ));
     }
 
-    // A private profile is found as `default/_profile.<user id>`; moving it to
-    // another workspace would orphan it. (A workspace `_profile` may move with
-    // its workspace: it lands in, or merges into, the target's own profile.)
-    // Checked on the requested NAME first so a nonexistent profile project is
-    // still refused as 422 rather than surfacing the lookup's 404.
-    if let Some(name) = req.project.as_deref()
-        && name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX)
+    // `_global` and a private profile stay in their workspace. Checked on the
+    // requested NAME first so a nonexistent reserved project is refused as 422
+    // rather than surfacing the lookup's 404.
+    if let Some(error) = req
+        .project
+        .as_deref()
+        .map(str::trim)
+        .and_then(workspace_pinned_project_error)
     {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "a private cross-project profile stays in the default workspace and cannot be moved"
-            })),
+            Json(serde_json::json!({ "error": error })),
         ));
     }
 
@@ -7706,12 +7927,10 @@ async fn move_project_core(
 
     // Same guard on the RESOLVED name, so the `project_id` path (which has no
     // name to inspect up front) is refused identically.
-    if project_name.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX) {
+    if let Some(error) = workspace_pinned_project_error(&project_name) {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "a private cross-project profile stays in the default workspace and cannot be moved"
-            })),
+            Json(serde_json::json!({ "error": error })),
         ));
     }
 
@@ -8900,7 +9119,7 @@ async fn copy_purge_merge(
     // are loaded (load_embeddings filters on them), so the "one model per
     // index" invariant holds; any page lacking a current-model embedding is
     // simply copied without one (backfill later via `ai-memory embed`).
-    let copy_wiki = state.wiki.clone().without_embedder();
+    let copy_wiki = state.wiki.clone().without_embedder().for_stored_page_copy();
     let mut src_embeddings: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
     let embed_meta: Option<(String, String, u32)> = if let Some(embedder) = &state.embedder {
@@ -9078,6 +9297,7 @@ async fn copy_purge_merge(
         let report = MoveProjectReport {
             from: format!("{}/{}", req.from_workspace, project_name),
             to: format!("{}/{}", req.to_workspace, project_name),
+            moved_scope: None,
             // copy_purge_merge is only reached from the merge branch
             // of handle_move_project; the destination project pre-existed.
             merged_into_existing: true,
@@ -9211,6 +9431,7 @@ async fn copy_purge_merge(
     let report = MoveProjectReport {
         from: label,
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: None,
         // copy_purge_merge is only reached from the merge branch.
         merged_into_existing: true,
         moved_via: "copy-purge",
@@ -9306,6 +9527,15 @@ async fn handle_merge_workspace(
             })),
         );
     }
+    if req.from.trim() == DEFAULT_WORKSPACE_NAME {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "the default workspace cannot be merged away: hook capture, \
+                          global preferences and profiles find it by that name"
+            })),
+        );
+    }
 
     // Resolve the SOURCE without auto-creating — 404 on a typo, so a mistyped
     // source can't create then immediately delete a phantom workspace.
@@ -9321,6 +9551,28 @@ async fn handle_merge_workspace(
         Ok(p) => p,
         Err(e) => return internal_err(e.to_string()),
     };
+
+    // `move_project_core` refuses these per project; check them all first so a
+    // refusal leaves the source workspace untouched instead of stopping after
+    // the projects listed before it have already moved (#3036).
+    let pinned = projects.iter().find_map(|p| {
+        workspace_pinned_project_error(&p.project_name).map(|e| (&p.project_name, e))
+    });
+    if let Some((name, error)) = pinned {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": format!(
+                    "merge stopped at project '{name}' in workspace '{}'",
+                    req.from
+                ),
+                "failed_project": name,
+                "reason": error,
+                "projects_merged": [],
+                "source_workspace_deleted": false,
+            })),
+        );
+    }
 
     let actor = actor_ext
         .map(|axum::Extension(a)| a)
@@ -9440,6 +9692,13 @@ struct WritePageAdminRequest {
     /// Pin the page so the decay sweep skips it.
     #[serde(default)]
     pinned: bool,
+    /// Reviewed text to keep from redaction in this write only (#2704). Each
+    /// entry works like a `[sanitize].allowlist` entry. Always requires root
+    /// authentication; an invalid entry, or one that reduces no redactions in
+    /// the page, refuses the write. Only this operator route takes it:
+    /// `memory_write_page` and the hook ingress have no such field.
+    #[serde(default)]
+    allow_text: Vec<String>,
 }
 
 fn default_write_tier() -> String {
@@ -9459,6 +9718,45 @@ struct WritePageResponse {
     /// Non-fatal committed promotion manifest/checkpoint failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     manifest_warning: Option<ai_memory_core::repository_identity::ManifestWarning>,
+    /// Redactions `allow_text` kept, by kind. Present whenever the request
+    /// carried `allow_text`, so a client can tell an older server that
+    /// ignored the field from one that applied it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_redactions: Option<Vec<KeptRedaction>>,
+}
+
+/// One redaction kind a `write-page` exemption kept, with how many.
+#[derive(Serialize)]
+struct KeptRedaction {
+    kind: &'static str,
+    count: usize,
+}
+
+/// Every string a write-page request has the wiki sanitize, for the
+/// exemption report: body, title, kind, tags and metadata values.
+fn write_page_texts<'a>(
+    body: &'a str,
+    title: Option<&'a str>,
+    kind: Option<&'a str>,
+    tags: &'a [String],
+    metadata: &'a serde_json::Map<String, serde_json::Value>,
+) -> Vec<&'a str> {
+    fn strings<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+            _ => {}
+        }
+    }
+    let mut texts = vec![body];
+    texts.extend(title);
+    texts.extend(kind);
+    texts.extend(tags.iter().map(String::as_str));
+    metadata
+        .values()
+        .for_each(|value| strings(value, &mut texts));
+    texts
 }
 
 async fn handle_write_page(
@@ -9469,6 +9767,21 @@ async fn handle_write_page(
     headers: HeaderMap,
     Json(req): Json<WritePageAdminRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !req.allow_text.is_empty() {
+        let level = level_ext
+            .as_ref()
+            .map(|axum::Extension(level)| *level)
+            .unwrap_or(ai_memory_core::AuthLevel::Anonymous);
+        level
+            .authorize(ai_memory_core::Capability::RedactionExemption, true)
+            .map_err(|e| {
+                (
+                    authz_status(e),
+                    Json(serde_json::json!({ "error": e.message() })),
+                )
+            })?;
+    }
+
     let metadata = req.metadata.into_frontmatter().map_err(|e| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -9507,6 +9820,41 @@ async fn handle_write_page(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+
+    // A reviewed exemption from redaction, for this write only (#2704).
+    // Checked before the scope exists, so a refused value creates nothing.
+    // Raw `allow_text` entries are never written to tracing logs.
+    let exemption = if req.allow_text.is_empty() {
+        None
+    } else {
+        let allow_text = ai_memory_core::validate_allow_text(&req.allow_text).map_err(|err| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": err.message() })),
+            )
+        })?;
+        let texts = write_page_texts(
+            &req.body,
+            req.title.as_deref(),
+            req.kind.as_deref(),
+            &req.tags,
+            &metadata,
+        );
+        let sanitizer = state.wiki.sanitizer();
+        let report = sanitizer.exemption_report(&allow_text, &texts);
+        if !report.unmatched.is_empty() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "allow_text keeps no redaction in this page: {}",
+                        report.unmatched.join(", ")
+                    )
+                })),
+            ));
+        }
+        Some((sanitizer.with_extra_allowlist(&allow_text), report.kept))
+    };
 
     let target = create_ws_proj(&state, &req.workspace, &req.project).await?;
     let (ws, proj) = target.scope.as_tuple();
@@ -9557,8 +9905,17 @@ async fn handle_write_page(
         None
     };
 
-    let page_id = state
-        .wiki
+    // The exemption rides on a copy of the wiki that shares its locks, writer
+    // and git checkout; `state.wiki` keeps sanitizing every other write.
+    let exempt_wiki;
+    let wiki = match &exemption {
+        Some((sanitizer, _)) => {
+            exempt_wiki = state.wiki.clone().with_sanitizer(sanitizer.clone());
+            &exempt_wiki
+        }
+        None => &state.wiki,
+    };
+    let page_id = wiki
         .write_page(WritePageRequest {
             workspace_id: ws,
             project_id: proj,
@@ -9576,18 +9933,40 @@ async fn handle_write_page(
         })
         .await
         .map_err(|e| {
-            with_manifest_warning(internal_err(e.to_string()), manifest_warning.as_ref())
+            let response = match &e {
+                WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_)) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                ),
+                _ => internal_err(e.to_string()),
+            };
+            with_manifest_warning(response, manifest_warning.as_ref())
         })?;
-    let checkpoint = checkpoint_or_warn(
-        &state.wiki,
-        format!(
-            "write-page {}/{}: {}",
-            req.workspace,
-            req.project,
-            path.as_str()
-        ),
-    )
-    .await;
+    let kept_redactions = exemption.map(|(_, kept)| {
+        kept.into_iter()
+            .map(|(kind, count)| KeptRedaction { kind, count })
+            .collect::<Vec<_>>()
+    });
+    let mut message = format!(
+        "write-page {}/{}: {}",
+        req.workspace,
+        req.project,
+        path.as_str()
+    );
+    // Page history records that reviewed text skipped redaction, so a later
+    // reader knows it was kept on purpose rather than missed.
+    if let Some(kept) = &kept_redactions {
+        let kinds: Vec<String> = kept
+            .iter()
+            .map(|k| format!("{} x{}", k.kind, k.count))
+            .collect();
+        if kinds.is_empty() {
+            message.push_str(" (--allow-text)");
+        } else {
+            message.push_str(&format!(" (--allow-text kept: {})", kinds.join(", ")));
+        }
+    }
+    let checkpoint = checkpoint_or_warn(&state.wiki, message).await;
 
     Ok((
         StatusCode::OK,
@@ -9597,6 +9976,7 @@ async fn handle_write_page(
                 path: path.to_string(),
                 checkpoint,
                 manifest_warning,
+                kept_redactions,
             })
             .unwrap_or_else(|_| serde_json::json!({})),
         ),
@@ -9735,11 +10115,21 @@ struct CreateUserRequest {
     role: Option<ai_memory_core::UserRole>,
 }
 
+/// Distinguish an omitted JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) so PATCH requests can clear optional user fields.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchUserRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     name: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     email: Option<Option<String>>,
     #[serde(default)]
     role: Option<ai_memory_core::UserRole>,
@@ -9921,10 +10311,17 @@ async fn handle_patch_user(
     Json(req): Json<PatchUserRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    // Same rules as creating a user; `Some(None)` is an explicit clear.
+    let name = req.name.map(ai_memory_core::normalize_user_name);
+    let email = req
+        .email
+        .map(ai_memory_core::normalize_user_email)
+        .transpose()
+        .map_err(|e| validation_error(e.to_string()))?;
     let user = lookup_user_by_username(&state, &username).await?;
     state
         .writer
-        .patch_user(user.id, req.name, req.email, req.role)
+        .patch_user(user.id, name, email, req.role)
         .await
         .map_err(map_user_store_err)?;
     let user = state
@@ -10028,6 +10425,7 @@ async fn handle_create_api_credential(
     Json(req): Json<CreateApiCredentialRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
     let pepper = require_pepper(&state)?;
     let user = lookup_user_by_username(&state, &req.username).await?;
     let token = ai_memory_store::generate_api_key().map_err(|e| internal_err(e.to_string()))?;
@@ -10038,7 +10436,7 @@ async fn handle_create_api_credential(
         .create_api_credential(
             ai_memory_core::ApiCredentialId::new(),
             user.id,
-            req.label,
+            label.to_owned(),
             token_hash,
             Some(preview),
         )
@@ -10540,6 +10938,11 @@ fn map_user_store_err(e: ai_memory_store::StoreError) -> (StatusCode, Json<serde
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use ai_memory_core::{
         ActorContext, AgentKind, IdentityKey, NewObservation, NewSession, ObservationKind,
@@ -10861,6 +11264,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_write_page_refuses_a_credential_path_as_a_client_error() {
+        let harness = MessageTextHarness::new().await;
+        let token = format!("ghp_{}", "c4n4ry".repeat(6));
+        let response = harness
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/write-page")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "workspace": "default", "project": "sender",
+                            "path": format!("notes/{token}.md"), "body": "body"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(&token));
+    }
+
+    #[tokio::test]
     async fn admin_message_character_caps_scrub_before_truncating() {
         let h = MessageTextHarness::new().await;
         let fake_key = format!("sk-{}", "A".repeat(48));
@@ -10992,6 +11425,7 @@ mod tests {
             ("POST", "/admin/messages/send"),
             ("POST", "/admin/messages/pop"),
             ("POST", "/admin/messages/cancel"),
+            ("POST", "/admin/messages/purge"),
         ] {
             let request = Request::builder()
                 .method(method)
@@ -11026,7 +11460,7 @@ mod tests {
         for _ in 0..256 {
             store
                 .writer
-                .insert_message(ai_memory_core::NewAgentMessage {
+                .insert_message(sanitized(ai_memory_core::NewAgentMessage {
                     from_workspace_id: ws,
                     from_project_id: sender,
                     from_agent: AgentKind::Other,
@@ -11035,11 +11469,16 @@ mod tests {
                     to_workspace_id: ws,
                     to_project_id: recipient,
                     to_agent: None,
+                    to_session: None,
                     subject: None,
                     body: "fixture".into(),
                     nature: ai_memory_core::MessageNature::Unknown,
+                    intent: None,
+                    to_environment: None,
                     evidence: None,
-                })
+                    expires_at: None,
+                    broadcast: false,
+                }))
                 .await
                 .unwrap();
         }
@@ -11597,6 +12036,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11613,6 +12053,7 @@ mod tests {
                     cwd: None,
                     actor_user: Some(IdentityKey::User(owner.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11839,6 +12280,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11856,6 +12298,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: Some(IdentityKey::User(user.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -12056,6 +12499,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -12373,6 +12817,52 @@ mod tests {
         let fm = ai_memory_wiki::parse(&page_body).unwrap().frontmatter;
         assert!(ai_memory_core::okf::is_conformant(&fm));
         assert_eq!(fm["type"], "Gotcha");
+    }
+
+    #[tokio::test]
+    async fn export_okf_omits_directory_links_after_last_page_deletion() {
+        use std::io::Read as _;
+
+        let (tmp, router) = read_page_test_router();
+        let gone = "former/sub/only.md";
+        post_write_page(&router, "default", "scratch", gone, "gone").await;
+        post_write_page(&router, "default", "scratch", "notes/sub/live.md", "live").await;
+        let (status, deleted) = post_delete_page(&router, "default", "scratch", gone).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["deleted"], true);
+        let project = scratch_project_dir(tmp.path());
+        assert!(project.join("former").is_dir());
+        // A directory with only a reserved navigation file also has
+        // no entries in the archive.
+        std::fs::create_dir(project.join("nav")).unwrap();
+        std::fs::write(project.join("nav/index.md"), "# Local index\n").unwrap();
+
+        for version in ["0.2", "0.3"] {
+            let source = format!("---\nokf_version: \"{version}\"\n---\n");
+            std::fs::write(project.join("index.md"), source).unwrap();
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/export-okf?workspace=default&project=scratch")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_ref()));
+            let mut members = archive.entries().unwrap();
+            let mut index = members.next().unwrap().unwrap();
+            assert_eq!(index.path().unwrap().as_ref(), Path::new("index.md"));
+            let mut body = String::new();
+            index.read_to_string(&mut body).unwrap();
+            assert!(body.contains("[notes/](notes/)"), "{version}: {body}");
+            assert!(!body.contains("former/"), "{version}: {body}");
+            assert!(!body.contains("nav/"), "{version}: {body}");
+        }
     }
 
     #[tokio::test]
@@ -12878,16 +13368,39 @@ mod tests {
                 "---\ntype: Concept\n---\n\n",
                 "See [[decisions/b.md]] and [[workshop/scratch:decisions/b#details|details]].\n",
                 "Also [[other-project:x.md]] and [[default/scratch:decisions/b.md]].\n",
+                "And [[acme-scratch:decisions/b.md]].\n",
             ),
         )
         .unwrap();
 
+        assert_exported_local_wikilinks(&router, "scratch").await;
+
+        // A repository's derived lookup key can select the same project, but
+        // stored links resolve against the literal project name.
+        rusqlite::Connection::open(tmp.path().join("db/memory.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE projects SET identity = 'github.com/acme/scratch', identity_source = 'git_remote', \
+                 canonical_name = 'acme-scratch', legacy_name = 'scratch' WHERE name = 'scratch'",
+                [],
+            )
+            .unwrap();
+        assert_exported_local_wikilinks(&router, "acme-scratch").await;
+
+        // Never mutated on disk.
+        let on_disk = std::fs::read_to_string(proj_dir.join("concepts/a.md")).unwrap();
+        assert!(on_disk.contains("[[decisions/b.md]]"));
+    }
+
+    async fn assert_exported_local_wikilinks(router: &Router, project: &str) {
         let resp = router
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/admin/export-okf?workspace=workshop&project=scratch")
+                    .uri(format!(
+                        "/admin/export-okf?workspace=workshop&project={project}"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -12928,10 +13441,11 @@ mod tests {
             "cross-project wikilink must ship untouched: {}",
             parsed.body
         );
-
-        // Never mutated on disk.
-        let on_disk = std::fs::read_to_string(proj_dir.join("concepts/a.md")).unwrap();
-        assert!(on_disk.contains("[[decisions/b.md]]"));
+        assert!(
+            parsed.body.contains("[[acme-scratch:decisions/b.md]]"),
+            "a lookup key must not turn an unresolved link into a local link: {}",
+            parsed.body
+        );
     }
 
     #[tokio::test]
@@ -13057,6 +13571,80 @@ mod tests {
     /// native content. It now refuses with the path so the operator can
     /// rename it; a frontmatter-less ledger at the same name is still skipped,
     /// and a project without the collision still exports (#2233).
+    /// A native page path may end in `.MD` or `.Md`. The export walk matched
+    /// only a lowercase `.md`, so it returned 200 with those pages missing.
+    /// It now refuses and names the page, for legacy and v0.3 bundles alike,
+    /// and a project with only lowercase pages still exports (#2863).
+    #[tokio::test]
+    async fn export_okf_refuses_a_page_with_an_uppercase_md_extension() {
+        let (tmp, router) = read_page_test_router();
+        post_write_page(&router, "default", "scratch", "notes/lower.md", "lower").await;
+        let project = scratch_project_dir(tmp.path());
+        let export = || async {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/export-okf?workspace=default&project=scratch")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, body)
+        };
+        for page in ["notes/UPPER.MD", "notes/mixed.Md"] {
+            post_write_page(&router, "default", "scratch", page, "native page").await;
+            assert!(project.join(page).is_file(), "{page} was not written");
+            for version in [None, Some("0.2"), Some("0.3")] {
+                match version {
+                    Some(v) => std::fs::write(
+                        project.join("index.md"),
+                        format!("---\nokf_version: \"{v}\"\n---\n"),
+                    )
+                    .unwrap(),
+                    None => {
+                        let _ = std::fs::remove_file(project.join("index.md"));
+                    }
+                }
+                let (status, body) = export().await;
+                let message = String::from_utf8_lossy(&body);
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{version:?}: {message}"
+                );
+                assert!(
+                    message.contains(page) && message.contains("lowercase `.md`"),
+                    "{version:?}: {message}"
+                );
+            }
+            std::fs::remove_file(project.join(page)).unwrap();
+        }
+
+        // Control: with only lowercase pages left the export succeeds.
+        let (status, bytes) = export().await;
+        assert_eq!(status, StatusCode::OK);
+        let dec = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes.to_vec()));
+        let names: Vec<String> = tar::Archive::new(dec)
+            .entries()
+            .unwrap()
+            .map(|e| {
+                e.unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(names.iter().any(|n| n == "notes/lower.md"), "{names:?}");
+    }
+
     #[tokio::test]
     async fn export_okf_refuses_a_concept_at_a_reserved_filename() {
         let (tmp, router) = read_page_test_router();
@@ -13653,6 +14241,7 @@ mod tests {
         let staged = store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -13946,6 +14535,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14108,6 +14698,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14254,6 +14845,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14378,6 +14970,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14484,6 +15077,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14614,6 +15208,135 @@ mod tests {
         );
     }
 
+    // The admin handler must hand the eval gate the server's configured
+    // sanitizer, not the built-in default left in the review config (#3305).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_improve_admin_scrubs_eval_reason_with_configured_sanitizer() {
+        let custom_secret = "ACME_INTERNAL_9F8E7D6C";
+        assert_eq!(Sanitizer::builtin().scrub(custom_secret), custom_secret);
+        let sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig {
+            extra_patterns: vec![r"ACME_INTERNAL_[A-Z0-9]{8}".into()],
+            allowlist: Vec::new(),
+        })
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_sanitizer(sanitizer.clone())
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::Other,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "prompt".into(),
+                    body: "focus changed and durable lesson".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &sanitizer,
+            ))
+            .await
+            .unwrap();
+        let script = tmp.path().join("eval.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{{\"passed\":false,\"reason\":\"saw {custom_secret}; control ok\"}}'\n"
+            ),
+        )
+        .unwrap();
+        let mut state =
+            admin_state_for_store_with_llm(&tmp, &store, wiki, Some(Arc::new(FakeAutoImproveLlm)));
+        state.auto_improve_review_config.eval = ai_memory_consolidate::AutoImproveEvalConfig {
+            enabled: true,
+            command: format!("sh {}", script.display()),
+            builtin: String::new(),
+            timeout_secs: 10,
+            targets: vec!["notes".into()],
+            min_delta: 0.0,
+        };
+        let resp = admin_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/auto-improve")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "workspace": "default",
+                            "project": "scratch",
+                            "session_id": session_id.to_string(),
+                            "min_observations": 1,
+                            "min_session_duration_secs": 0,
+                            "min_confidence": 0.75,
+                            "max_proposals_per_run": 5
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let run_id = json["run_id"]
+            .as_str()
+            .unwrap()
+            .parse::<ai_memory_core::AutoImproveRunId>()
+            .unwrap();
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let config: String = db
+            .query_row(
+                "SELECT config_json FROM auto_improve_runs WHERE id = ?1",
+                rusqlite::params![run_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!config.contains(custom_secret), "{config}");
+        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["eval_results"][0]["status"], "rejected");
+        let reason = config["eval_results"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("[REDACTED:"), "{reason}");
+        assert!(reason.contains("control ok"), "{reason}");
+    }
+
     #[tokio::test]
     async fn auto_improve_require_approval_keeps_proposals_pending() {
         let tmp = TempDir::new().unwrap();
@@ -14643,6 +15366,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14738,6 +15462,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -15046,6 +15771,7 @@ mod tests {
             let staged = store
                 .writer
                 .stage_auto_improve_run(StageAutoImproveRun {
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -16657,6 +17383,207 @@ mod tests {
         );
     }
 
+    /// `merge-workspace` refuses a source holding `_global` or a private
+    /// profile before moving anything (#3036). The ordinary project has the
+    /// newest activity, so it is listed first: without the up-front check it
+    /// would already have moved when the per-project refusal stopped the merge.
+    #[tokio::test]
+    async fn merge_workspace_refuses_pinned_projects_before_moving_any() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let state = admin_state_for_store(&tmp, &store, wiki);
+        let router = admin_router(state);
+
+        for (src, pinned) in [
+            ("src-global", ai_memory_core::GLOBAL_SCOPE_PROJECT),
+            ("src-profile", "_profile.00000000000000000000000000000001"),
+        ] {
+            let src_ws = store.writer.get_or_create_workspace(src).await.unwrap();
+            store
+                .writer
+                .get_or_create_project(src_ws, pinned, None)
+                .await
+                .unwrap();
+            post_write_page(&router, src, "alpha", "notes/a.md", "alpha body").await;
+
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/merge-workspace")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "from": src,
+                                "to": "dst",
+                                "confirm": true,
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{src}");
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["failed_project"], pinned);
+            assert_eq!(json["projects_merged"], serde_json::json!([]));
+            assert_eq!(json["source_workspace_deleted"], false);
+
+            for project in ["alpha", pinned] {
+                assert!(
+                    store
+                        .reader
+                        .find_project(src_ws, project.to_string())
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "{src}/{project} must stay in the source workspace"
+                );
+            }
+            if let Some(dst_ws) = store
+                .reader
+                .find_workspace("dst".to_string())
+                .await
+                .unwrap()
+            {
+                assert!(
+                    store
+                        .reader
+                        .find_project(dst_ws, "alpha".to_string())
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "nothing may move before the refusal"
+                );
+            }
+        }
+    }
+
+    /// `merge-workspace` refuses `from=default` (even before `default` exists
+    /// or when it holds no pinned project) while still allowing `to=default`
+    /// (#3074).
+    #[tokio::test]
+    async fn merge_workspace_refuses_default_source_and_allows_default_target() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let state = admin_state_for_store(&tmp, &store, wiki);
+        let router = admin_router(state);
+
+        // Before `default` exists, and again once it holds an ordinary project
+        // with no `_global` or private profile.
+        for exists in [false, true] {
+            if exists {
+                post_write_page(&router, "default", "alpha", "notes/a.md", "alpha body").await;
+            }
+            for from in ["default", " default "] {
+                let resp = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/admin/merge-workspace")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "from": from,
+                                    "to": "team",
+                                    "confirm": true,
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{from}");
+                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let error = json["error"].as_str().unwrap_or_default();
+                assert!(
+                    error.contains("default workspace cannot be merged away"),
+                    "{error}"
+                );
+            }
+            assert_eq!(
+                store
+                    .reader
+                    .find_workspace("default".to_string())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                exists
+            );
+            assert!(
+                store
+                    .reader
+                    .find_workspace("team".to_string())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Control: merging another workspace into `default` remains allowed.
+        post_write_page(&router, "src", "beta", "notes/b.md", "beta body").await;
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/merge-workspace")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "from": "src",
+                            "to": "default",
+                            "confirm": true,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["source_workspace_deleted"], true);
+        assert!(
+            store
+                .reader
+                .find_workspace("src".to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let default_ws = store
+            .reader
+            .find_workspace("default".to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        for project in ["alpha", "beta"] {
+            assert!(
+                store
+                    .reader
+                    .find_project(default_ws, project.to_string())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "default/{project} must exist after merging src into default"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn merge_workspace_requires_confirm() {
         let tmp = TempDir::new().unwrap();
@@ -17062,6 +17989,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -17377,6 +18305,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -19431,6 +20360,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_api_credential_validates_and_trims_label() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let user = serde_json::json!({"username": "alice"});
+        let resp = post_create_human_user(&router, "root-token", user).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let uri = "/admin/api-credentials";
+        for label in ["", " \t ", &"x".repeat(129), &"é".repeat(129)] {
+            let req = serde_json::json!({"username": "alice", "label": label});
+            let (status, res) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label:?}");
+            assert_eq!(
+                res["error"],
+                "label must be 1 to 128 characters after trimming"
+            );
+            assert!(res.get("token").is_none());
+        }
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed["credentials"].as_array().unwrap().is_empty());
+
+        let req = serde_json::json!({"username": "alice", "label": "  laptop  "});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], "laptop");
+        assert!(created["token"].as_str().unwrap().starts_with("aim_"));
+
+        let max_label = "é".repeat(128);
+        let req = serde_json::json!({"username": "alice", "label": max_label.as_str()});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], max_label);
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let labels: Vec<&str> = listed["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&"laptop"));
+        assert!(labels.contains(&max_label.as_str()));
+    }
+
+    #[tokio::test]
     async fn rotate_api_credential_issues_a_distinct_secret() {
         let (_tmp, router) = user_admin_test_router("root-token");
         let _ = post_create_human_user(
@@ -19596,6 +20573,97 @@ mod tests {
                 .contains("last recoverable root"),
             "409 body must surface the store InvalidState mapping; got {json:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn patch_user_clears_null_fields_and_validates_name_and_email() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let send_patch = async |user: &str, body: serde_json::Value| {
+            let resp = patch_user(&router, "root-token", user, body).await;
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        };
+        for user in [
+            serde_json::json!({
+                "username": "alice",
+                "name": "Alice Smith",
+                "email": "alice@example.com"
+            }),
+            serde_json::json!({
+                "username": "bob",
+                "email": "bob@example.com"
+            }),
+        ] {
+            let created = post_create_human_user(&router, "root-token", user).await;
+            assert_eq!(created.status(), StatusCode::OK);
+        }
+
+        // Omitting name and email keeps the stored values intact.
+        let body = serde_json::json!({"role": "root"});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice Smith");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+        assert_eq!(json["user"]["role"], "root");
+
+        // Explicit JSON nulls clear the fields as `user patch --name ""` expects.
+        let body = serde_json::json!({"name": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        let body = serde_json::json!({"email": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Non-empty strings are trimmed, and emails are lowercased.
+        let body = serde_json::json!({
+            "name": "  Alice  ",
+            "email": "  Alice@Example.COM  "
+        });
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        // Blank strings normalize to NULL so multiple users do not collide on "".
+        let body = serde_json::json!({"name": "   ", "email": "   "});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert!(json["user"]["email"].is_null());
+
+        let body = serde_json::json!({"email": ""});
+        let (status, json) = send_patch("bob", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Invalid emails are rejected with 400 and leave the stored value intact.
+        let body = serde_json::json!({"email": "alice@example.com"});
+        let (status, _) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        for bad in [
+            "not-an-email",
+            "a@b@c",
+            "a b@example.com",
+            "alice\n@example.com",
+            too_long.as_str(),
+        ] {
+            let body = serde_json::json!({"email": bad});
+            let (status, _) = send_patch("alice", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+
+        let body = serde_json::json!({});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["email"], "alice@example.com");
     }
 
     #[tokio::test]

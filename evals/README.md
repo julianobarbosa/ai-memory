@@ -357,8 +357,7 @@ Measures the real retrieval stack against
 haystacks). Nothing is mocked:
 
 1. a real `ai-memory serve` subprocess starts on a fresh temp data dir
-   (zero-LLM: no consolidation LLM, no embedder, no reranker — fully
-   deterministic and offline);
+   (offline by default, with no consolidation LLM, embedder or reranker);
 2. each question's haystack replays through `POST /hook/batch` at the
    production hook cadence (`session-start`, `user-prompt-submit` per
    user turn, `stop` with the opt-in assistant excerpt per assistant
@@ -372,6 +371,10 @@ haystacks). Nothing is mocked:
    `recall-all@k` (all evidence sessions found). Duplicate session hits
    count once. The 30 abstention questions are excluded and reported
    separately.
+
+The evaluator applies `--question-id`, then `--sample`, excludes abstention
+questions, and finally applies `--stratify`. If no questions remain, it exits
+with an error before starting a server or writing a report.
 
 The dataset (278 MB) is NOT committed; it downloads to
 `evals/datasets/` (gitignored) with a pinned sha256 that fails loudly
@@ -499,6 +502,12 @@ just accuracy:
 - **context tokens** — the context an agent would ingest from the result,
   estimated as **chars / 4** over each returned hit's `title` + `snippet`
   (a documented heuristic, not a real tokenizer), reported **mean / median**.
+  The **top 5 context tokens** mean counts only the first five displayed hits
+  per question, or all hits if fewer were returned. It is unavailable for `grep`,
+  which returns session ranks without display text. The count is measured from
+  those hits. The top-five figures published for 3.0.0 were instead prorated
+  from the all-hits total by `min(returned, 5) / returned`, so do not compare
+  the two directly.
 
 ### `retrieval --engine raw-rag` — source-preserving local baseline
 
@@ -609,9 +618,28 @@ knobs like `pin_first` / `include_superseded` can be A/B'd;
 `--candidate-*` twin (`--candidate-embeddings`, `--candidate-reranker`,
 `--candidate-local-reranker`, `--candidate-server-env`,
 `--candidate-query-arg`). Without
-`--candidate-embeddings`, the candidate inherits the baseline embedding mode.
+`--candidate-embeddings`, the candidate inherits the baseline `--embeddings` flag.
 Set the reranker, server environment, and query arguments independently for
-each side. The report's config line names every `--server-env` variable and
+each side.
+
+On each side the last `AI_MEMORY_EMBEDDING_PROVIDER` override takes priority
+over the flag. Only `local` seeds local embedding models and enables the
+document cache by default. Use `none` to turn vectors off. An empty provider is rejected
+because it would let the server start a model download. The report records
+the effective mode as `zero-llm`, `local-embeddings` or `external-embeddings`
+for a provider such as OpenAI.
+
+For a server with embeddings, the last `AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR`
+override on each side selects the document cache directory. An empty value
+disables the cache for that side. `--no-embedding-cache` disables it for
+both sides even if an override names a directory.
+
+The last `AI_MEMORY_RERANKER` override also takes priority on each side.
+Only `local` and its alias `hs-rerank-1` need the local cross-encoder.
+For example, `--local-reranker --server-env AI_MEMORY_RERANKER=` skips
+the reranker download and reports `reranker=off`.
+
+The report's config line names every `--server-env` variable and
 prints `<redacted>` for the value of any variable
 with a `KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
 `CREDENTIALS` or `HEADERS` word
@@ -637,7 +665,7 @@ explain setting the same when comparing latency because the explanation adds
 work to the query.
 
 ```bash
-# Determinism check — baseline == candidate ⇒ accuracy/context delta = 0:
+# Run the same configuration twice to measure run-to-run variation:
 cargo run --release -p ai-memory-eval -- retrieval --candidate --sample 2
 
 # Vectors off vs on, full run:
@@ -674,6 +702,10 @@ run directory or the file), pairs questions by id, and prints:
   `0.0` and `1.0` even when their first hit did not move;
 - per question type, how many moved earlier and how many later.
 
+Each report must use each question ID only once. If an ID repeats within
+the baseline, candidate or optional FTS report, the comparison identifies
+the report and ID and stops before pairing questions.
+
 Runs that share questions must use the same `--ks` cutoffs. When both reports
 record a dataset SHA-256, the digests must also match. The original and cleaned
 LongMemEval-S reuse question IDs but have different session histories. If an
@@ -685,8 +717,36 @@ Configs and question sets may differ, and older reports that lack later
 optional fields, including the digest, still load. Empty runs and runs with
 no shared questions remain supported.
 The comparison labels show each report's recorded concurrency when available.
-Use the same concurrency when comparing code revisions to control for
-differences in the scheduling of ingest and queries.
+A/B reports and `retrieval-compare` also show `embedding_cache=true` on each
+side that recorded the document embedding cache as enabled. This setting
+does not count cache hits. Older reports can omit the field, so a missing
+label alone cannot establish that a run was cold.
+Keep both the question set and concurrency fixed when comparing revisions.
+Each worker queries its project as soon as it finishes ingesting that
+question. Other workers can still be adding rows to the same FTS5 tables.
+Project filters restrict which rows can match, but
+[BM25](https://www.sqlite.org/fts5.html#the_bm25_function) uses statistics
+from the whole table. Even with embeddings off, a hit near a cutoff can
+move as the corpus grows.
+
+For a small control from [#1854](https://github.com/akitaonrails/ai-memory/issues/1854),
+run these two LongMemEval-S questions with the same build and compare the
+two reports. Check hit@10 for `57f827a0` and `vector_stream_active` for both.
+The exact ranks depend on when each query runs.
+
+```bash
+for n in 1 2; do
+    cargo run --release -p ai-memory-eval -- retrieval --fetch \
+        --question-id 57f827a0,71017276 --concurrency "$n" \
+        --embeddings none --query-arg explain=true \
+        --server-env AI_MEMORY_RETRIEVAL__OBSERVATION_STREAM=true \
+        --server-env AI_MEMORY_EVAL_SKIP_WIKI_CHECKPOINTS=1
+done
+```
+
+`--concurrency 1` serializes the workers, but earlier questions still
+contribute to the index. To isolate one question, repeat the command with
+only `--question-id 57f827a0` in a fresh run on each side.
 
 ```bash
 cargo run --release -p ai-memory-eval -- retrieval-compare \
@@ -740,7 +800,7 @@ per field: `--qa-grader-provider`/`-model`/`-base-url`/`-api-key`/
 **Gating:** if `--qa` is set but the provider/key cannot be resolved, the run
 prints a SKIP line and continues with QA off (retrieval metrics unaffected),
 exiting success — so a keyless CI stays green. The default non-QA path stays
-zero-LLM and deterministic.
+zero-LLM.
 
 ```bash
 # Keep keys in the process env only for the run; never echo a key.

@@ -11,7 +11,7 @@ on a homelab box where mistakes are harder to undo.
 | `purge-project --confirm` | ✅ yes | the one project's data, **plus** any observation stamped into a different project by one of this project's sessions (cascades regardless of the observation's own `project_id`), and it nulls (does not delete) the session reference on any handoff in a different project that this project's sessions authored or accepted | no | Deletes the UUID-namespaced wiki root and raw workstream segments. Refuses with `409` while a managed workstream under the project holds a live run lease; `--force` overrides. Logical delete by default; `--compact` additionally rebuilds the FTS indexes and `VACUUM`s (see below). Without `--confirm` it previews the same counts, including the cross-project ones, before refusing (see below). |
 | `purge-session --session-id --confirm` | ✅ yes | the one session's data, **plus** any observation stamped into a different project by this session (cascades regardless of the observation's own `project_id`), and it nulls (does not delete) the session reference on any handoff in a different project that this session authored or accepted | no | Deletes one session by UUID: its row, its observations, the handoffs it **authored**, its `sessions/<id>.md` page and every superseded version, their embeddings, and its auto-improve runs. Strictly scoped: a session that does not belong to the named workspace/project is a `404` and nothing is deleted. Handoffs the session only *accepted* are kept: that text belongs to the session that wrote it. Logical delete by default; `--compact` additionally rebuilds the FTS indexes and `VACUUM`s (see below). Without `--confirm` it previews the same counts, including the cross-project ones, before refusing (see below). |
 | `handoffs --expire-all --confirm` | ✅ yes | no (state change only) | no (but nothing is destroyed) | Marks every **open** handoff in the scope `expired` so it stops being offered to an agent. Rows, summaries and provenance are kept and stay visible in the audit log. Unlike the automatic sweep it does **not** spare manual handoffs or ones from another directory. A leftover backlog is made of exactly those, so honouring the exemptions would clear nothing. `--older-than-days N` keeps recent batons. Owner-scoped: never touches another user's baton. |
-| `rename-project --from --to` | ✅ yes | no | yes (rename back) | Updates `projects.name` and re-resolves links naming the old or new project coordinate. The on-disk dir is keyed by `project_id` (UUID), so the rename never moves a file. |
+| `rename-project --from --to` | ✅ yes | no | yes (rename back) | Updates `projects.name` and re-resolves links naming the old or new project coordinate. The on-disk dir is keyed by `project_id` (UUID), so the rename never moves a file. Refuses reserved scopes (`_global`, `_profile`, `_profile.<user id>`) in both directions. |
 | `repair-split --project-id --from-project-id` | ✅ yes | no | partly (rename back; the identity stays moved) | Moves an empty project's repository identity onto the project holding the checkout's sessions and archives the empty one (#1993). Refuses when the empty one has sessions, pages or a live run. |
 | `/admin/rename-workspace` | ✅ yes | no | yes (rename back) | Updates `workspaces.name` and re-resolves links naming the old or new workspace name; refreshes `_meta.md` scope manifests and checkpoints the wiki tree. Refuses the `default` workspace. |
 | `/admin/delete-workspace` | ✅ yes | the workspace and every child project, **plus** any observation stamped into a different workspace by one of this workspace's sessions (cascades regardless of the observation's own `workspace_id`), and it nulls (does not delete) the session reference on any handoff in a different workspace that this workspace's sessions authored or accepted | no | Runs `purge_workspace` admission first, deletes SQLite rows in one cascade, removes the UUID-keyed workspace directory and managed-workstream raw segments, reports filesystem partial failures, and dispatches mirror notification after durable work. Logical delete by default; `"compact": true` additionally rebuilds the FTS indexes and `VACUUM`s (see below). `"dry_run": true` previews the same counts, including the cross-workspace ones, without deleting anything (see below). |
@@ -20,7 +20,7 @@ on a homelab box where mistakes are harder to undo.
 | `move-session <id> --to --confirm` | ✅ yes | no | yes (move it back) | Re-stamps one session (or every session touching `--from-project`) into another project: `sessions`, `observations`, its `handoffs`, consolidation jobs and map-reduce checkpoints, auto-improve runs/claims, profile prompt candidates, ingest keys, its `retrieval_history` rows and its `sessions/<id>.md` page (along with its page feedback, query signals, entity links, and resolved page links under `--pages move`), one transaction per session; the page file moves with it (`--pages move`, default) or is retired for regeneration. Without `--confirm` it is a real dry run (rolled back). Refuses with `409` an open session or a pending consolidation job unless `--force`. |
 | `backfill-session-summaries --ended-before-days N [--confirm]` | ✅ yes | writes rule-based `sessions/<id>.md` pages, their session summary pointers and observation watermarks | no (a later consolidation or end replaces the pointer; raw capture stays until the forget sweep) | Preview by default: a bounded, read-only selection. Only `--confirm` writes, one per-session CAS; sessions whose capture, page or eligibility changed after selection are skipped. Root-only in multi-user mode. |
 | `repair-backfill-timestamps --project --confirm` | ✅ yes | no | yes, if the operator kept the audit row or the CLI's before/after report (nothing else) | Corrects `sessions.started_at`/`ended_at` for sessions an older `backfill` imported before it carried the transcript's own event time. The CLI reads the operator's local transcripts read-only and posts candidate `(session_id, started_at, ended_at)` tuples to `POST /admin/repair-session-times`, which validates each one against `(workspace, project)` (a candidate outside that scope is `not_found` and untouched), only rewrites a row whose `started_at` postdates the candidate's own end (`not_flattened` otherwise, so a correctly hook-captured session or a re-run is a no-op), refuses negative/inverted/future-dated times, and never assigns an end time to a session still open. Without `--confirm` the server validates and reports inside a rolled-back transaction, so it is a real dry run; a confirmed run writes one `audit_log` row per request with the before/after times. Touches only the two timestamp columns of rows already in scope; `observations` and pages (including the session's own page frontmatter) are untouched. |
-| `backup --to` | ✅ yes | no | n/a | Streams a gzipped tarball from the server's online `sqlite3 .backup` plus the wiki tree. Safe alongside the live writer. |
+| `backup --to` | ✅ yes | no | n/a | Streams a gzipped tarball of the SQLite snapshot and wiki tree. The database stays writable, but hooks can wait for ledger appends during staging. |
 | [`forget-sweep` raw observation pass](#backfill-session-summaries) | ✅ yes | old observations from sessions with a live summary in this project | only from a prior backup | Off by default. `--dry-run` reports `observations_prunable`. |
 | `forget-sweep` event-ledger pass (`[decay] ledger_retention_months`) | ✅ yes | old hook event ledger *files* (`log-YYYY-MM.md`) from disk, nothing in the database | no ai-memory command restores a ledger (`restore-page` restores pages only); the content stays in the wiki's git history when a checkpoint captured it, recoverable with plain git until the repository is compacted | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `ledgers_prunable` and `ledger_bytes_prunable`. Online through the admin API. Only a file whose name is `log-YYYY-MM.md` **and** whose content opens with a ledger hook entry qualifies; `log.md`, the current month and the previous month are never deleted, whatever the setting. Each removal consults the blocking admission chain (`delete_event_ledger` op); a `reject`-policy webhook keeps the file and the report counts it in `ledgers_undeleted`. |
 | `forget-sweep` token-call tool pass (`[decay] token_call_tool_retention_days`) | ✅ yes | tool reference rows (`token_call_tools`) of old calls in closed sessions; `token_calls` and `session_usage` totals stay intact | no | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `token_call_tools_prunable`. Prunes only closed sessions in the selected workspace/project in bounded `observation_prune_batch` transactions. |
@@ -31,7 +31,7 @@ on a homelab box where mistakes are harder to undo.
 | `restore-page --path (--from REV \| --page-id UUID)` | ✅ yes | overwrites one markdown page version | yes (restore another retained version) | Restores one page from wiki git history or a retained SQLite page version, reindexes it, and writes a post-restore checkpoint. `--page-id` reaches source history preserved by `merge-project`; it does not restore other DB state. |
 | MCP `memory_restore_page` | ✅ yes | no (writes a new current version; the replaced one stays reachable) | yes (restore another checkpoint) | Lists a page's checkpoints, or writes one back through the `memory_write_page` path. Admin only, like `restore-page`. See [below](#mcp-memory_restore_page). |
 | `backup-agents --to` / `restore-agents --from <tarball>` | ✅ yes (client-side; never touches the server or its data dir) | no | yes (`restore-agents --apply` keeps timestamped copies of overwritten files) | Agent-config assets, not wiki/db: MCP configs (redacted unless `--include-secrets`), hook configs, instructions, skills, plugins. `backup-agents` enforces the restore limits before replacing an existing archive. Use `--agents` or `--scope` to split a selection that exceeds them. `restore-agents` is a dry run by default; `--apply` writes to disk and `--force` overwrites existing or differing targets. Non-MCP assets are restored verbatim and may contain secrets, so only `--apply` an archive whose source you trust. |
-| `restore --from <tarball> [--pre-migration-package]` | ❌ **stop the server first** | overwrites the data dir | no (without prior backup) | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). Stages and verifies the archive before swapping it in, so a failed restore leaves `wiki/` and `db/` as they were (`--pre-migration-package` accepts a boot-time full data-dir pre-migration snapshot, extracting `wiki/`, `db/memory.sqlite`, `db/memory.sqlite-wal`, and `config.toml` while skipping non-data entries). Keeps an existing `config.toml` and saves the backup's as `config.toml.from-backup` unless `--with-config` is passed. From the wiki's `.git` it restores only git's data (objects, refs, logs, HEAD, the index) and writes a fresh git config; hooks, the archived config and anything else git would run or follow are left out and listed. The staged snapshot is opened with the **current** binary, so its pending migrations run before the swap: this is not a version rollback, and the boot does not guarantee a backup before migrating — before any upgrade, run `ai-memory backup` with the binary that is live, and to roll back use the older binary's (or image's) `restore`. |
+| `restore --from <tarball> [--pre-migration-package]` | ❌ **stop the server first** | overwrites the data dir | no (without prior backup) | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). Stages and verifies the archive before swapping it in, so a failed restore leaves `wiki/` and `db/` as they were (`--pre-migration-package` accepts a boot-time full data-dir pre-migration snapshot, extracting `wiki/`, `db/memory.sqlite`, `db/memory.sqlite-wal`, and `config.toml` while skipping non-data entries). Keeps an existing `config.toml` and saves the backup's as `config.toml.from-backup` unless `--with-config` is passed. From the wiki's `.git` it restores only git's data (objects, refs, logs, HEAD, the index) and writes a fresh git config; hooks, the archived config and anything else git would run or follow are left out and listed, as is any file named `HEAD` elsewhere in the wiki, so a restored folder cannot act as a repository of its own. The staged snapshot is opened with the **current** binary, so its pending migrations run before the swap: this is not a version rollback, and the boot does not guarantee a backup before migrating — before any upgrade, run `ai-memory backup` with the binary that is live, and to roll back use the older binary's (or image's) `restore`. |
 | `reset --confirm` | ❌ **stop the server first** | yes, all data | no | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). |
 | `reindex` | ❌ **stop the server first** | no wiki wipe; requires a clean DB | only with prior DB backup | Rebuilds pages/links/FTS from `wiki/` using `_meta.md` manifests. Refuses if SQLite already has rows so stale DB-only state cannot survive silently. |
 
@@ -55,6 +55,13 @@ purge must not do is guess between "the checkout I am standing in" and "the
 project I meant" (#1642). An explicitly empty flag is already refused: `--project
 ""` used to pass the "was it named" check and then resolve as if it had not been
 passed, which is how an unset variable in a script reached a real delete.
+
+After a successful `purge-project --confirm`, the CLI removes this client's
+bindings to the purged project ID and their matching checkout links. A later
+`ai-memory run` in that checkout can resolve the project by name again.
+Previews and failed purges leave the registry unchanged. Older servers omit
+`project_id` from the report, so the CLI only clears bindings with those
+servers if you supplied `--project-id`.
 
 State-touching commands route through the HTTP admin API except `reset`,
 `restore`, and `reindex`, which are direct-disk lifecycle operations that
@@ -264,7 +271,7 @@ Every project's data lives under an isolated, UUID-keyed root on disk:
 │       ├── gotchas/
 │       ├── sessions/
 │       ├── _rules/
-│       ├── _meta.md             # project name, path, optional identity keys
+│       ├── _meta.md             # project name, path, optional identity keys (reserved: not a page path)
 │       ├── log-YYYY-MM.md      # rolling event log, one file per month
 │       └── bootstrap.md
 └── <other_workspace_id>/
@@ -413,7 +420,8 @@ What happens:
 1. Look up `(workspace_id, project_id)` by current name. 404 on
    miss.
 2. Validate the new name: non-empty, no `/`, no leading/trailing
-   whitespace. 422 on bad input.
+   whitespace. Neither the current nor the new name may be a reserved
+   scope (`_global`, `_profile`, `_profile.<user id>`). 422 on bad input.
 3. `UPDATE projects SET name = ? WHERE id = ?`. UNIQUE-violation on
    the `(workspace_id, name)` index → 422 with "name taken".
    In the same transaction, re-resolve links that name the old or new project
@@ -431,14 +439,23 @@ session locator. See [managed workstream rename
 behavior](managed-workstreams.md#project-and-directory-renames) before
 physically renaming a checkout that has native sessions.
 After a successful CLI rename, the client also rekeys its local `show` checkout
-link. A direct `/admin/rename-project` request cannot update other machines'
+link and points this client's saved project bindings at the new name. A
+checkout renamed before this release recovers after one `ai-memory run` in it.
+A direct `/admin/rename-project` request cannot update other machines'
 client registries; the next successful managed `run` from a checkout refreshes
 its link.
+
+Reserved scopes (`_global`, `_profile`, `_profile.<user id>`) cannot be
+renamed away or used as a destination (`422`): lookups find them strictly
+by name, and `default/_global` is read-open by construction even when a
+project row carries `access_mode = 'restricted'`. Renaming `_global` away
+would strand global preferences, and renaming a restricted project onto it
+would make its pages readable by everyone (#3017).
 
 Failure modes:
 
 - **`to` name already exists in this workspace** → 422.
-- **`to` invalid (empty, slash, whitespace)** → 422.
+- **`to` invalid (empty, slash, whitespace), or `from` or `to` a reserved `_global` / `_profile*` scope** → 422.
 - **Source `from` not found** → 404.
 - **Manifest refresh/checkpoint failed after commit** → 200 with
   `manifest_warning`; the SQL rename remains committed and startup manifest
@@ -591,8 +608,15 @@ does not resolve fails the command before anything is sent, and
 `AI_MEMORY_SERVER_URL` still picks the server for one command.
 
 The writer verifies both latest-page sets under the transaction. It refuses if
-the source has an open session or an unexpired active managed-run lease. A
-same-path collision produces a new version whose body is the target body, a
+the source has an open session or an unexpired active managed-run lease.
+Reserved scopes (`_global`, `_profile`, `_profile.<user id>`) are refused as
+either source or target with `422` (dry run and `--confirm`, by name or by
+project id), so a merge cannot expose a `restricted` project or promote project
+grants onto a read-open shared scope, move a private profile into an ordinary
+project reachable by workspace grants, or strand shared preferences or profile
+entries.
+
+A same-path collision produces a new version whose body is the target body, a
 `<!-- ai-memory:merged-from workspace/source -->` marker, and the source body.
 The target frontmatter wins; `expires_at`/`stale_after` survive only when both
 sides were expiring. Its trust class (#2164) is the less trusted of the two
@@ -635,6 +659,17 @@ ai-memory move-project --from-workspace default --project my-project \
 
 Moves a project into a **different** workspace. Unlike `rename-project`
 (a same-workspace column update), this crosses the workspace boundary.
+
+The `_global` preferences scope and private profiles (`_profile.<user id>`)
+cannot be moved across workspaces: `POST /admin/move-project` refuses both
+(by name or `project_id`) with `422`, and
+`ai_memory_store::ops::move_project_workspace` refuses both with
+`StoreError::InvalidProjectName`. `POST /admin/merge-workspace` checks every
+source project first and refuses with `422` before moving anything when the
+source workspace holds either; it also refuses `from` when it is `default`
+(#3074), while merging another workspace into `default` remains allowed. A
+workspace `_profile` remains movable with its workspace.
+
 The destination decides which of two strategies runs, reported as
 `moved_via` in the response:
 
@@ -677,10 +712,17 @@ a low-level re-stamp:
    same-project edges and workspace-qualified edges that name another project
    are unaffected.
 
-After a successful CLI true move, or a completed copy-purge move, the client
-rekeys its local `show` checkout link. Existing destination links win during a
-merge. Direct admin API callers leave client-local registries untouched; a
-later successful managed `run` repairs the relevant link.
+After a true move or a completed copy-purge, the CLI updates its local
+`show` checkout link. A true move also returns `moved_scope` with the
+destination workspace and the preserved project ID. The CLI moves its
+saved checkout bindings for that ID along with the link. For example, if
+you renamed the project but kept the directory name, `run` still finds
+the renamed project after you update the workspace in `.ai-memory.toml`.
+An existing destination link or checkout choice takes precedence.
+
+Direct admin API calls leave client registries untouched. Older servers
+omit `moved_scope`, so only the link moves. Use `run --project-id <id>`
+in the destination workspace to restore a missing binding.
 
 Ordering is **rename-FIRST, SQL-commit-LAST**, so the **DB is never ahead of
 disk**: a rename failure touches nothing; a crash between the two steps leaves
@@ -1060,6 +1102,22 @@ in the selected workspace and project, in bounded batches using
 reports matching tool references in `token_call_tools_prunable` without deleting
 anything.
 
+### Expired inbox mail (`forget-sweep`)
+
+An inbox message sent with `expires_at` (#2857) stops being delivered at that
+instant. The forget sweep of the recipient project then deletes it while it is
+still pending, and reports how many in `expired_messages`; a dry run counts them
+without deleting. Claimed, cancelled and held messages are not touched: claimed
+and cancelled mail stays until `ai-memory message purge` removes it. This pass
+is always on, and changes nothing for mail sent without an expiry.
+
+Broadcast mail (#2855) stays pending after sessions claim it, so the sweep
+deletes it once it has expired however many sessions popped it, and its
+per-session receipts (`agent_message_receipts`) go with it. A receipt also
+leaves with its session (`purge-session`) and with its message under
+`message purge` and `purge-project`; `merge-project` carries receipts along
+with their messages.
+
 ### `backfill-session-summaries`
 
 Sessions that ended before `sessions/<id>.md` pages were written automatically can keep raw capture that `[decay] observation_retention_days` never prunes: they have neither a `summary_page_id` nor a watermark. This command writes the same rule-based page the idle auto-end writes, then stamps both fields in one compare-and-set per session. No LLM call, consolidation job or handoff is created.
@@ -1130,6 +1188,10 @@ candidate `(session_id, started_at, ended_at)` list to
 `POST /admin/repair-session-times`, chunked at up to 2,000 candidates per
 request (one transaction each) when the local batch is larger. The server is
 the only part that validates and writes.
+
+The CLI reads up to 16 pages of at most 4,096 events per transcript. If
+the reader cannot reach the end within that limit, the CLI skips the session
+so a partial time range cannot overwrite the stored dates.
 
 **Request.** `POST /admin/repair-session-times` takes `{"workspace",
 "project", "sessions": [{"session_id", "started_at_us", "ended_at_us"?}, ...],
@@ -1395,8 +1457,10 @@ What happens on the server:
    A blocking worker then holds the git adapter lock to pause ledger appends
    and checkpoints, takes a SQLite online-backup snapshot, and stages it with
    the wiki tree (including git history) in a private uncompressed tar file.
-   Page mutations stay paused until staging finishes; DB-only capture can
-   continue through the writer actor.
+   The copy reads one SQLite snapshot, so commits by the live writer do
+   not restart it. Later commits stay out of the backup. The WAL can grow
+   until the database copy finishes and releases its read transaction.
+   Page mutations stay paused until staging finishes.
 2. The locks are released before compression. The server gzips the staged tar
    off the async runtime. `<data_dir>/config.toml` is included when present.
 3. Response body IS the gzipped tarball
@@ -1408,7 +1472,13 @@ and git commands during a backup: they do not participate in those locks.
 Config edits and hook ledger appends are not atomic transactions with DB
 capture; the backup does not turn them into one. Staging needs temporary disk
 space for the database and an uncompressed archive, plus the compressed output.
-A cancelled request keeps the locks until its staging worker really finishes.
+Allow time for staging when scheduling a large backup. There is no fixed
+time limit: the copy takes as long as the database's size needs. Hook
+processing can wait on the ledger lock, and events may accumulate in the
+client spool. Prefer a quiet period for large stores. When the request goes
+away (the client is stopped or disconnects), the worker stops at its next
+check, between SQLite copy steps or before it stages the wiki tree, and
+releases the locks. A wiki tree already being staged finishes first.
 
 The CLI replaces `--to` after receiving the full response and checking its gzip
 signature. An interrupted download or a body without that signature keeps the
@@ -1657,6 +1727,79 @@ with the scope's first page, so a project that first appears while the server is
 running is rebuildable from that moment on, with no restart required. The startup
 backfill still runs on every boot and repairs manifests for scopes already in
 SQLite, including scopes created by older releases.
+
+#### Staged rebuild: a failed reindex is safe to retry (#2658)
+
+`reindex` writes workspace and project rows before it reads the pages, so a
+single page that fails to parse used to leave those rows committed in the live
+database. The clean-store guard then refused the retry (`refusing to reindex
+into a non-empty SQLite store (workspaces=1, projects=1)`) even after the
+operator fixed the offending file, and the only recovery was a second, clean
+data directory.
+
+The rebuild is now **staged**: it builds into a throwaway database in a
+`.reindex-staging-<pid>` directory beside `db/` (same filesystem), reading the
+markdown from the real `wiki/`, and the finished database is published into
+`db/` with a single rename only after the whole rebuild succeeds. This is the
+"publish the SQLite output only on success" option from the issue, and it
+follows the atomic-write invariant the rest of the wiki already uses.
+
+Two properties make this correct and the simplest safe choice. First, the
+clean-store guard runs first and requires **every** table empty, not just
+pages, so a rebuild only ever starts from an empty store and nothing it writes
+is irreplaceable. Second, because the live `db/` is never written until the
+staged rebuild is complete, a failed run leaves it exactly as the guard found
+it — empty — so a corrected retry starts clean with no manual cleanup. A failed
+run also removes its staging directory; a staging directory left by a hard kill
+is inert clutter that the next run clears, never a block on retry. The
+alternative the issue raised — keeping a named failed-rebuild artifact and an
+explicit discard flag — would add operator surface and a new disk state for no
+gain over a rebuild that simply never dirties the live store.
+
+### Link index repair at startup
+
+The link index stores the links each page's Markdown yields, and a write
+whose content matches the latest version is not re-indexed. So when the link
+scanner changes what it records, pages nobody edits would keep the rows the
+old scanner wrote. Before #3041 the scanner read wikilinks inside indented code
+blocks, fences inside blockquotes and inline code spans that cross a line break
+as links, and those rows showed up as extra backlinks and graph edges.
+Before #3070 it kept character references in a Markdown link destination
+verbatim, so `[R&D](notes/r&amp;d.md)` pointed at `notes/r&amp;d.md` while the
+web page opened `notes/r&d.md`. Before #3204 it skipped a labelled wikilink in
+a table cell, where the separator is escaped (`[[decisions/wal\|WAL mode]]`).
+Version 4 also recovers links with escaped punctuation in a Markdown
+destination, such as `[plan](notes/plan\(draft\).md)`, which the web UI
+already opened as `notes/plan(draft).md`. Version 5 recovers links whose
+label or destination wraps onto another line and links that use a Markdown
+reference definition. A definition alone does not create a backlink.
+
+`serve` repairs this once per scanner version, in the background, right after
+startup. It walks the latest version of every page in every workspace and
+project, `_global` and profile scopes included, re-derives the page's links
+from the body and frontmatter stored in SQLite, and replaces that page's link
+rows only when they differ. Each batch of pages is one writer transaction, so
+live writes interleave with it. Page rows, versions, supersession chains,
+files and wiki git history are not touched. The log records the outcome:
+`link index repair completed` with the pages scanned and changed and the rows
+removed and added.
+
+The scanner version is recorded in the `backfill_watermarks` table
+(`link_index_scanner_version`) only after a pass reaches the last page with no
+page failing. A pass cut short by a shutdown or a crash records nothing, and
+neither does one that skipped a page it could not read (logged as a warning
+naming the page). The next start then scans again from the beginning; pages
+already repaired cost a read and no write. A store with no pages records the
+version without work, and once it is recorded later starts skip the scan.
+Measured on a synthetic store: 5,000 pages took 0.3 s with every page changed
+and 0.06 s with none, 50,000 pages took 3 s and 0.6 s, and a write queued
+behind a batch waited at most 12 ms.
+
+To repair one page by hand, reindex it: save its file (the watcher picks it
+up) or let the reconcile pass read it. A reindex whose file matches the latest
+version writes no new version but still refreshes that page's link rows.
+`ai-memory reindex` rebuilds every link row, since it only runs into a clean
+database.
 
 ### Map-reduce consolidation (opt-in)
 

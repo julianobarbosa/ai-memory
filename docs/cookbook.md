@@ -456,10 +456,11 @@ attribution, not a role, and it is empty on anonymous and single-operator
 servers, so treat an empty value as not root. The server itself does not check
 who answers. `/web` shows the mailbox and leaves every message pending.
 
-The list is oldest-first, 50 rows by default and 200 at most, so keep the
-inbox you poll from drained. A companion can wake on the `message_send`
-observer webhook, then list; the webhook carries scope and actor, and the
-orchestrator still polls.
+The list is oldest first, 50 rows per page by default and 200 at most.
+If a full page has no match, pass its last `id` as `after_id` to
+`memory_message_list` and keep looking on the next page. A companion can
+wake on the `message_send` observer webhook, then list. The webhook carries
+scope and actor, and the orchestrator still polls.
 
 Full layout and limits:
 [`agent-messaging.md`](agent-messaging.md#operator-decisions-by-subject-and-body).
@@ -572,6 +573,10 @@ ai-memory run --yolo claude
   flags on purpose: they would collide with the harness's own flags (Claude
   Code has a `--worktree`). The credential mounts need ai-jail 2.5.0; toggles
   your installed ai-jail lacks are hidden, and naming one is an error.
+  `--jail=protect-git-metadata` (ai-jail 3.8.0) stops the agent writing
+  `.git/hooks`, `.git/config` and `.gitmodules` while it can still commit.
+  It only goes on: `no-protect-git-metadata` is refused, so ai-memory never
+  turns off a protection your own ai-jail config enables.
 - **Connecting back to ai-memory.** The jailed process automatically receives
   the resolved server URL and URL base path, including a remote server from
   `config.toml`. A root bearer read from `config.toml` or
@@ -681,23 +686,18 @@ which has three consequences on a solo server:
 
   ```bash
   ai-memory() {
-      local want_jail=0 no_jail=0 has_no_autowire=0 arg
+      local want_jail=0 no_jail=0 arg
       if [ "${1:-}" = "run" ] && [ -z "${AI_MEMORY_AUTH_TOKEN:-}" ] && [ -r "$HOME/.config/ai-memory/jail.token" ]; then
           for arg in "${@:2}"; do
               case "$arg" in
                   --) break ;;
                   --no-jail) no_jail=1 ;;
-                  --no-autowire) has_no_autowire=1 ;;
                   --jail|--jail=*|--yolo) want_jail=1 ;;
               esac
           done
       fi
       if [ "$want_jail" -eq 1 ] && [ "$no_jail" -eq 0 ]; then
-          if [ "$has_no_autowire" -eq 1 ]; then
-              AI_MEMORY_AUTH_TOKEN="$(<"$HOME/.config/ai-memory/jail.token")" command ai-memory "$@"
-          else
-              AI_MEMORY_AUTH_TOKEN="$(<"$HOME/.config/ai-memory/jail.token")" command ai-memory run --no-autowire "${@:2}"
-          fi
+          AI_MEMORY_AUTH_TOKEN="$(<"$HOME/.config/ai-memory/jail.token")" command ai-memory "$@"
       else
           command ai-memory "$@"
       fi
@@ -705,15 +705,15 @@ which has three consequences on a solo server:
   ```
 
   Launches with `--jail` or `--yolo` (without `--no-jail`) receive only the
-  `aim_` key and `--no-autowire`, while admin commands and plain runs keep
-  using `bearer_token_file`. Passing `--no-autowire` stops the re-exec inside
-  `ai-jail`'s private home (where `<data_dir>/autowire-state` is hidden) from
-  re-running MCP auto-wiring on every jailed launch. Auto-wiring persists the
-  `bearer_token_file` token rather than the injected key, but with
-  `AI_MEMORY_SERVER_URL` also exported it keeps the env pair and would write
-  the inline `aim_` key over static HTTP MCP entries. Wire each harness once
-  outside `--jail` (or with `ai-memory install-mcp --client <harness> --apply`)
-  so unjailed runs keep root access and jailed runs use `AI_MEMORY_AUTH_TOKEN`.
+  `aim_` key, while admin commands and plain runs keep using
+  `bearer_token_file`. The re-exec inside `ai-jail`'s private home runs with
+  `AI_MEMORY_RUN_AUTOWIRE=false`, so it never rewrites host harness configs
+  mounted via `--agent-state`, and auto-wiring preserves existing `mcp-bridge`
+  entries instead of downgrading them to static HTTP entries with an inline
+  token. When a kept bridge points at another server than the configured
+  `server_url`, the launch prints its URL and the file to edit. Wire each harness once outside `--jail` (or with
+  `ai-memory install-mcp --client <harness> --apply`) so unjailed runs use
+  `bearer_token_file` and jailed runs use `AI_MEMORY_AUTH_TOKEN`.
 
 See [`design-yolo-safety-ai-jail.md`](design-yolo-safety-ai-jail.md) for the
 full contract.
@@ -824,6 +824,7 @@ ai-memory workstreams                # list this checkout's managed workstreams
 ai-memory status                     # counts, paths, health
 ai-memory recover                    # replay outage spool/transcripts safely
 ai-memory list-projects              # every workspace/project the server knows about
+ai-memory list-projects --workspace team  # one workspace. A blank name is an error
 ai-memory project init               # pin this checkout's scope in a .ai-memory.toml
 ai-memory doctor                     # is every harness that ran here captured?
 ai-memory backfill                   # import prior local history into an empty store
@@ -847,9 +848,10 @@ contract.
 
 ## When it isn't doing what you expect
 
-- **Server/homelab down**: `ai-memory run` does not need the server to start a
-  harness. When the server is unreachable it prints one loud warning and
-  launches anyway. Hooks keep capturing to the local spool (drained
+- **Server/homelab down**: When the server is unreachable, a name-based
+  `ai-memory run` can warn and start the harness offline. A launch using an
+  explicit project ID or a cached checkout binding requires the server.
+  Hooks keep capturing to the local spool (drained
   automatically when the server returns), an existing MCP registration
   degrades to no-recall for the session, and the child's exit code is
   returned. What you lose for that run is the workstream lease/context,
@@ -870,8 +872,8 @@ contract.
   new entries instead of evicting old work, and dropped spool events make the
   command fail while retaining every journal entry for a later clean pass.
   Re-running is safe. See [Degraded offline
-  launches](managed-workstreams.md#degraded-offline-launches). To fail instead
-  of degrading, pass `--require-server` (or set `run.require_server = true` /
+  launches](managed-workstreams.md#degraded-offline-launches). To require the
+  server for a name-based launch, pass `--require-server` (or set `run.require_server = true` /
   `AI_MEMORY_RUN_REQUIRE_SERVER=true`). For a planned outage, consider
   `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS=0` so spooled events are never dropped
   for retry-attempt count.

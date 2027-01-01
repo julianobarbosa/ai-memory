@@ -218,6 +218,19 @@ async function main() {
   const changeScope = (field, workspace, project) => cdp.evaluate(`(()=>{const s=document.getElementById(${literal(field)});s.selectedIndex=Array.from(s.options).findIndex(o=>o.dataset.workspace===${literal(workspace)}&&o.dataset.project===${literal(project)});if(s.selectedIndex<0)throw Error('Scope missing');s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   const recipients = () => cdp.evaluate(`Array.from(document.getElementById('message-to').options).filter(o=>o.dataset.agent).map(o=>[o.dataset.workspace,o.dataset.project,o.dataset.agent])`);
   const chooseAgent = agent => cdp.evaluate(`(()=>{const s=document.getElementById('message-to');s.value=Array.from(s.options).find(o=>o.dataset.agent===${literal(agent)}).value;})()`);
+  // Assigning .value bypasses native maxlength. Insert real input to catch
+  // UTF-16 clipping of a valid final character after a non-BMP character.
+  const enterMessageText = async (id, text) => {
+    const field = `document.getElementById(${literal(id)})`;
+    await cdp.evaluate(`${field}.focus();${field}.select()`);
+    await cdp.send('Input.insertText', {text});
+    assert.equal(await cdp.evaluate(`${field}.value.endsWith('!')`), true, id + ' lost the last character');
+    await cdp.send('Input.insertText', {text: '?'});
+    assert.equal(await cdp.evaluate(`${field}.checkValidity()`), false, id + ' must reject excess input');
+    await cdp.evaluate(`${field}.select()`);
+    await cdp.send('Input.insertText', {text});
+    assert.equal(await cdp.evaluate(`${field}.checkValidity()`), true);
+  };
   const cases = {
     async notifications() {
       await cdp.goto(base+'/web/docs','.docs-search');
@@ -273,6 +286,12 @@ async function main() {
       await cdp.goto(project + '#token-usage', '#token-usage', project + '?tab=tokens');await selected('tokens');
       await cdp.send('Accessibility.enable');const tree = await cdp.send('Accessibility.getFullAXTree');
       assert.equal(tree.nodes.filter(n => !n.ignored && n.role?.value === 'tabpanel').length, 1);
+      await cdp.goto(project+'?tab=sessions&state=open&sort=events#project-panel-sessions','#session-token-table');
+      await tab('agents');await cdp.reload();await selected('agents');
+      const url=new URL(await cdp.evaluate('location.href'));
+      assert.equal(url.searchParams.get('state'),'open');
+      assert.equal(url.searchParams.get('sort'),'events');
+      assert.equal(url.hash,'');
     },
     async recipients() {
       await cdp.goto(base + '/web/inbox?workspace=team&project=app&agent=codex', '#message-to');
@@ -298,6 +317,9 @@ async function main() {
       assert.equal(await cdp.evaluate('document.getElementById("message-access-token").value'), '');
       assert.equal(await cdp.evaluate('JSON.stringify({local:Object.entries(localStorage),session:Object.entries(sessionStorage)})'), storage);
       assert.equal(await cdp.evaluate('document.getElementById("message-body").value'), 'Synthetic request');
+      const body = '📬' + 'a'.repeat(7998) + '!';
+      await enterMessageText('message-body', body);
+      assert.equal(await cdp.evaluate('document.getElementById("message-count").textContent'), '8000 / 8,000');
       cdp.delayMessages = true;
       await cdp.evaluate(`document.getElementById('message-access-token').value=${literal(token)};document.getElementById('message-subject').value='Review <script>window.fixtureXss=true</script>';document.querySelector('#message-composer button[type=submit]').click()`);
       await until(() => !!cdp.pausedMessage, 'Message request was not issued');
@@ -319,7 +341,7 @@ async function main() {
         const result = spawnSync(binary, ['message','pop','--workspace','other','--project','app','--agent',agent,'--id',messageId,'--json'], {env: {...env, AI_MEMORY_SERVER_URL: base, AI_MEMORY_DATA_DIR: path.join(artifacts, 'client')}, encoding: 'utf8', timeout: 15000});
         assert.equal(result.status, 0, 'Native message pop failed');return JSON.parse(result.stdout).message;
       };
-      assert.equal(pop('codex'), null);assert.equal(pop('gemini-cli').id, messageId);assert.equal(pop('gemini-cli'), null);
+      assert.equal(pop('codex'), null);const delivered = pop('gemini-cli');assert.equal(delivered.id, messageId);assert.equal(delivered.body, body);assert.equal(pop('gemini-cli'), null);
     },
     async 'message-editing'() {
       const inbox = base + '/web/inbox?workspace=team&project=app';
@@ -347,11 +369,13 @@ async function main() {
         assert.equal(await cdp.evaluate(`document.getElementById(${literal('edit-body-' + savedId)}).value`), 'Original request.');
         assert.equal(pop(savedId), null, 'Opening the editor must hold the real queued message, even for a claim by id');
         const editedBody = 'Updated <b>literal text</b> for the agent.';
-        await fill(savedId, 'Updated subject', editedBody);
+        const subject = '📬' + 'a'.repeat(198) + '!';
+        await fill(savedId, '', editedBody);
+        await enterMessageText('edit-subject-' + savedId, subject);
         await cdp.evaluate(`document.querySelector(${literal(row(savedId) + ' .mail-editor button[type=submit]')}).click()`);
         await requeued(savedId);
         assert(await cdp.evaluate(`document.querySelector(${literal(row(savedId) + ' .message-body')}).textContent===${literal(editedBody)}&&!document.querySelector(${literal(row(savedId) + ' .message-body b')})`), 'Saved text must render escaped');
-        const saved = pop(savedId);assert.equal(saved.id, savedId);assert.equal(saved.subject, 'Updated subject');assert.equal(saved.body, editedBody);assert.equal(pop(savedId), null);
+        const saved = pop(savedId);assert.equal(saved.id, savedId);assert.equal(saved.subject, subject);assert.equal(saved.body, editedBody);assert.equal(pop(savedId), null);
 
         const discardId = await queue('Keep this subject', 'Keep this request.');
         await cdp.goto(inbox, row(discardId));await open(discardId, 'begin');
@@ -442,7 +466,7 @@ async function main() {
       await until(async()=> (await (await request('/web/w/history/app')).text()).includes('Captured calls</span><strong>56</strong>'),'History fixture did not settle');
       await publish([{call_id:'tiny-newest',input_tokens:1,output_tokens:1,model:'unique-tiny-model'}]);
       await until(async()=> (await (await request('/web/w/history/app')).text()).includes('Captured calls</span><strong>57</strong>'),'Small response did not settle');
-      await cdp.goto(href+'?tab=tokens','#token-usage');await selected('tokens');
+      await cdp.goto(href+'?tab=tokens&state=open&sort=events','#token-usage');await selected('tokens');
       assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),50);
       assert(!await cdp.evaluate('document.querySelector(".usage-results").textContent.includes("tiny-newest")'));
       await cdp.evaluate(`document.getElementById('call-sort').value='recent';document.getElementById('call-sort').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -450,23 +474,54 @@ async function main() {
       await cdp.evaluate(`document.getElementById('call-filter').value='unique-tiny-model';document.getElementById('call-filter').dispatchEvent(new Event('input',{bubbles:true}))`);
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===1&&document.querySelector("[data-call-row]")?.textContent.includes("tiny-newest")'),'Search did not cover calls outside the largest fifty');
       assert.equal(await cdp.evaluate('Number(document.querySelector(".usage-metrics strong").textContent)'),57);
+      await tab('sessions');await tab('tokens');
+      await cdp.reload();await selected('tokens');
+      assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),1,'Switching tabs cleared the response filter');
+      assert.equal(await cdp.evaluate('document.getElementById("call-filter").value'),'unique-tiny-model');
       await cdp.evaluate(`document.getElementById('call-filter').value='';document.querySelector('#call-query').requestSubmit()`);
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===50&&!!document.querySelector("[data-call-page]")'),'Clearing search did not restore the page');
       await cdp.evaluate('document.querySelector("[data-call-page]").click()');
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===7&&new URL(location.href).searchParams.get("calls_offset")==="50"'),'Response pagination lost results');
+      assert.equal(await cdp.evaluate('new URL(location.href).searchParams.get("state")'),'open','Paging responses cleared the open-session filter');
+      assert.equal(await cdp.evaluate('new URL(location.href).searchParams.get("sort")'),'events','Paging responses reset the session order');
+      await tab('agents');await tab('tokens');
       await cdp.reload();assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),7);
       assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'recent');
-      await cdp.goto(href+'/s/'+sid+'?calls_q=unique-tiny-model','#token-usage');
+      await cdp.goto(href+'/s/'+sid+'?limit=1&calls_q=unique-tiny-model','#token-usage');
       assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),1);
       assert(await cdp.evaluate('document.querySelector("[data-call-row]").textContent.includes("tiny-newest")'));
+      await cdp.evaluate(`document.getElementById('call-filter').value='bulk-model';document.getElementById('call-query').requestSubmit()`);
+      await until(()=>cdp.evaluate('!!document.querySelector("[data-call-page]")'),'Session search did not return response pages');
+      await cdp.evaluate('document.querySelector("[data-call-page]").click()');
+      await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===6'),'Second filtered response page did not load');
+      await cdp.evaluate('document.querySelector("#scrubber [rel=next]").click()');
+      await until(()=>cdp.evaluate('document.readyState==="complete"&&!!document.getElementById("obs-2")'),'Timeline did not advance');
+      assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),6,'Paging observations reset the live response search or page');
     },
     async 'contextual-investigation'() {
       const sid=crypto.randomUUID(),href=base+'/web/w/investigation/app';
       const hook='/hook?'+new URLSearchParams({workspace:'investigation',project:'app',agent:'codex',event:'post-tool-use'});
       await request('/hook?'+new URLSearchParams({workspace:'investigation',project:'app',agent:'codex',event:'session-start'}),{session_id:sid});
       const rows=Array.from({length:57},(_,n)=>({call_id:'context-'+n,model:n===56?'rare-model':'bulk-model',input_tokens:20,output_tokens:2,cache_read_tokens:0,cache_write_tokens:0,context:{turn_id:'native-turn',response_id:'native-'+n,recorded_at:'2026-10-01T12:00:00Z',tools:[{id:'exec-1',name:'exec_command',relation:'turn',is_error:true}]}}));
+      rows[0].context.recorded_at='2026-10-01T12:00:00.123456Z';
+      rows[1].context.recorded_at='2026-10-01T12:00:00.123457Z';
       await request(hook,{session_id:sid,tool_name:'Bash',tool_input:{command:'echo synthetic'},tool_response:'synthetic',_ai_memory_usage_calls:rows});
       await until(async()=> (await (await request('/web/w/investigation/app')).text()).includes('Captured calls</span><strong>57</strong>'),'Context fixture never reached storage');
+      for(const [from,untilTime,count] of [
+        [rows[0].context.recorded_at,rows[1].context.recorded_at,1],
+        ['2026-10-01T12:00:00.123455999Z','2026-10-01T12:00:00.123456001Z',1],
+        ['2026-10-01T12:00:00.123Z','2026-10-01T12:00:00.124Z',2],
+      ]) {
+        await cdp.goto(href+'?tab=tokens&calls_from='+from+'&calls_until='+untilTime,'#token-usage');
+        assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),count);
+        await cdp.evaluate(`document.getElementById('call-sort').value='recent';document.getElementById('call-sort').dispatchEvent(new Event('change',{bubbles:true}))`);
+        await until(()=>cdp.evaluate('new URL(location.href).searchParams.get("calls_sort")==="recent"&&!document.querySelector("#call-query").hasAttribute("aria-busy")'),'Sorting the filtered responses did not finish');
+        assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),count,'Changing the sort order lost the fractional UTC window');
+        assert.equal(await cdp.evaluate('document.getElementById("token-refresh-status").textContent'),'');
+        const sorted=new URL(await cdp.evaluate('location.href')).searchParams;
+        assert.equal(sorted.get('calls_from'),from);
+        assert.equal(sorted.get('calls_until'),untilTime);
+      }
       await cdp.goto(href+'?tab=tokens','#token-usage');
       await cdp.evaluate(`document.querySelector('[name=calls_model]').value='rare-model';document.querySelector('[name=calls_agent]').value='codex';document.querySelector('[name=calls_session]').value=${literal(sid)};document.querySelector('[name=calls_from]').value='2026-10-01T12:00:00';document.querySelector('[name=calls_until]').value='2026-10-01T12:00:01';document.querySelector('[name=calls_tool]').value='exec_command';document.getElementById('call-query').requestSubmit()`);
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===1&&!document.querySelector("#call-query").hasAttribute("aria-busy")'),'Server investigation filters did not isolate the response outside the first fifty');
@@ -582,7 +637,8 @@ async function main() {
       await cdp.evaluate('document.getElementById("compose-shortcut").click()');
       assert.equal(new URL(await cdp.evaluate('location.href')).searchParams.get('workspace'), 'other');
       await cdp.evaluate(`document.querySelector('[data-mailbox-workspace="team"][data-mailbox-project="app"]').click()`);
-      await until(() => cdp.evaluate(`document.querySelector('.page-heading strong')?.textContent==='team / app'&&document.querySelectorAll('.mail-row[data-state=pending]').length===1`), 'Queue link must open the named project');
+      // The server renders the rows before the stylesheet sets the links' height.
+      await until(() => cdp.evaluate(`document.readyState==='complete'&&document.querySelector('.page-heading strong')?.textContent==='team / app'&&document.querySelectorAll('.mail-row[data-state=pending]').length===1`), 'Queue link must open the named project');
       for (const width of [320,390,768]) {
         await cdp.send('Emulation.setDeviceMetricsOverride', {width,height:960,deviceScaleFactor:1,mobile:width<640});
         assert(await cdp.evaluate(`document.documentElement.scrollWidth<=innerWidth&&Array.from(document.querySelectorAll('.mailbox-link')).every(a=>{const r=a.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.height>=44;})`), 'Mailbox links overflow or are too small');
@@ -594,6 +650,16 @@ async function main() {
       await cdp.reload();
       assert(await cdp.evaluate(`document.querySelector('.mail-overview').textContent.includes('2 queued')&&document.querySelector('[data-mailbox-workspace="other"]').textContent.includes('1 queued')`), 'Collected messages must leave the queued counts');
     },
+    async 'page-markdown'() {
+      const body = '\n# Page Markdown\r\n\r\n## Details\n\n*Notes* & examples, including literal &#13;.\r\n';
+      await request('/admin/write-page', {workspace: 'team', project: 'app', path: 'notes/share.md', body});
+      await cdp.goto(project + '/p/notes/share.md', '[data-download-markdown]');
+      await cdp.send('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: artifacts});
+      await cdp.evaluate('document.querySelector("[data-download-markdown]").click()');
+      const file = path.join(artifacts, 'share.md');
+      await until(() => fs.existsSync(file), 'Markdown download did not finish');
+      assert.equal(fs.readFileSync(file, 'utf8'), body, 'The download must contain the original Markdown');
+    },
     async 'fragment-navigation'() {
       for (const mount of [{origin:base,prefix:'',slug:'/web'},{prefix:'/proxy',slug:'/notes'},{prefix:'',slug:'/'}]) {
         if (!mount.origin) {
@@ -603,7 +669,7 @@ async function main() {
           const child=launch(binary,['--data-dir',path.join(artifacts,'fragment-server-'+port),'serve','--transport','http','--bind',`127.0.0.1:${port}`,'--enable-web','--no-watcher','--base-path',mount.prefix,'--web-slug',mount.slug,'--workspace','team','--project','app'],env,'fragment-server-'+port+'.log');
           await until(async()=>{assert(child.exitCode===null,'Fragment fixture server exited');try{return(await fetch(mount.origin+mount.prefix+'/healthz')).ok;}catch{return false;}},'Fragment fixture server failed to start');
         }
-        const body='# Fragment fixture\n\n## Start\n\n[section link](#section) [other page](concepts/other.md#section) [external](https://example.invalid/#section)\n\nFootnote[^note].\n\n## Section\n\nSection content.\n\n[^note]: Footnote text. [return](#start)\n';
+        const body='# Fragment fixture\n\n## Start\n\n[section link](#section) [other page](concepts/other.md#section) [external](https://example.invalid/#section)\n\nFootnote[^note] and another[^section].\n\n## Section\n\nSection content.\n\n[^note]: Footnote text. [return](#start)\n\n[^section]: Second definition.\n';
         const response=await fetch(mount.origin+mount.prefix+'/admin/write-page',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json','X-Ai-Memory-UI':'1'},body:JSON.stringify({workspace:'team',project:'app',path:'concepts/anchors.md',title:'Fragment fixture',body})});
         assert(response.ok,'Fragment fixture page write failed');
         await cdp.send('Network.setCookie',{name:'ai_memory_auth',value:token,url:mount.origin,httpOnly:true,sameSite:'Strict'});
@@ -618,9 +684,11 @@ async function main() {
         assert.equal(await cdp.evaluate('document.querySelector(".footnote-reference a").href'),current+'#note','A footnote reference must stay on its page');
         assert.equal(await cdp.evaluate('document.getElementById("skip-link").href'),current+'#main-content');
         await cdp.evaluate(`window.fragmentNavigationMarker=true;Array.from(document.querySelectorAll('article a')).find(a=>a.textContent==='section link').click()`);
-        await until(()=>cdp.evaluate(`location.href===${literal(current+'#section')}&&document.querySelector(':target')?.id==='section'`),'Body anchor did not navigate to the section');
+        await until(()=>cdp.evaluate(`location.href===${literal(current+'#section')}&&document.querySelector('h2#section:target')!==null`),'Body anchor did not navigate to the section');
         await cdp.evaluate('document.querySelector(".footnote-reference a").click()');
-        await until(()=>cdp.evaluate(`location.href===${literal(current+'#note')}&&document.querySelector(':target')?.id==='note'`),'Footnote reference did not navigate to its definition');
+        await until(()=>cdp.evaluate(`location.href===${literal(current+'#note')}&&document.querySelector('.footnote-definition#note:target')!==null`),'Footnote reference did not navigate to its definition');
+        await cdp.evaluate('document.querySelectorAll(".footnote-reference a")[1].click()');
+        await until(()=>cdp.evaluate(`document.querySelector('.footnote-definition:target')?.textContent.includes('Second definition.')`),'A footnote sharing a heading ID must reach its definition');
         await cdp.evaluate(`Array.from(document.querySelectorAll('article a')).find(a=>a.textContent==='return').click()`);
         await until(()=>cdp.evaluate(`location.href===${literal(current+'#start')}&&document.querySelector(':target')?.id==='start'`),'Footnote backlink did not navigate back');
         await cdp.evaluate('document.getElementById("skip-link").click()');

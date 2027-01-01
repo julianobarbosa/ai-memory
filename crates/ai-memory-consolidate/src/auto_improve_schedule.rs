@@ -539,14 +539,16 @@ async fn run_scheduled_auto_improve(
     ctx: &ScheduledAutoImproveContext<'_>,
     session_id: SessionId,
 ) -> Result<ScheduledAutoImproveOutcome> {
-    let cfg = ctx.settings.review.clone();
+    let mut cfg = ctx.settings.review.clone();
+    // Match stage_and_apply, which scrubs with ctx.wiki.sanitizer().
+    cfg.sanitizer = ctx.wiki.sanitizer().clone();
     let report = run_auto_improve_review(
         ctx.reader,
         &**ctx.llm,
         ctx.workspace_id,
         ctx.project_id,
         session_id,
-        cfg.clone(),
+        cfg,
     )
     .await?;
     stage_and_apply(ctx, Some(session_id), &report, "scheduler").await
@@ -558,7 +560,9 @@ async fn run_scheduled_experience(
     ctx: &ScheduledAutoImproveContext<'_>,
     experience: &crate::ExperienceConfig,
 ) -> Result<Option<ScheduledAutoImproveOutcome>> {
-    let cfg = ctx.settings.review.clone();
+    let mut cfg = ctx.settings.review.clone();
+    // Match stage_and_apply, which scrubs with ctx.wiki.sanitizer().
+    cfg.sanitizer = ctx.wiki.sanitizer().clone();
     let report = crate::run_experience_review(
         ctx.reader,
         &**ctx.llm,
@@ -597,6 +601,7 @@ async fn stage_and_apply(
         .writer
         .stage_auto_improve_run_for_owner(
             StageAutoImproveRun {
+                sanitizer: ctx.wiki.sanitizer().clone(),
                 workspace_id: ctx.workspace_id,
                 project_id: ctx.project_id,
                 session_id,
@@ -1191,6 +1196,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -1595,6 +1601,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -1627,6 +1634,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -1770,6 +1778,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -1951,6 +1960,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2145,6 +2155,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2197,6 +2208,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2238,6 +2250,7 @@ mod tests {
         let staged = store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
