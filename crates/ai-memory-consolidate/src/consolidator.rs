@@ -9,12 +9,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_memory_core::{AgentKind, Observation, PagePath, ProjectId, SessionId, Tier, WorkspaceId};
+use ai_memory_core::{
+    AgentKind, Observation, PagePath, ProjectId, SessionId, Tier, WorkspaceId, lower_hex,
+};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmError, LlmOperationId, LlmProvider, Role,
     complete_structured_with_operation_id,
 };
-use ai_memory_store::{PagePrecondition, ReaderPool, StoreError, WriterHandle};
+use ai_memory_store::{
+    PagePrecondition, ReaderPool, SessionConsolidationJob, StoreError, WriterHandle,
+};
 use ai_memory_wiki::{AdmissionContext, AdmissionOp, ConditionalWrite, Wiki, WritePageRequest};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -302,6 +306,7 @@ where
 /// Karpathy-style single-page consolidator. Holds handles to the
 /// store, wiki, and LLM provider so it can be reused across many
 /// `consolidate_session` calls.
+#[derive(Clone)]
 pub struct Consolidator {
     reader: ReaderPool,
     writer: WriterHandle,
@@ -323,6 +328,24 @@ pub struct Consolidator {
 }
 
 impl Consolidator {
+    /// This consolidator with every store write it makes re-checked against
+    /// `caller`'s project access as the write runs, and with
+    /// [`ai_memory_store::WriterHandle::recheck_access`] gating the work
+    /// before it reads observations (GHSA-4574-3j4v-5v5f). Cheap: every
+    /// handle it holds is shared.
+    #[must_use]
+    pub fn for_caller(
+        &self,
+        caller: ai_memory_store::ScopeCaller,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> Self {
+        Self {
+            writer: self.writer.for_caller(caller, checks),
+            wiki: self.wiki.for_caller(caller, checks),
+            ..self.clone()
+        }
+    }
+
     /// Construct a consolidator. Caller is responsible for selecting
     /// the LLM provider via the `ai-memory-llm` factory.
     #[must_use]
@@ -475,6 +498,7 @@ impl Consolidator {
                 dry_run,
                 &actor,
                 instructions,
+                None,
             )
             .await?
         {
@@ -517,6 +541,29 @@ impl Consolidator {
         session_id: SessionId,
         actor: ai_memory_core::ActorContext,
     ) -> ConsolidatorResult<SessionPageConsolidation> {
+        self.consolidate_keeping_agent_page(session_id, actor, None)
+            .await
+    }
+
+    /// Consolidate a leased job, recording which request the observation read covered.
+    ///
+    /// # Errors
+    /// As [`Self::consolidate_session_keeping_agent_page`].
+    pub async fn consolidate_claimed_session(
+        &self,
+        job: &mut SessionConsolidationJob,
+        actor: ai_memory_core::ActorContext,
+    ) -> ConsolidatorResult<SessionPageConsolidation> {
+        self.consolidate_keeping_agent_page(job.session_id(), actor, Some(job))
+            .await
+    }
+
+    async fn consolidate_keeping_agent_page(
+        &self,
+        session_id: SessionId,
+        actor: ai_memory_core::ActorContext,
+        job: Option<&mut SessionConsolidationJob>,
+    ) -> ConsolidatorResult<SessionPageConsolidation> {
         let (ws, proj) = self.resolve_target(session_id).await?;
         // The version first, the agent check second: an agent write landing
         // between the two reads is either seen by the check or changes the
@@ -553,7 +600,7 @@ impl Consolidator {
             ),
         }
         let prepared = match self
-            .prepare_session_page(ws, proj, session_id, false, &actor, None)
+            .prepare_session_page(ws, proj, session_id, false, &actor, None, job)
             .await?
         {
             SessionPagePlan::DryRun(outcome) | SessionPagePlan::NoWrite(outcome) => {
@@ -599,6 +646,7 @@ impl Consolidator {
 
     /// Everything [`Self::consolidate_session_in_scope`] does before the page
     /// write: the gates, the completion and the link guard.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_session_page(
         &self,
         workspace_id: WorkspaceId,
@@ -607,6 +655,7 @@ impl Consolidator {
         dry_run: bool,
         actor: &ai_memory_core::ActorContext,
         instructions: Option<&str>,
+        job: Option<&mut SessionConsolidationJob>,
     ) -> ConsolidatorResult<SessionPagePlan> {
         let (ws, proj) = (workspace_id, project_id);
 
@@ -638,6 +687,10 @@ impl Consolidator {
         self.wiki
             .preflight_admission(ws, proj, &path, AdmissionOp::Consolidate, actor.clone())
             .await?;
+        // The admission chain may have kept us waiting: stop here, before
+        // the observations are read or a model is asked, if the caller's
+        // grant went meanwhile (GHSA-4574-3j4v-5v5f).
+        self.writer.recheck_access().await?;
 
         // A dry run is a cheap plan: the preflight above already confirmed
         // admission (a rejected scope errored out), and reporting where the
@@ -676,10 +729,32 @@ impl Consolidator {
             &existing_titles.prompt,
         );
         let cfg = single_projection_cfg(plan.observation_chars, self.verbatim_residue);
-        let projected = self
+        let mut claim = job.as_deref().cloned();
+        let chunking = self.chunking.is_some();
+        let (projected, chunk_rows, observed) = self
             .reader
             .read_session_observations_in_scope(ws, proj, session_id, move |snap| {
-                Ok(project_session_observations(snap, &cfg)?.map(|(projected, _stats)| projected))
+                if let Some(job) = &mut claim {
+                    snap.record_consolidation_request(job)?;
+                }
+                let projected = project_session_observations(snap, &cfg)?.map(|(p, _)| p);
+                // If map-reduce is needed it must see the same rows as the
+                // projection, including when planning falls back to it.
+                let rows = if chunking
+                    && projected
+                        .as_ref()
+                        .is_some_and(|p| p.omitted_count > 0 || p.truncated_bodies > 0)
+                {
+                    let mut rows = Vec::new();
+                    snap.each_row_with_rowid(|_, obs| {
+                        rows.push(obs.clone());
+                        true
+                    })?;
+                    Some(rows)
+                } else {
+                    None
+                };
+                Ok((projected, rows, claim))
             })
             .await
             .map_err(|e| match e {
@@ -691,6 +766,9 @@ impl Consolidator {
         let Some(projected) = projected else {
             return Err(ConsolidatorError::EmptySession(session_id));
         };
+        if let (Some(job), Some(observed)) = (job, observed) {
+            *job = observed;
+        }
         // One LLM operation, one identity: this fresh id (never the agent's
         // session id) is shared by every attempt of this invocation; a
         // re-entry after a crash or a new queue claim is a NEW operation
@@ -702,17 +780,7 @@ impl Consolidator {
         // full, scope-bound load and extra calls. With the key at 0 — or
         // when the session fits — the request below is the untouched
         // single-prompt request.
-        if self.chunking.is_some()
-            && (projected.omitted_count > 0 || projected.truncated_bodies > 0)
-        {
-            let observations = self
-                .reader
-                .observations_for_session_in_scope(ws, proj, session_id)
-                .await
-                .map_err(|e| match e {
-                    StoreError::SessionCollision => ConsolidatorError::EmptySession(session_id),
-                    other => other.into(),
-                })?;
+        if let Some(observations) = chunk_rows {
             match self
                 .consolidate_session_chunked(
                     session_id,
@@ -812,6 +880,17 @@ impl Consolidator {
         marker: Option<&str>,
         source_ids: Vec<ai_memory_core::ObservationId>,
     ) -> ConsolidatorResult<PreparedSessionPage> {
+        // Explicit harness session name (#1948/#2805) owned by `(ws, proj)`
+        // takes precedence over the model's invented title, before the
+        // duplicate-title disambiguation backstop runs.
+        if let Some(explicit_title) = self
+            .reader
+            .session_display_name_in_scope(ws, proj, session_id)
+            .await?
+        {
+            page.body_markdown = sync_leading_h1(&page.body_markdown, &explicit_title);
+            page.title = explicit_title;
+        }
         if let Some((new_title, new_body)) = disambiguate_colliding_session_title(
             &page.title,
             &page.body_markdown,
@@ -1039,14 +1118,22 @@ impl Consolidator {
         if !is_rule_request(req) {
             return;
         }
-        let Some(title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
+        let Some(raw_title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
             return;
         };
-        let Some(legacy) = legacy_rule_slug(title)
+        let sanitizer = self.wiki.sanitizer();
+        // Scrub before deriving the legacy slug and collision key, matching
+        // `build_update`: a secret in the title must not reach the filesystem
+        // lookup, warning logs, or a legacy path switch (#3304).
+        let title = sanitizer.scrub(raw_title);
+        let Some(legacy) = legacy_rule_slug(&title)
             .and_then(|slug| PagePath::new(format!("_rules/{slug}.md")).ok())
         else {
             return;
         };
+        if sanitizer.path_carries_credential(legacy.as_str()) {
+            return;
+        }
         let same_rule = match self
             .wiki
             .read_page_async(workspace_id, project_id, &legacy)
@@ -1057,7 +1144,7 @@ impl Consolidator {
                 .get("title")
                 .and_then(|t| t.as_str())
                 .is_some_and(|existing| {
-                    title_collision_key(existing) == title_collision_key(title)
+                    title_collision_key(existing) == title_collision_key(&title)
                 }),
             Err(ai_memory_wiki::WikiError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound =>
@@ -1302,6 +1389,8 @@ impl Consolidator {
         self.wiki
             .preflight_admission(ws, proj, &anchor, AdmissionOp::Consolidate, actor.clone())
             .await?;
+        // As in `prepare_session_page` (GHSA-4574-3j4v-5v5f).
+        self.writer.recheck_access().await?;
 
         // A dry run is a cheap plan (see `consolidate_session`): admission is
         // already confirmed and the concrete page set is only knowable after a
@@ -1383,6 +1472,10 @@ impl Consolidator {
 
         // `dry_run` is always false past the early return above, so every
         // update here is a real write.
+        let explicit_session_title = self
+            .reader
+            .session_display_name_in_scope(ws, proj, session_id)
+            .await?;
         let mut requests = Vec::with_capacity(batch.updates.len());
         let mut outcomes_preview = Vec::with_capacity(batch.updates.len());
         let mut proposed_paths = Vec::with_capacity(batch.updates.len());
@@ -1392,19 +1485,20 @@ impl Consolidator {
             // `build_update`. Skip that page like the `ensure_portable`
             // guard below does, rather than let one bad path fail every
             // other page of the batch (#848).
-            let (mut req, mut outcome) = match build_update(ws, proj, upd, false, &actor, author_id)
-            {
-                Ok(built) => built,
-                Err(ConsolidatorError::Memory(e)) => {
-                    warn!(
-                        path = %upd.path,
-                        error = %e,
-                        "skipped consolidation page update: path is invalid",
-                    );
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+            let sanitizer = self.wiki.sanitizer();
+            let (mut req, mut outcome) =
+                match build_update(ws, proj, upd, false, &actor, author_id, sanitizer) {
+                    Ok(built) => built,
+                    Err(ConsolidatorError::Memory(e)) => {
+                        warn!(
+                            path = %sanitizer.scrub(&upd.path),
+                            error = %e,
+                            "skipped consolidation page update: path is invalid",
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
             // Step 3 (#2164): refuse `_rules/` emission when every supporting
             // source observation is `tool_result` (no `operator_authored` or
             // `model_generated` rule backing). Downgrade to `gotchas/` so the
@@ -1414,8 +1508,17 @@ impl Consolidator {
                 && (upd.kind == crate::types::PageKind::Rule
                     || req.path.as_str().starts_with("_rules/"))
             {
-                let slug = slugify_for_rule(&outcome.new_title);
-                let downgraded = PagePath::new(format!("gotchas/{slug}.md"))?;
+                let slug = slugify_for_rule(&sanitizer.scrub(&outcome.new_title));
+                let Some(downgraded) = crate::path_sanitize::redact_credential_segments(
+                    &format!("gotchas/{slug}.md"),
+                    &outcome.new_title,
+                    &req.body,
+                    sanitizer,
+                ) else {
+                    warn!("skipped consolidation page update: path carries a credential");
+                    continue;
+                };
+                let downgraded = PagePath::new(downgraded)?;
                 warn!(
                     session = %session_id,
                     original_path = %req.path.as_str(),
@@ -1433,6 +1536,12 @@ impl Consolidator {
             }
             if req.path == anchor {
                 stamp_session_origin(&mut req.frontmatter, session_id, agent_kind);
+                if let Some(explicit_title) = explicit_session_title.as_deref() {
+                    req.frontmatter["title"] = serde_json::Value::String(explicit_title.to_owned());
+                    req.title = Some(explicit_title.to_owned());
+                    req.body = sync_leading_h1(&req.body, explicit_title);
+                    outcome.new_title = explicit_title.to_owned();
+                }
                 // Deterministic backstop for the title-uniqueness prompt
                 // rule — see the matching block in `consolidate_session`.
                 disambiguate_anchor_title(&mut req, &mut outcome, &existing_titles.raw, session_id);
@@ -1472,6 +1581,16 @@ impl Consolidator {
                         // the model's own tail was borderline (e.g. length);
                         // refuse rather than fall back to the shared slot
                         // everyone reads.
+                        // An operator name shaped like a key would carry it
+                        // into the path. Renaming the segment would move the
+                        // slot out of the operator's namespace, so refuse.
+                        if sanitizer.path_carries_credential(&personal) {
+                            warn!(
+                                "skipped slot update: the operator's namespaced path \
+                                 carries a credential",
+                            );
+                            continue;
+                        }
                         match PagePath::new(personal) {
                             Ok(path) => {
                                 req.path = path.clone();
@@ -1547,7 +1666,7 @@ impl Consolidator {
         // the first, silently dropping a rule. Rename the contested pages
         // before anything is written; identical titles keep the shared
         // path, so a restated rule still updates its own page.
-        resolve_rule_path_collisions(&mut requests, &mut outcomes_preview);
+        resolve_rule_path_collisions(&mut requests, &mut outcomes_preview, self.wiki.sanitizer());
 
         // #1943, second half: a page whose final path moved away from the
         // model's proposal (Rule routing to `_rules/<slug>`, the collision
@@ -2879,7 +2998,7 @@ pub fn min_chunk_input_chars() -> usize {
 fn sha256_hex(payload: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(payload.as_bytes());
-    format!("{:x}", hasher.finalize())
+    lower_hex(hasher.finalize())
 }
 
 /// One run's publication identity. Every field is length-prefixed so an
@@ -3518,6 +3637,7 @@ fn build_update(
     dry_run: bool,
     actor: &ai_memory_core::ActorContext,
     author_id: Option<ai_memory_core::UserId>,
+    sanitizer: &ai_memory_core::Sanitizer,
 ) -> ConsolidatorResult<(WritePageRequest, ConsolidationOutcome)> {
     // Never store an empty title: when a proposal omits one, fall back to
     // the body's H1 (then the path stem), the same derivation the wiki
@@ -3534,9 +3654,26 @@ fn build_update(
         upd.title.clone()
     };
     let final_path = if upd.kind == crate::types::PageKind::Rule {
-        let slug = slugify_for_rule(&effective_title);
+        // Slugged from the scrubbed title: a rule path is a page key, and a
+        // secret in the title would otherwise reach it, or its digest (#3279).
+        let slug = slugify_for_rule(&sanitizer.scrub(&effective_title));
         format!("_rules/{slug}.md")
     } else {
+        // Rename credential segments on the raw model path before
+        // `slugify_page_path` replaces `\` and control characters with `-`,
+        // which would otherwise break JSON-escape (`\uXXXX`) and ANSI-escape
+        // detection while leaving the secret's tail in the filename (#3304).
+        let pre_redacted = crate::path_sanitize::redact_credential_segments(
+            &upd.path,
+            &effective_title,
+            &upd.body_markdown,
+            sanitizer,
+        )
+        .ok_or_else(|| {
+            ai_memory_core::MemoryError::InvalidPagePath(
+                "the path carries a credential across segments".into(),
+            )
+        })?;
         // The LLM sometimes echoes free text straight into a page path (a
         // conventional-commit subject like `build(sandbox): orchestrate`).
         // That passes `PagePath::new` (deliberately tolerant) but fails
@@ -3547,8 +3684,23 @@ fn build_update(
         // already produces a safe slug above, slot placement, and the
         // `req.path == anchor` comparison in `consolidate_session_multi`)
         // sees this one, consistent, sanitized value.
-        slugify_page_path(&upd.path)
+        slugify_page_path(&pre_redacted)
     };
+    // `Wiki::apply_batch` refuses a new page whose path carries a credential,
+    // aborting the whole batch on every retry; rename the carrying segment
+    // here, before `PagePath::new` and `ensure_portable`, whose errors repeat
+    // the path (#3279).
+    let final_path = crate::path_sanitize::redact_credential_segments(
+        &final_path,
+        &effective_title,
+        &upd.body_markdown,
+        sanitizer,
+    )
+    .ok_or_else(|| {
+        ai_memory_core::MemoryError::InvalidPagePath(
+            "the path carries a credential across segments".into(),
+        )
+    })?;
     let path = PagePath::new(final_path)?;
     let tier = upd.tier;
 
@@ -3653,6 +3805,7 @@ fn build_update(
 fn resolve_rule_path_collisions(
     requests: &mut [WritePageRequest],
     outcomes: &mut [ConsolidationOutcome],
+    sanitizer: &ai_memory_core::Sanitizer,
 ) {
     // path -> the distinct title keys claiming it, rules only. The kind
     // and title are read from the built frontmatter because that is where
@@ -3666,7 +3819,7 @@ fn resolve_rule_path_collisions(
             claimants
                 .entry(&req.path)
                 .or_default()
-                .insert(title_collision_key(title));
+                .insert(title_collision_key(&sanitizer.scrub(title)));
         }
     }
     let contested: HashSet<String> = claimants
@@ -3681,14 +3834,29 @@ fn resolve_rule_path_collisions(
         .iter()
         .map(|r| r.path.as_str().to_owned())
         .collect();
+    // (contested path, title key) -> the name its first claimant took.
+    let mut assigned: HashMap<(PagePath, String), PagePath> = HashMap::new();
     for (req, outcome) in requests.iter_mut().zip(outcomes.iter_mut()) {
         if !contested.contains(req.path.as_str()) {
             continue;
         }
-        let Some(title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
+        // The digest lands in the path, so it is taken over the scrubbed
+        // title, the same text the rule's slug came from.
+        let Some(title) = req
+            .frontmatter
+            .get("title")
+            .and_then(|t| t.as_str())
+            .map(|title| sanitizer.scrub(title))
+        else {
             continue;
         };
-        let Some(hex) = crate::slug_digest::title_digest_key(title)
+        let claim = (req.path.clone(), title_collision_key(&title));
+        if let Some(path) = assigned.get(&claim) {
+            req.path = path.clone();
+            outcome.path = path.clone();
+            continue;
+        }
+        let Some(hex) = crate::slug_digest::title_digest_key(&title)
             .as_deref()
             .map(crate::slug_digest::digest_hex8)
         else {
@@ -3713,6 +3881,7 @@ fn resolve_rule_path_collisions(
             continue;
         };
         taken.insert(candidate);
+        assigned.insert(claim, path.clone());
         req.path = path.clone();
         outcome.path = path;
     }
@@ -4489,7 +4658,7 @@ fn usable_summary(raw: Option<&str>, title: &str) -> Option<String> {
     if text.is_empty() || text.contains('\n') {
         return None;
     }
-    if text.starts_with('#')
+    if ai_memory_core::excerpt::is_atx_heading(text)
         || text.starts_with("---")
         || text.starts_with("___")
         || text.starts_with("***")
@@ -4741,13 +4910,13 @@ fn short_id(s: &str) -> String {
     s.chars().take(8).collect()
 }
 
-/// How many latest-page titles feed duplicate-title avoidance on the
-/// session page. Bounds both the collision guard's key set and the
-/// briefing query; older collisions fall through to the M8 lint.
+/// How many recent-page titles the briefing query asks for to seed the
+/// prompt examples. Only the prompt list is bounded by this (the briefing
+/// itself clamps it to 100); the collision guard reads every latest page.
 const EXISTING_TITLES_QUERY_LIMIT: usize = 200;
 
 /// How many of the queried titles ride in the prompt. The guard checks
-/// the whole queried set; the prompt only needs enough examples to steer
+/// every latest page of the project; the prompt only needs enough examples to steer
 /// the LLM away from the generic-title local optimum.
 const EXISTING_TITLES_PROMPT_LIMIT: usize = 15;
 
@@ -4762,10 +4931,8 @@ pub(crate) fn title_collision_key(title: &str) -> String {
         .to_lowercase()
 }
 
-/// Deterministic disambiguation for a session page title that collided
-/// with another latest page. The suffix carries the session's short id,
-/// unique per page, so one application always breaks the tie and
-/// re-consolidation of the same session is stable.
+/// First candidate for a colliding session title. UUIDv7 sessions started
+/// close together can share this eight-character timestamp prefix.
 fn disambiguated_session_title(title: &str, session_id: SessionId) -> String {
     format!(
         "{} (session {})",
@@ -4780,10 +4947,30 @@ fn disambiguated_session_title(title: &str, session_id: SessionId) -> String {
 fn retitle_leading_h1(body: &str, old: &str, new: &str) -> String {
     let heading = format!("# {old}");
     match body.strip_prefix(&heading) {
-        Some(after) if after.is_empty() || after.starts_with('\n') => {
+        Some(after) if after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n") => {
             format!("# {new}{after}")
         }
         _ => body.to_string(),
+    }
+}
+
+/// Replace a leading `# <heading>` line in `body` with `# {new_title}`,
+/// leaving deeper headings (`## ...`) or bodies without a leading H1 unchanged.
+#[must_use]
+pub fn sync_leading_h1(body: &str, new_title: &str) -> String {
+    let Some(rest) = body.strip_prefix("# ") else {
+        return body.to_string();
+    };
+    match rest.find('\n') {
+        Some(nl) => {
+            let line_ending = if nl > 0 && rest.as_bytes()[nl - 1] == b'\r' {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            format!("# {new_title}{line_ending}{}", &rest[nl + 1..])
+        }
+        None => format!("# {new_title}"),
     }
 }
 
@@ -4823,7 +5010,7 @@ fn render_title_uniqueness_section(titles: &[String], max_chars: usize) -> Strin
     format!("{HEADER}{lines}\n")
 }
 
-/// The collision check needs plain titles from the whole query. Only the
+/// The collision check needs plain titles of every latest page. Only the
 /// bounded prompt list needs paths so the model can form local wikilinks.
 #[derive(Default)]
 struct ExistingPageTitles {
@@ -4832,12 +5019,12 @@ struct ExistingPageTitles {
 }
 
 /// Latest page titles for duplicate-title avoidance on the session
-/// page, seen through the same owner visibility as the slot
-/// snapshots. The session's OWN page is excluded: re-consolidation
+/// page. The session's OWN page is excluded: re-consolidation
 /// refreshing its own previous title is correct, not a collision.
-/// Best-effort — a store hiccup degrades to "no context" rather
-/// than failing consolidation. Shared with the MCP `memory_write_page`
-/// session-page path, which writes the same page without a completion.
+/// Best-effort — a store hiccup degrades to the briefing's recent
+/// pages, then to "no titles", rather than failing the write. Shared
+/// with the MCP `memory_write_page` session-page path, which writes
+/// the same page without a completion.
 pub async fn existing_session_page_titles(
     reader: &ReaderPool,
     workspace_id: WorkspaceId,
@@ -4845,11 +5032,27 @@ pub async fn existing_session_page_titles(
     actor: &ai_memory_core::ActorContext,
     session_id: SessionId,
 ) -> Vec<String> {
-    session_page_title_context(reader, workspace_id, project_id, actor, session_id)
+    let own_path = session_page_path(session_id);
+    match reader
+        .latest_titles_and_paths(workspace_id, project_id)
         .await
-        .raw
+    {
+        Ok(all) => titles_except(all, &own_path),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "latest-title query failed; collision guard limited to recent pages"
+            );
+            briefing_page_titles(reader, workspace_id, project_id, actor, &own_path)
+                .await
+                .raw
+        }
+    }
 }
 
+/// [`existing_session_page_titles`] plus the bounded prompt list the LLM
+/// consolidation prompt shows, seen through the same owner visibility as
+/// the slot snapshots.
 async fn session_page_title_context(
     reader: &ReaderPool,
     workspace_id: WorkspaceId,
@@ -4857,8 +5060,43 @@ async fn session_page_title_context(
     actor: &ai_memory_core::ActorContext,
     session_id: SessionId,
 ) -> ExistingPageTitles {
-    let own_path = format!("sessions/{session_id}.md");
+    let own_path = session_page_path(session_id);
+    let mut titles = briefing_page_titles(reader, workspace_id, project_id, actor, &own_path).await;
     match reader
+        .latest_titles_and_paths(workspace_id, project_id)
+        .await
+    {
+        Ok(all) => titles.raw = titles_except(all, &own_path),
+        Err(err) => warn!(
+            error = %err,
+            "latest-title query failed; collision guard limited to recent pages"
+        ),
+    }
+    titles
+}
+
+fn session_page_path(session_id: SessionId) -> String {
+    format!("sessions/{session_id}.md")
+}
+
+fn titles_except(all: Vec<(String, String)>, own_path: &str) -> Vec<String> {
+    all.into_iter()
+        .filter(|(_, path)| path != own_path)
+        .map(|(title, _)| title)
+        .collect()
+}
+
+/// The briefing's recent, pinned, rule, slot and settled pages. Its
+/// recent-pages slice stops at the newest 100, so the collision guard
+/// only falls back to these titles when the full latest-title query fails.
+async fn briefing_page_titles(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    actor: &ai_memory_core::ActorContext,
+    own_path: &str,
+) -> ExistingPageTitles {
+    let brief = match reader
         .briefing_for_project(
             workspace_id,
             project_id,
@@ -4868,43 +5106,43 @@ async fn session_page_title_context(
         )
         .await
     {
-        Ok(brief) => {
-            let pages = brief
-                .recent_pages
-                .into_iter()
-                .chain(brief.pinned)
-                .chain(brief.rules)
-                .chain(brief.slots)
-                .map(|p| (p.title, p.path))
-                .chain(brief.settled.into_iter().map(|p| (p.title, p.path)));
-            let mut titles = ExistingPageTitles::default();
-            for (title, path) in pages {
-                if path == own_path {
-                    continue;
-                }
-                if titles.prompt.len() < EXISTING_TITLES_PROMPT_LIMIT {
-                    titles.prompt.push(format!("{title} (path: {path})"));
-                }
-                titles.raw.push(title);
-            }
-            titles
-        }
+        Ok(brief) => brief,
         Err(err) => {
             warn!(
                 error = %err,
                 "existing-title query failed; skipping duplicate-title context"
             );
-            ExistingPageTitles::default()
+            return ExistingPageTitles::default();
         }
+    };
+    let pages = brief
+        .recent_pages
+        .into_iter()
+        .chain(brief.pinned)
+        .chain(brief.rules)
+        .chain(brief.slots)
+        .map(|p| (p.title, p.path))
+        .chain(brief.settled.into_iter().map(|p| (p.title, p.path)));
+    let mut titles = ExistingPageTitles::default();
+    for (title, path) in pages {
+        if path == own_path {
+            continue;
+        }
+        if titles.prompt.len() < EXISTING_TITLES_PROMPT_LIMIT {
+            titles.prompt.push(format!("{title} (path: {path})"));
+        }
+        titles.raw.push(title);
     }
+    titles
 }
 
 /// Shared collision backstop for every session-page write path: the
 /// single-page and batch consolidations, and `memory_write_page` with a
 /// `session_id`.
 /// When `title` already names another latest page (case-insensitive,
-/// whitespace-collapsed — the M8 grouping), suffix the session short
-/// id and retitle a matching leading H1. `None` when the title is free.
+/// whitespace-collapsed — the M8 grouping), try the short session id,
+/// then the full id, and retitle a matching leading H1. `None` when the
+/// title is free.
 pub fn disambiguate_colliding_session_title(
     title: &str,
     body: &str,
@@ -4918,7 +5156,17 @@ pub fn disambiguate_colliding_session_title(
     if !taken.contains(&title_collision_key(title)) {
         return None;
     }
-    let new_title = disambiguated_session_title(title, session_id);
+    let mut new_title = disambiguated_session_title(title, session_id);
+    if taken.contains(&title_collision_key(&new_title)) {
+        let full = format!("{} (session {session_id})", title.trim());
+        new_title.clone_from(&full);
+        // An explicitly named page can occupy even the full-id title.
+        let mut n = 2;
+        while taken.contains(&title_collision_key(&new_title)) {
+            new_title = format!("{full} ({n})");
+            n += 1;
+        }
+    }
     warn!(
         session = %session_id,
         old = %title,
@@ -5091,6 +5339,16 @@ mod tests {
         assert!(prompt.contains("id:"));
         assert!(prompt.contains("created_at:"));
         assert!(prompt.contains("importance:"));
+    }
+
+    #[test]
+    fn retitle_leading_h1_accepts_crlf_and_still_needs_the_whole_line() {
+        assert_eq!(
+            retitle_leading_h1("# Old\r\n\r\nBody.\r\n", "Old", "New"),
+            "# New\r\n\r\nBody.\r\n"
+        );
+        let longer = "# Older\r\n\r\nBody.\r\n";
+        assert_eq!(retitle_leading_h1(longer, "Old", "New"), longer);
     }
 
     #[test]
@@ -5881,6 +6139,35 @@ mod tests {
             .is_none(),
             "a free title is left verbatim"
         );
+    }
+
+    #[test]
+    fn session_title_retries_when_uuidv7_prefix_is_taken() {
+        // UUIDv7 sessions started a millisecond apart can share a short id.
+        let first: SessionId = "0193e7a1-0000-7000-8000-000000000001".parse().unwrap();
+        let next: SessionId = "0193e7a1-0001-7000-8000-000000000002".parse().unwrap();
+        let resolve = |sid, taken: &[String]| {
+            disambiguate_colliding_session_title(
+                "Weekly audit",
+                "# Weekly audit\r\n\r\nNotes",
+                taken,
+                sid,
+            )
+            .expect("collision")
+        };
+        let mut taken = vec!["Weekly audit".to_string()];
+        let (short, _) = resolve(first, &taken);
+        assert_eq!(short, "Weekly audit (session 0193e7a1)");
+        taken.push(short.to_uppercase().replace(' ', "  "));
+
+        let full = format!("Weekly audit (session {next})");
+        for suffix in ["", " (2)"] {
+            let (title, body) = resolve(next, &taken);
+            assert_eq!(title, format!("{full}{suffix}"));
+            assert_eq!(body, format!("# {title}\r\n\r\nNotes"));
+            assert_eq!(resolve(next, &taken).0, title, "stable on retry");
+            taken.push(title);
+        }
     }
 
     #[test]
@@ -6683,6 +6970,43 @@ mod tests {
         assert!(!a.contains(|c: char| !c.is_ascii()), "{a}");
     }
 
+    /// A title restated in the same batch must land on the page its first
+    /// copy was renamed to, not on a numbered fork of it.
+    #[test]
+    fn a_restated_title_reuses_its_renamed_rule_path() {
+        let prefix = "always gate deploys on the checklist that ships with the repository";
+        let (mut requests, mut outcomes): (Vec<_>, Vec<_>) = ["alpha", "beta", "alpha"]
+            .into_iter()
+            .map(|word| {
+                let mut update = update_with_summary(None);
+                update.path = "_rules/placeholder.md".into();
+                update.kind = crate::types::PageKind::Rule;
+                update.title = format!("{prefix} {word}");
+                build_update(
+                    WorkspaceId::new(),
+                    ProjectId::new(),
+                    &update,
+                    true,
+                    &ai_memory_core::ActorContext::default(),
+                    None,
+                    &ai_memory_core::Sanitizer::builtin(),
+                )
+                .expect("build_update")
+            })
+            .unzip();
+        assert_eq!(requests[0].path, requests[1].path, "the slugs must collide");
+
+        resolve_rule_path_collisions(
+            &mut requests,
+            &mut outcomes,
+            &ai_memory_core::Sanitizer::builtin(),
+        );
+
+        assert_ne!(requests[0].path, requests[1].path);
+        assert_eq!(requests[0].path, requests[2].path);
+        assert_eq!(outcomes[2].path, requests[2].path);
+    }
+
     fn update_with_summary(summary: Option<&str>) -> crate::types::ConsolidatedPageUpdate {
         crate::types::ConsolidatedPageUpdate {
             path: "concepts/queue.md".into(),
@@ -6706,6 +7030,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::default(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .expect("build_update");
         req.frontmatter
@@ -6743,6 +7068,15 @@ mod tests {
             );
         }
         assert!(frontmatter_for(None).get("summary").is_none());
+    }
+
+    /// The reader keeps a line that opens with an issue reference or hashtag,
+    /// so this filter must too.
+    #[test]
+    fn a_summary_that_opens_with_an_issue_reference_is_written() {
+        for good in ["#123 fixes the stale status.", "#regression in the sweep"] {
+            assert_eq!(frontmatter_for(Some(good))["summary"], good);
+        }
     }
 
     #[test]
@@ -6980,6 +7314,7 @@ mod tests {
                 false,
                 &ai_memory_core::ActorContext::anonymous(),
                 None,
+                &ai_memory_core::Sanitizer::builtin(),
             )
             .unwrap();
             if supplied.as_ref().is_some_and(|r| r.get("blames").is_some()) {
@@ -7027,6 +7362,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(req.frontmatter["slot_kind"], "state");
@@ -7057,6 +7393,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(req.path.as_str(), "decisions/smart-model-luna.md");
@@ -7088,6 +7425,7 @@ mod tests {
             false,
             &actor,
             Some(author),
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         // The write is attributed to the real operator (not the old anonymous).
@@ -7124,6 +7462,7 @@ mod tests {
             false,
             &ai_memory_core::ActorContext::default(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(
@@ -7161,6 +7500,7 @@ mod tests {
             false,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
 
@@ -7192,6 +7532,7 @@ mod tests {
             true,
             &ai_memory_core::ActorContext::anonymous(),
             None,
+            &ai_memory_core::Sanitizer::builtin(),
         )
         .unwrap();
         assert_eq!(req.frontmatter["slot_kind"], "invariant");
@@ -8803,6 +9144,36 @@ mod tests {
         );
     }
 
+    /// An operator name shaped like a key puts it in the per-operator slot
+    /// path. Renaming the segment would move the slot out of the operator's
+    /// namespace, so the update is skipped and nothing carries the name.
+    #[tokio::test]
+    async fn key_shaped_operator_slot_path_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, wiki, session, ws, proj) = batch_fixture(tmp.path()).await;
+        let name = "aim_fakefake0123456789fakefake0123456789fake";
+        let actor = actor_named(name);
+        assert!(segment_of(&actor).contains(name));
+        let outcomes = Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(batch_targeting(
+                "_slots/current-focus.md",
+                "focus",
+            ))),
+            ws,
+            proj,
+        )
+        .with_per_user_slots(true)
+        .consolidate_session_multi(session, false, actor, None, None)
+        .await
+        .unwrap();
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        let listed = store.reader.list_pages("default", "scratch").await.unwrap();
+        assert!(listed.iter().all(|p| !p.path.contains(name)), "{listed:?}");
+    }
+
     /// The same run for an operator with an ordinary name writes their own
     /// slot and still leaves the shared one alone.
     #[tokio::test]
@@ -9866,6 +10237,151 @@ mod tests {
         );
         assert!(stored.frontmatter["relations"].get("fixes").is_none());
         assert!(stored.body.contains("[[notes/missing.md]]"));
+    }
+
+    #[tokio::test]
+    async fn consolidation_prefers_scoped_explicit_session_name_and_keeps_agent_curated_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, wiki, session, ws, proj) = batch_fixture(tmp.path()).await;
+        let wiki = wiki.with_store_reader(store.reader.clone());
+
+        // Stamp an explicit `display_name` onto `session` in `(ws, proj)`.
+        let renamed_obs = ai_memory_core::Sanitized::new(
+            ai_memory_core::NewObservation {
+                occurred_at: None,
+                session_id: session,
+                workspace_id: ws,
+                project_id: proj,
+                kind: ai_memory_core::ObservationKind::Stop,
+                title: "stop".into(),
+                body: String::new(),
+                file_path: None,
+                extension: None,
+                source_event: None,
+                importance: 5,
+                trust_class: Some(ai_memory_core::TrustClass::ModelGenerated),
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        );
+        store
+            .writer
+            .admit_hook_session_event_with_name(
+                ai_memory_core::NewSession {
+                    occurred_at: None,
+                    id: session,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::ClaudeCode,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                    lineage: None,
+                },
+                renamed_obs,
+                ai_memory_core::OwnerFilter::Any,
+                Some("rename-key".into()),
+                None,
+                Some(ai_memory_core::SessionDisplayName {
+                    name: "Inspect\nthe  runtime API".into(),
+                    updated_ns: 42,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Seed a colliding title in the project to verify explicit name -> disambiguation order.
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/existing.md").unwrap(),
+            frontmatter: serde_json::json!({ "title": "Inspect the runtime API" }),
+            body: "# Inspect the runtime API\n\nExisting note.\n".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("Inspect the runtime API".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+        let llm_response = serde_json::json!({
+            "title": "Model Invented Title",
+            "body_markdown": "# Slightly Different Model H1\n\nConsolidated body text.\n",
+            "tags": ["runtime"],
+        });
+        let consolidator = Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(llm_response)),
+            ws,
+            proj,
+        );
+        let outcome = consolidator
+            .consolidate_session(
+                session,
+                false,
+                ai_memory_core::ActorContext::anonymous(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let short: String = session.to_string().chars().take(8).collect();
+        let expected_title = format!("Inspect the runtime API (session {short})");
+        assert_eq!(outcome.new_title, expected_title);
+
+        let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+        let stored = wiki.read_page(ws, proj, &path).unwrap();
+        assert_eq!(stored.frontmatter["title"], expected_title);
+        assert!(
+            stored.body.starts_with(&format!("# {expected_title}\n")),
+            "leading H1 must sync to explicit title and disambiguation: {}",
+            stored.body
+        );
+        assert!(stored.body.contains("Consolidated body text."));
+
+        // Agent-curated `consolidated_by: "agent"` page is still kept untouched
+        // by `consolidate_session_keeping_agent_page`.
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: path.clone(),
+            frontmatter: serde_json::json!({
+                "title": "Agent Curated Session Title",
+                "session_id": session.to_string(),
+                "agent": "claude-code",
+                "consolidated": true,
+                "consolidated_by": "agent",
+            }),
+            body: "# Agent Curated Session Title\n\nAgent summary.\n".into(),
+            tier: Tier::Episodic,
+            pinned: false,
+            title: Some("Agent Curated Session Title".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+        let res = consolidator
+            .consolidate_session_keeping_agent_page(
+                session,
+                ai_memory_core::ActorContext::anonymous(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(res, SessionPageConsolidation::AgentPageKept));
+        assert_eq!(
+            wiki.read_page(ws, proj, &path).unwrap().frontmatter["title"],
+            "Agent Curated Session Title"
+        );
     }
 }
 

@@ -239,6 +239,48 @@ fn backup_example_excludes_data_dir_secrets() {
     );
 }
 
+/// Reviews and tests cite `docs/security-boundaries.md` rows by id, so two
+/// boundaries sharing an id make every such citation ambiguous. A later row
+/// reused an existing id twice already (#2294, #2904).
+#[test]
+fn security_boundary_row_ids_are_unique() {
+    let doc = fs::read_to_string(
+        crates_dir()
+            .parent()
+            .expect("crates/ lives in the repository root")
+            .join("docs/security-boundaries.md"),
+    )
+    .expect("read docs/security-boundaries.md");
+    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    let mut duplicates = Vec::new();
+    for (index, line) in doc.lines().enumerate() {
+        let Some(id) = line
+            .strip_prefix('|')
+            .and_then(|rest| rest.split('|').next())
+            .map(str::trim)
+            .filter(|id| {
+                id.starts_with(|c: char| c.is_ascii_digit())
+                    && id.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+        else {
+            continue;
+        };
+        if let Some(first) = seen.insert(id, index + 1) {
+            duplicates.push(format!("row {id} on lines {first} and {}", index + 1));
+        }
+    }
+    assert!(
+        seen.len() > 50,
+        "parsed only {} row ids; the table format changed under this test",
+        seen.len()
+    );
+    assert!(
+        duplicates.is_empty(),
+        "duplicate row ids: {}",
+        duplicates.join(", ")
+    );
+}
+
 /// Advanced CodeQL setup does not reliably auto-load repository-local model
 /// packs. Keep the explicit Rust analysis path wired to the checked-in pack.
 #[test]
@@ -300,6 +342,27 @@ fn agents_md_chains_fit_the_codex_project_doc_budget() {
          project_doc_max_bytes in .codex/config.toml. Move maintainer-only sections into \
          docs/ and leave a one-line pointer, or raise project_doc_max_bytes.",
         over_budget.join(", ")
+    );
+}
+
+/// `.codex/config.toml` only applies in a checkout Codex trusts; anywhere else
+/// Codex keeps its default 32 KiB `project_doc_max_bytes`
+/// (`DEFAULT_PROJECT_DOC_MAX_BYTES` in openai/codex `codex-rs/config/src/config_toml.rs`)
+/// and loads only the head of a longer `AGENTS.md`, losing the rules at its end
+/// (#3298).
+#[test]
+fn agents_md_fits_the_codex_default_budget() {
+    const CODEX_DEFAULT_PROJECT_DOC_MAX_BYTES: u64 = 32 * 1024;
+    let agents_md = crates_dir()
+        .parent()
+        .expect("crates/ lives in the repository root")
+        .join("AGENTS.md");
+    let size = fs::metadata(&agents_md).expect("stat AGENTS.md").len();
+    assert!(
+        size <= CODEX_DEFAULT_PROJECT_DOC_MAX_BYTES,
+        "AGENTS.md is {size} bytes, over Codex's default \
+         {CODEX_DEFAULT_PROJECT_DOC_MAX_BYTES}-byte project_doc_max_bytes. Move reference \
+         detail into docs/ with a row in \"Read before you touch\"; keep every rule inline."
     );
 }
 

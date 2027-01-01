@@ -191,14 +191,11 @@ fn print_token(
     json: bool,
     verb: &str,
 ) -> Result<()> {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "credential": &resp.credential,
-                "token": &resp.token
-            }))?
-        );
+    let output = if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "credential": &resp.credential,
+            "token": &resp.token
+        }))?
     } else {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(
@@ -213,7 +210,17 @@ fn print_token(
                 ]
             )
         );
-        println!("{}", terminal_text(&resp.token));
+        terminal_text(&resp.token)
+    };
+    // The token is shown once; a closed stdout must not pass for success (#3292).
+    if !crate::terminal::deliver_stdout(&format!("{output}\n"))? {
+        bail!(
+            "{}",
+            i18n.one(
+                "cli-api-key-token-not-delivered",
+                terminal_text(&resp.credential.id)
+            )
+        );
     }
     Ok(())
 }
@@ -228,12 +235,7 @@ fn confirm(prompt: &str) -> Result<()> {
     if n == 0 {
         bail!("aborted (no input)");
     }
-    let trimmed = buf.trim();
-    if !trimmed.eq_ignore_ascii_case("y")
-        && !trimmed.eq_ignore_ascii_case("yes")
-        && !trimmed.eq_ignore_ascii_case("s")
-        && !trimmed.eq_ignore_ascii_case("sim")
-    {
+    if !crate::localization::is_affirmative(&buf) {
         bail!("aborted");
     }
     Ok(())

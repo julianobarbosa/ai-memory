@@ -46,10 +46,14 @@ perf.data*
 .claude/
 .codex/
 .gemini/
+.hermes/
 .github/
 .slim/deepwork/
 _bmad-output/
 evals/runs/
+
+mise.toml
+mise.local.toml
 
 # ai-memory atomic-write backups (apply_atomic in apply_shared.rs)
 *.bak-*

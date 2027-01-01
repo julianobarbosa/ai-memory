@@ -96,7 +96,7 @@ pub fn leading_prose(body: &str) -> Option<String> {
             }
             let line = raw_line.trim();
             if line.is_empty()
-                || line.starts_with('#')
+                || is_atx_heading(raw_line)
                 || line == "---"
                 || is_metadata_field(line_head(line))
             {
@@ -124,11 +124,30 @@ pub fn leading_prose(body: &str) -> Option<String> {
     (!prose.is_empty()).then_some(prose)
 }
 
+/// Whether `line` is a CommonMark ATX heading. An issue reference or hashtag
+/// (`#123`, `#regression`) is prose.
+#[must_use]
+pub fn is_atx_heading(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let hashes = trimmed.bytes().take_while(|&byte| byte == b'#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .as_bytes()
+            .get(hashes)
+            .is_none_or(|&byte| matches!(byte, b' ' | b'\t'))
+}
+
 /// The open code fence's glyph and run length after `line`, and whether
 /// `line` is a fence line or code inside one (CommonMark §4.5, as the wiki's
 /// title and link scanners track it). Code is not prose: a page that opens
 /// with a command block would otherwise lead its excerpt with the command.
-fn fence_step(current: Option<(char, usize)>, line: &str) -> (Option<(char, usize)>, bool) {
+pub(crate) fn fence_step(
+    current: Option<(char, usize)>,
+    line: &str,
+) -> (Option<(char, usize)>, bool) {
     let in_fence = current.is_some();
     let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
     if leading_spaces > 3 {
@@ -241,6 +260,17 @@ mod tests {
         let e = excerpt(json!({}), "# Title\n\nUse nextest.");
         assert_eq!(e.l0.as_deref(), Some("Use nextest."));
         assert_eq!(e.l1.as_deref(), Some("Use nextest."));
+    }
+
+    #[test]
+    fn hash_prefixed_prose_survives_heading_filtering() {
+        let e = excerpt(
+            json!({}),
+            "## Context\n   ###\tDetails\n###\n\n#123 fixes a stale status.\n#regression caught it.",
+        );
+        let expected = Some("#123 fixes a stale status. #regression caught it.");
+        assert_eq!(e.l0.as_deref(), expected);
+        assert_eq!(e.l1.as_deref(), expected);
     }
 
     #[test]

@@ -948,16 +948,22 @@ pub(crate) fn routing_selection_with_home(
     }))
 }
 
+/// The checkout's git-remote identity as the server will accept it, or `None`
+/// when there is none or the server would drop it.
+///
+/// Hook capture sends the first remote that normalises (`upstream`, then
+/// `origin`), and the server runs it through [`accept_wire_identity`]: one it
+/// rejects (a space in the path, over 512 bytes) routes by folder name, and
+/// the server does not try `origin` instead. Applying the same check here,
+/// after the same pick, keeps the thin CLI commands on the project capture
+/// writes to (#3147).
 pub(crate) fn discover_remote_identity(cwd: &str) -> Option<RepositoryIdentity> {
     let (upstream, origin) = ai_memory_consolidate::read_identity_remotes(Path::new(cwd));
     [upstream.as_deref(), origin.as_deref()]
         .into_iter()
         .flatten()
         .find_map(ai_memory_core::repository_identity::normalize_remote_url)
-        .map(|identity| RepositoryIdentity {
-            identity,
-            source: IdentitySource::GitRemote,
-        })
+        .and_then(|identity| accept_wire_identity(&identity, IdentitySource::GitRemote.as_str()))
 }
 
 /// Derive a project name from the **main** repository root, so linked
@@ -1244,8 +1250,8 @@ impl MarkerMemo {
 /// section: any root-level scope key (`workspace`/`project`/
 /// `project_strategy`), or any of the other settings
 /// `hook_capture::marker_query_suffix_impl` forwards (`[recall]
-/// default_global`, `[briefing]` and `[profile]` keys, `[retrieval]
-/// default_result_limit`, top-level `drop_subagent_captures`), or
+/// default_global` and `extra_scopes`, `[briefing]` and `[profile]` keys,
+/// `[retrieval] default_result_limit`, top-level `drop_subagent_captures`), or
 /// `[messaging] inbox_notice_on_prompt`,
 /// which the hook reads locally instead of forwarding but must still read
 /// from the nearest settings-declaring marker (#1942).
@@ -1259,8 +1265,8 @@ impl MarkerMemo {
 /// Quoted string keys in `.ai-memory.toml` that turn a marker into a settings
 /// resolution boundary rather than a transparent `[capture]`-only marker.
 /// Mirrored in `TS_FIND_SETTINGS_MARKER`, `hooks/_lib.sh`, and
-/// `hooks/lib/ai-memory-hook.ps1`; parity is enforced by
-/// `settings_marker_keys_match_across_rust_ts_shell_and_powershell`.
+/// `hooks/lib/ai-memory-hook.ps1`, and the Hermes plugin's `scope.py`; parity
+/// is enforced by `settings_marker_keys_match_across_every_client`.
 pub(crate) const SETTINGS_MARKER_QUOTED_KEYS: [&str; 7] = [
     "workspace",
     "project",
@@ -1274,7 +1280,7 @@ pub(crate) const SETTINGS_MARKER_QUOTED_KEYS: [&str; 7] = [
 /// Scalar/flag keys in `.ai-memory.toml` that turn a marker into a settings
 /// resolution boundary. Mirrored in `TS_FIND_SETTINGS_MARKER`, `hooks/_lib.sh`,
 /// and `hooks/lib/ai-memory-hook.ps1`.
-pub(crate) const SETTINGS_MARKER_FLAG_KEYS: [&str; 12] = [
+pub(crate) const SETTINGS_MARKER_FLAG_KEYS: [&str; 14] = [
     "default_global",
     "inject_on_session_start",
     "inject_on_subagent_start",
@@ -1285,6 +1291,9 @@ pub(crate) const SETTINGS_MARKER_FLAG_KEYS: [&str; 12] = [
     "inbox_notice_on_prompt",
     "default_result_limit",
     "min_relevance",
+    // `[recall] extra_scopes` and `[briefing] include_extra_scopes` (#2696).
+    "extra_scopes",
+    "include_extra_scopes",
     // `[workstream]` attach opt-in (#2113): a marker that enables or tunes
     // hook-driven attach is a resolution boundary, not capture-only.
     "attach_direct_launches",
@@ -2752,7 +2761,7 @@ project = "infra" # this is fine
     }
 
     #[test]
-    fn settings_marker_keys_match_across_rust_ts_shell_and_powershell() {
+    fn settings_marker_keys_match_across_every_client() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -2821,5 +2830,23 @@ project = "infra" # this is fine
         );
         assert_eq!(ps1_loops[0].as_slice(), &SETTINGS_MARKER_QUOTED_KEYS);
         assert_eq!(ps1_loops[1].as_slice(), &SETTINGS_MARKER_FLAG_KEYS);
+
+        let hermes = std::fs::read_to_string(
+            root.join("companions/ai-memory-hermes/ai_memory_hermes/scope.py"),
+        )
+        .expect("read the Hermes plugin's scope.py");
+        let python_tuple = |name: &str| -> Vec<&str> {
+            let start = hermes.find(&format!("{name} = (")).expect("find tuple");
+            let body = &hermes[start..start + hermes[start..].find("\n)").unwrap()];
+            body.split('"').skip(1).step_by(2).collect()
+        };
+        assert_eq!(
+            python_tuple("SETTINGS_MARKER_QUOTED_KEYS").as_slice(),
+            &SETTINGS_MARKER_QUOTED_KEYS
+        );
+        assert_eq!(
+            python_tuple("SETTINGS_MARKER_FLAG_KEYS").as_slice(),
+            &SETTINGS_MARKER_FLAG_KEYS
+        );
     }
 }

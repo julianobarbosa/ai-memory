@@ -38,6 +38,7 @@ mod project_authz;
 mod project_coordinates;
 pub mod query_signals;
 mod reader;
+mod relink;
 mod retrieval_tuning;
 mod scope;
 mod session_consolidation;
@@ -47,6 +48,7 @@ mod workstream;
 mod writer;
 
 pub use fts_query::{FtsStopwords, prepare_fts5_query};
+pub use relink::{LinkExtractor, LinkRepairBatch, LinkRepairCursor};
 
 pub use api_credentials::{AuthenticatedApiUser, generate_api_key, preview_for as api_key_preview};
 pub use auto_improve::{
@@ -81,12 +83,12 @@ pub use ops::{
     DeleteWorkspaceSummary, EmbedOutcome, EmbeddingWrite, EntityBackfillSummary,
     HookSessionAdmission, IdentityResolution, IdleEndAction, IdleEndCandidate, IdleEndResult,
     IngestObservationOutcome, LifecycleOnlyEndOutcome, MAX_PENDING_INBOX_MESSAGES,
-    MergeProjectPage, MergeProjectSummary, MoveSessionSummary, MoveSummary,
-    ObservationPruneOutcome, OkfMigratedPage, PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition,
-    PageWindowBackfillSummary, PagesMode, ProjectAliasWriteResolution, PurgeMode,
-    PurgeSessionSummary, PurgeSummary, ReorgSummary, RepairSessionTimesSummary,
-    RepairedSessionTimes, SessionTimesCandidate, SessionTimesSkipReason, SkippedSessionTimes,
-    StaleAfterRepair, backfill_entity_index, backfill_page_windows,
+    MergeProjectPage, MergeProjectSummary, MessagePurgeProject, MessagePurgeScope,
+    MessagePurgeSummary, MoveSessionSummary, MoveSummary, ObservationPruneOutcome, OkfMigratedPage,
+    PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition, PageWindowBackfillSummary, PagesMode,
+    ProjectAliasWriteResolution, PurgeMode, PurgeSessionSummary, PurgeSummary, ReorgSummary,
+    RepairSessionTimesSummary, RepairedSessionTimes, SessionTimesCandidate, SessionTimesSkipReason,
+    SkippedSessionTimes, StaleAfterRepair, backfill_entity_index, backfill_page_windows,
     backfill_page_windows_in_batches, purge_session, record_embed_failure,
 };
 pub use profile::{
@@ -110,9 +112,10 @@ pub use reader::{
     BriefingSnapshot, ClientActivity, ContaminationFinding, ContaminationReport,
     ContaminationSummary, ContradictionEdge, CrossProjectEdge, DecayCandidate, DecayTombstone,
     DerivedIndexStatus, EmbeddingTripleCount, FTS_HIGHLIGHT_END, FTS_HIGHLIGHT_START,
-    FeedbackFinding, FileSessionRef, GraphVia, HealthDetail, HealthPage, HybridSearch,
-    HybridSearchOutcome, IdleOpenSession, InboxCount, InboxEntry, InterruptedSessionCandidate,
-    LinkGraph, LinkGraphEdge, LinkGraphNode, LintSummary, ObservationHit, ObservationOrder,
+    FeedbackFinding, FileSessionRef, GraphVia, HandoffListPage, HealthDetail, HealthPage,
+    HybridSearch, HybridSearchOutcome, IdleOpenSession, InboxCount, InboxEntry,
+    InterruptedSessionCandidate, LinkGraph, LinkGraphEdge, LinkGraphNode, LintSummary,
+    MANAGED_RUN_LEASE_CANDIDATES_MAX, ManagedRunLeaseState, ObservationHit, ObservationOrder,
     ObservationPage, ObservationPageResult, ObservationProjectionTotals, ObservationRecord,
     OpenSession, PAGE_KINDS, PAGE_VERSIONS_MAX_LIMIT, PROJECT_LINK_GRAPH_MAX_NODES, PageAuthor,
     PageFilter, PageHit, PageHitWithMeta, PageLinks, PageLinksPreview, PageMeta, PageSummary,
@@ -129,7 +132,9 @@ pub use reader::{
     UngroundedPage, VectorQuery, WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary,
     f32_vec_to_bytes, highlighted_snippet_html, plain_snippet, project_name_fold_key,
 };
-pub use retrieval_criteria::{MAX_RESULT_LIMIT, RetrievalCriteria};
+pub use retrieval_criteria::{
+    MAX_QUERY_SCOPES, MAX_RESULT_LIMIT, ParsedExtraScopes, RetrievalCriteria, parse_extra_scopes,
+};
 pub use retrieval_history::{
     DEFAULT_RETRIEVAL_HISTORY_RETENTION, NewRetrievalHistory, NewRetrievalHistoryHit,
     RETRIEVAL_HISTORY_QUERY_MAX_CHARS, RetrievalHistoryHitRow, RetrievalHistoryPage,
@@ -144,8 +149,8 @@ pub use scope::{
     create_profile_scope_for_caller, lookup_existing_scope, lookup_existing_scope_guarded,
     lookup_existing_scope_guarded_for_caller, lookup_existing_workspace, lookup_global_scope,
     lookup_profile_scope, lookup_project_id_guarded, lookup_project_id_guarded_for_caller,
-    resolve_many_existing_scopes, resolve_many_existing_scopes_guarded,
-    resolve_many_existing_scopes_guarded_for_caller,
+    resolve_extra_read_scopes_for_caller, resolve_many_existing_scopes,
+    resolve_many_existing_scopes_guarded, resolve_many_existing_scopes_guarded_for_caller,
 };
 pub use session_consolidation::{
     SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, TRANSPORT_RECOVERY_MAX_ATTEMPTS,
@@ -155,14 +160,14 @@ pub use users::{LoginUser, TOKEN_HASH_LEN, TOKEN_RAW_LEN, TokenPepper, hash_toke
 pub use web_sessions::{LiveWebSession, WebSession, hash_session_secret};
 pub use workstream::{
     FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,
-    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedRunAuthority,
-    ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink, ManagedSessionBoundary,
-    NativeSessionHolder, OperationalWorkstreamSummary, PollAttachedSession, PrepareWorkstreamRun,
-    PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream, RenewedAttachLease,
-    StoredManagedRunStatus, StoredWorkstreamSummary, WorkstreamOperationalStatus,
-    WorkstreamSelection, WorkstreamSelector,
+    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedLaunchScope,
+    ManagedRunAuthority, ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink,
+    ManagedSessionBoundary, NativeSessionHolder, OperationalWorkstreamSummary, PollAttachedSession,
+    PrepareWorkstreamRun, PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream,
+    RenewedAttachLease, StoredManagedRunStatus, StoredWorkstreamSummary,
+    WorkstreamOperationalStatus, WorkstreamSelection, WorkstreamSelector,
 };
-pub use writer::{StartupContextAcceptance, WriterHandle};
+pub use writer::{HookIngestOptions, LinkRepairSummary, StartupContextAcceptance, WriterHandle};
 
 /// Filename used inside the data dir's `db/` subdirectory.
 pub const DB_FILENAME: &str = "memory.sqlite";
@@ -354,6 +359,9 @@ impl Store {
             );
         }
 
+        // After the startup backfills, so only the writer's own commands
+        // are logged for bare-link re-resolution (#2954).
+        relink::install_presence_log(&conn)?;
         let writer = WriterHandle::spawn(conn);
         let reader = ReaderPool::new(&db_path, READER_POOL_SOFT_CAP)?;
         Ok(Self {
@@ -413,6 +421,11 @@ fn create_private_file_if_missing(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use ai_memory_core::{
         ActorContext, AgentKind, HandoffAcceptance, HandoffId, HandoffState, LinkTarget,
@@ -602,6 +615,77 @@ mod tests {
         );
     }
 
+    /// A read bounded by one session must not depend on planner statistics to
+    /// stay bounded: they can be missing, and the sampled ones estimate a huge
+    /// project below a session. A statement that names the index cannot be
+    /// prepared without it, which checks the statements the methods really run.
+    #[tokio::test]
+    async fn session_scoped_observation_reads_name_the_session_index() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "session-index").await;
+        let session = aged_open_session(&store, ws, proj, 1, 2).await;
+        Connection::open(store.db_path())
+            .unwrap()
+            .execute_batch("DROP INDEX idx_observations_session;")
+            .unwrap();
+
+        let mut results = store
+            .reader
+            .read_session_observations(ws, proj, session, |snapshot| {
+                Ok(vec![
+                    ("kind_summary", snapshot.kind_summary().err()),
+                    ("projection_totals", snapshot.projection_totals().err()),
+                    ("tool_titles", snapshot.tool_titles().err()),
+                    ("least_trusted_class", snapshot.least_trusted_class().err()),
+                ])
+            })
+            .await
+            .unwrap();
+        results.push((
+            "read_session_observations_in_scope",
+            store
+                .reader
+                .read_session_observations_in_scope(ws, proj, session, |_| Ok(()))
+                .await
+                .err(),
+        ));
+        results.push((
+            "observations_for_session_in_scope",
+            store
+                .reader
+                .observations_for_session_in_scope(ws, proj, session)
+                .await
+                .err(),
+        ));
+        results.push((
+            "observations_for_file",
+            store
+                .reader
+                .observations_for_file(ws, proj, OwnerFilter::Any, "src/lib.rs".into(), 5)
+                .await
+                .err(),
+        ));
+        for mode in [PurgeMode::Preview, PurgeMode::Commit] {
+            results.push((
+                "purge_session",
+                store
+                    .writer
+                    .purge_session(ws, proj, session, None, Compaction::Skip, mode)
+                    .await
+                    .err(),
+            ));
+        }
+
+        for (read, error) in results {
+            let error = error.map(|error| error.to_string()).unwrap_or_default();
+            assert!(
+                error.contains("no such index: idx_observations_session"),
+                "{read} left the index to the planner: {error:?}"
+            );
+        }
+    }
+
     #[test]
     fn open_snapshot_migrates_a_snapshot_from_the_first_schema() {
         let tmp = TempDir::new().unwrap();
@@ -747,6 +831,7 @@ mod tests {
         proposals: Vec<NewAutoImproveProposal>,
     ) -> StageAutoImproveRun {
         StageAutoImproveRun {
+            sanitizer: Sanitizer::builtin(),
             workspace_id: ws,
             project_id: proj,
             session_id: None,
@@ -1277,6 +1362,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1865,6 +1951,26 @@ mod tests {
             .auto_improve_telemetry_aggregate(ws, proj, 0, 1)
             .await
             .unwrap();
+        // The seven learning proposals tie, so the first path wins alphabetically.
+        assert_eq!(aggregate.top_targets.len(), 7);
+        assert_eq!(top_one.top_targets.len(), 1);
+        assert_eq!(top_one.top_targets[0].key, "notes/approved.md");
+        assert_eq!(
+            top_one.proposals_by_status.len(),
+            aggregate.proposals_by_status.len()
+        );
+
+        let top_zero = store
+            .reader
+            .auto_improve_telemetry_aggregate(ws, proj, 0, 0)
+            .await
+            .unwrap();
+        assert!(top_zero.top_targets.is_empty());
+        assert_eq!(
+            top_zero.proposals_by_kind.len(),
+            aggregate.proposals_by_kind.len()
+        );
+
         assert_eq!(top_one.rejections_by_reason.len(), 1);
         assert_eq!(
             top_one.eval_gate_rejections, 4,
@@ -2251,6 +2357,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2649,6 +2756,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2822,6 +2930,190 @@ mod tests {
             "existing rows must block lifecycle reindex"
         );
         assert!(dirty.nonzero_summary().contains("pages=1"));
+    }
+
+    #[tokio::test]
+    async fn long_fts_queries_keep_late_matches_and_bound_highlighted_excerpts() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let word = "é".repeat(400);
+        let body = format!("{word} needle {word}");
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "late.md", &body))
+            .await
+            .unwrap();
+
+        // Only the last query term occurs. Truncating MATCH would lose the hit.
+        let absent = "aa bb cc dd ee ff gg hh ii jj kk ll";
+        let search = |term: &str| {
+            store
+                .reader
+                .search_pages(format!("{absent} {term}"), 5, None)
+        };
+        let short = store
+            .reader
+            .search_pages("needle".into(), 5, None)
+            .await
+            .unwrap();
+        let hits = search("needle").await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, short[0].id);
+        assert_eq!(hits[0].rank.to_bits(), short[0].rank.to_bits());
+        let snippet = &hits[0].snippet;
+        assert!(snippet.chars().count() <= 243);
+        assert!(snippet.starts_with('…') && snippet.ends_with('…'));
+        assert!(highlighted_snippet_html(snippet).contains("<mark>needle</mark>"));
+
+        // A cut inside an oversized match must still close the highlight.
+        let hits = search(&word).await.unwrap();
+        let html = highlighted_snippet_html(&hits[0].snippet);
+        assert!(html.starts_with("<mark>é") && html.ends_with("</mark>…"));
+
+        // A title-only match gets the beginning of the body.
+        let hits = search("test").await.unwrap();
+        assert_eq!(hits[0].snippet, format!("{}…", "é".repeat(240)));
+
+        // The same long query must honor the project scope before selecting excerpts.
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .upsert_page(sample_page(ws, other, "other.md", "needle"))
+            .await
+            .unwrap();
+        assert_eq!(search("needle").await.unwrap().len(), 2);
+        let scoped = store
+            .reader
+            .search_pages_for_project(ws, proj, format!("{absent} needle"), 5, None)
+            .await
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].id, short[0].id);
+        assert_eq!(scoped[0].snippet, *snippet);
+    }
+
+    /// A long query's excerpt keeps snippet()'s 24-token budget instead of
+    /// a character window about 1.7 times longer on prose (#3258).
+    #[tokio::test]
+    async fn long_fts_query_excerpts_keep_the_snippet_token_budget() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let mut words: Vec<String> = (0..80).map(|i| format!("w{i:02}")).collect();
+        words[40] = "needle".into();
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "prose.md", &words.join(" ")))
+            .await
+            .unwrap();
+        let tokens = |snippet: &str| {
+            plain_snippet(snippet)
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .count()
+        };
+        let search = |query: &str| store.reader.search_pages(query.into(), 5, None);
+
+        let short = search("needle").await.unwrap();
+        let long = search("aa bb cc dd ee ff gg hh ii jj kk ll needle")
+            .await
+            .unwrap();
+        assert_eq!(long[0].id, short[0].id);
+        let html = highlighted_snippet_html(&long[0].snippet);
+        assert!(html.contains("<mark>needle</mark>"), "{html}");
+        // Six tokens of lead-in, as in a window that starts a quarter early.
+        assert!(html.starts_with("…w34 w35"), "{html}");
+        assert_eq!(tokens(&long[0].snippet), 24, "{html}");
+        assert!(tokens(&short[0].snippet) <= 24);
+        assert!(
+            long[0].snippet.chars().count() <= short[0].snippet.chars().count() + 2,
+            "long {html:?} vs short {:?}",
+            short[0].snippet
+        );
+
+        // A title-only hit gets the first 24 tokens of the body.
+        let title_only = search("aa bb cc dd ee ff gg hh ii jj kk ll test")
+            .await
+            .unwrap();
+        assert_eq!(
+            plain_snippet(&title_only[0].snippet),
+            format!("{}…", words[..24].join(" "))
+        );
+    }
+
+    /// The global `memory_query` path and the `as_of` path bound long-query
+    /// excerpts like `search_pages` does (#3225).
+    #[tokio::test]
+    async fn long_fts_queries_bound_global_and_as_of_excerpts() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let word = "é".repeat(400);
+        store
+            .writer
+            .upsert_page(sample_page(
+                ws,
+                proj,
+                "late.md",
+                &format!("{word} needle {word}"),
+            ))
+            .await
+            .unwrap();
+        let query = "aa bb cc dd ee ff gg hh ii jj kk ll needle";
+        let bounded = |snippet: &str| {
+            let html = highlighted_snippet_html(snippet);
+            assert!(html.contains("<mark>needle</mark>"), "{html}");
+            assert!(snippet.chars().count() <= 24 * 10 + 3, "{html}");
+        };
+
+        let global = store
+            .reader
+            .search_pages_with_meta(query.into(), 5, None, None, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(global.len(), 1);
+        bounded(&global[0].snippet);
+
+        let as_of = jiff::Timestamp::now().as_microsecond();
+        let historical = store
+            .reader
+            .search_pages_for_project_at(ws, proj, query.into(), 5, as_of, false)
+            .await
+            .unwrap();
+        assert_eq!(historical.len(), 1);
+        bounded(&historical[0].0.snippet);
     }
 
     #[tokio::test]
@@ -3291,6 +3583,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -3440,12 +3733,12 @@ mod tests {
         };
         let first = store
             .writer
-            .insert_handoff(new_handoff(AgentKind::ClaudeCode))
+            .insert_handoff(sanitized(new_handoff(AgentKind::ClaudeCode)))
             .await
             .unwrap();
         let second = store
             .writer
-            .insert_handoff(new_handoff(AgentKind::Codex))
+            .insert_handoff(sanitized(new_handoff(AgentKind::Codex)))
             .await
             .unwrap();
 
@@ -4158,6 +4451,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4186,6 +4480,16 @@ mod tests {
         let hits = store
             .reader
             .search_observations_for_project(ws, proj, "zebra".into(), 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, session_id);
+        assert!(highlighted_snippet_html(&hits[0].snippet).contains("<mark>zebra</mark>"));
+
+        let long_query = "aa bb cc dd ee ff gg hh ii jj kk ll zebra";
+        let hits = store
+            .reader
+            .search_observations_for_project(ws, proj, long_query.into(), 5)
             .await
             .unwrap();
         assert_eq!(hits.len(), 1);
@@ -4223,6 +4527,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4296,6 +4601,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4395,6 +4701,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -4641,6 +4948,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -4688,6 +4996,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4708,7 +5017,11 @@ mod tests {
         assert!(
             store
                 .writer
-                .end_session_with_handoff(session_id, None, handoff(other, Some("user:alice")),)
+                .end_session_with_handoff(
+                    session_id,
+                    None,
+                    sanitized(handoff(other, Some("user:alice"))),
+                )
                 .await
                 .is_err(),
             "a mismatched handoff must reject the whole end transition"
@@ -4726,7 +5039,11 @@ mod tests {
         assert!(
             store
                 .writer
-                .end_session_with_handoff(session_id, None, handoff(proj, Some("user:bob")),)
+                .end_session_with_handoff(
+                    session_id,
+                    None,
+                    sanitized(handoff(proj, Some("user:bob"))),
+                )
                 .await
                 .is_err(),
             "a mismatched owner must reject the whole end transition"
@@ -4743,7 +5060,11 @@ mod tests {
 
         store
             .writer
-            .end_session_with_handoff(session_id, None, handoff(proj, Some("user:alice")))
+            .end_session_with_handoff(
+                session_id,
+                None,
+                sanitized(handoff(proj, Some("user:alice"))),
+            )
             .await
             .unwrap();
         let conn = Connection::open(store.db_path()).unwrap();
@@ -4800,6 +5121,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4944,6 +5266,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5147,6 +5470,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5300,6 +5624,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5333,6 +5658,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5410,6 +5736,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5422,6 +5749,7 @@ mod tests {
         store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(reviewed_after_watermark),
@@ -5487,6 +5815,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5516,6 +5845,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5561,6 +5891,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5610,6 +5941,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5676,6 +6008,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5769,6 +6102,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6495,6 +6829,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6604,6 +6939,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6708,6 +7044,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6770,6 +7107,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6912,6 +7250,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -7065,6 +7404,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -9075,6 +9415,7 @@ mod tests {
             run_id: run.run_id,
             agent: AgentKind::Codex,
             cwd: Some("/repo".into()),
+            resolved_cwd: None,
             native_session_id: "native-session".into(),
             owner_user: None,
             session_start: true,
@@ -9103,6 +9444,7 @@ mod tests {
                     run_id: run.run_id,
                     agent: AgentKind::Codex,
                     cwd: Some("/repo".into()),
+                    resolved_cwd: None,
                     native_session_id: "native-session".into(),
                     owner_user: None,
                     session_start: true,
@@ -9585,7 +9927,7 @@ mod tests {
             .unwrap();
         let id = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -9597,7 +9939,7 @@ mod tests {
                 next_steps: Vec::new(),
                 files_touched: Vec::new(),
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
@@ -9680,7 +10022,11 @@ mod tests {
             receiving_cwd,
         };
 
-        let first_handoff = store.writer.insert_handoff(insert_handoff()).await.unwrap();
+        let first_handoff = store
+            .writer
+            .insert_handoff(sanitized(insert_handoff()))
+            .await
+            .unwrap();
         let accepted = store
             .writer
             .accept_startup_context(
@@ -9707,7 +10053,11 @@ mod tests {
                 .is_none()
         );
 
-        let second_handoff = store.writer.insert_handoff(insert_handoff()).await.unwrap();
+        let second_handoff = store
+            .writer
+            .insert_handoff(sanitized(insert_handoff()))
+            .await
+            .unwrap();
         let rejected = store
             .writer
             .accept_startup_context(
@@ -9752,12 +10102,13 @@ mod tests {
                     cwd: Some(cwd.into()),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
             store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id,
                     project_id,
                     from_session_id: Some(session_id),
@@ -9769,7 +10120,7 @@ mod tests {
                     next_steps: Vec::new(),
                     files_touched: Vec::new(),
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap()
         }
@@ -11959,6 +12310,61 @@ mod tests {
         assert_eq!(derived.latest_pages_missing_embeddings, 1, "{derived:?}");
         let derived = store.reader.derived_index_status().await.unwrap();
         assert_eq!(derived.latest_pages_missing_embeddings, 0, "{derived:?}");
+    }
+
+    /// A vector on a superseded page version is history vector search never
+    /// reads. Each triple reports its latest-page rows apart from all stored
+    /// rows, so a health check can warn only about vectors a re-embed would
+    /// replace (#3019).
+    #[tokio::test]
+    async fn embedding_triples_count_latest_page_rows_apart() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "s", None)
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+        let embed_latest = |path: &str, provider: &str, model: &str| {
+            db.execute(
+                "INSERT INTO page_embeddings (page_id, vector, provider, model, dim, created_at) \
+                 SELECT id, ?2, ?3, ?4, 8, 0 FROM pages WHERE path = ?1 AND is_latest = 1",
+                rusqlite::params![path, crate::f32_vec_to_bytes(&[0.5f32; 8]), provider, model],
+            )
+            .unwrap();
+        };
+
+        // Version 1 embedded under the old model, then superseded by
+        // version 2, which carries the configured model's vector.
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "notes/a.md", "v1"))
+            .await
+            .unwrap();
+        embed_latest("notes/a.md", "old", "old-model");
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "notes/a.md", "v2"))
+            .await
+            .unwrap();
+        embed_latest("notes/a.md", "new", "new-model");
+
+        let derived = store.reader.derived_index_status().await.unwrap();
+        let by_model = |model: &str| {
+            derived
+                .embedding_triples
+                .iter()
+                .find(|t| t.model == model)
+                .map(|t| (t.count, t.latest_count))
+        };
+        assert_eq!(by_model("old-model"), Some((1, 0)), "{derived:?}");
+        assert_eq!(by_model("new-model"), Some((1, 1)), "{derived:?}");
     }
 
     /// Typed edges surface in the derived status by relation.

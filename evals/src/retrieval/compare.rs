@@ -57,6 +57,8 @@ struct SavedReport {
     mode: String,
     dataset_sha256: Option<String>,
     ingest: Option<SavedIngest>,
+    #[serde(default)]
+    embedding_cache: bool,
     per_question: Vec<SavedQuestion>,
 }
 
@@ -185,8 +187,9 @@ fn label(report: &SavedReport) -> String {
         .as_ref()
         .and_then(|ingest| ingest.concurrency)
         .map_or_else(String::new, |value| format!(" concurrency={value}"));
+    let cache = super::report::cache_label(report.embedding_cache);
     format!(
-        "{}{concurrency} ({}) at {commit}",
+        "{}{cache}{concurrency} ({}) at {commit}",
         report.config, report.mode
     )
 }
@@ -257,16 +260,21 @@ fn compare(
     let fts_cutoffs = fts
         .map(|report| measured_cutoffs(report, "FTS"))
         .transpose()?;
-    let by_id = |report: &SavedReport| -> BTreeMap<String, usize> {
-        report
-            .per_question
-            .iter()
-            .enumerate()
-            .map(|(index, question)| (question.question_id.clone(), index))
-            .collect()
+    let by_id = |report: &SavedReport, side: &str| -> Result<BTreeMap<String, usize>> {
+        let mut ids = BTreeMap::new();
+        for (index, question) in report.per_question.iter().enumerate() {
+            if ids.insert(question.question_id.clone(), index).is_some() {
+                bail!(
+                    "{side} contains duplicate question ID {}",
+                    question.question_id
+                );
+            }
+        }
+        Ok(ids)
     };
-    let (base_ids, cand_ids) = (by_id(baseline), by_id(candidate));
-    let fts_ids = fts.map(by_id);
+    let base_ids = by_id(baseline, "baseline")?;
+    let cand_ids = by_id(candidate, "candidate")?;
+    let fts_ids = fts.map(|report| by_id(report, "FTS")).transpose()?;
     let mut ks: Vec<usize> = baseline_cutoffs
         .iter()
         .chain(&candidate_cutoffs)
@@ -648,6 +656,25 @@ mod tests {
     }
 
     #[test]
+    fn saved_comparison_marks_the_cached_side() {
+        let legacy = report("same", vec![]);
+        let cached = serde_json::from_value(serde_json::json!({
+            "commit": "same",
+            "config": "embeddings=local",
+            "mode": "server",
+            "embedding_cache": true,
+            "per_question": [],
+        }))
+        .unwrap();
+        let markdown = to_markdown(&compare(&legacy, &cached, None).unwrap());
+        assert!(markdown.contains("- baseline: embeddings=local (server) at same"));
+        assert!(
+            markdown
+                .contains("- candidate: embeddings=local embedding_cache=true (server) at same")
+        );
+    }
+
+    #[test]
     fn comparison_labels_include_recorded_concurrency() {
         let saved = |ingest: serde_json::Value| -> SavedReport {
             serde_json::from_value(serde_json::json!({
@@ -710,6 +737,25 @@ mod tests {
             candidate: write("candidate.json", candidate),
             fts: fts.map(|questions| write("fts.json", questions)),
         })
+    }
+
+    #[test]
+    fn duplicate_ids_are_refused_in_each_report_before_pairing() {
+        let q = question("shared", "user", Some(1));
+        let missed = question("shared", "user", None);
+        for (index, side) in ["baseline", "candidate", "FTS"].iter().enumerate() {
+            let mut runs = [vec![q.clone()], vec![q.clone()], vec![q.clone()]];
+            runs[index].push(missed.clone());
+            let [baseline, candidate, fts] = runs;
+            let error = compare_files(baseline, candidate, Some(fts))
+                .expect_err("each question ID must identify one row per report");
+            let message = error.to_string();
+            assert!(message.contains(side), "{message}");
+            assert!(
+                message.contains("duplicate question ID shared"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -872,6 +918,19 @@ mod tests {
                 .paired,
             1
         );
+    }
+
+    #[test]
+    fn reports_with_and_without_top_five_tokens_compare_in_either_order() {
+        let mut measured = question("q", "multi-session", Some(1));
+        measured["top_five_context_tokens"] = serde_json::json!(250);
+        let older = report("older", vec![question("q", "multi-session", Some(1))]);
+        let newer = report("newer", vec![measured]);
+        for (baseline, candidate) in [(&older, &newer), (&newer, &older)] {
+            let comparison = compare(baseline, candidate, None).unwrap();
+            assert_eq!(comparison.paired, 1);
+            assert!(comparison.moved.is_empty());
+        }
     }
 
     #[test]

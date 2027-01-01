@@ -9,15 +9,14 @@
 
 use std::sync::LazyLock;
 
+use ai_memory_core::Sanitizer;
 use async_trait::async_trait;
 use regex::Regex;
 use secrecy::SecretString;
 use tracing::debug;
 
 use crate::error::{LlmError, LlmResult};
-use crate::openai::{
-    OpenAiProvider, RequestDialect, enforce_strict_object_schemas, is_length_truncated,
-};
+use crate::openai::{OpenAiProvider, RequestDialect, enforce_strict_object_schemas};
 use crate::provider::LlmProvider;
 use crate::text::{suffix_within_bytes, truncate_with_ellipsis};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId, StructuredResponse};
@@ -35,6 +34,20 @@ static REASONING_CLOSE_RE: LazyLock<Regex> =
 // Matches an outermost ```json ... ``` or ``` ... ``` markdown fence.
 static CODE_FENCE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\A\s*```(?:json)?\s*\n(.*?)\n\s*```\s*\z").unwrap());
+
+/// Head/tail excerpt of a failed tolerant parse, for the debug log.
+/// Scrubbed with the built-in sanitizer *before* the cut — the same
+/// order `provider_error` uses — so a secret straddling the boundary is
+/// redacted whole instead of leaking as a recognisable fragment.
+/// Provider output can echo prompt content, prompt content can carry
+/// page text, and debug logs get shared for support.
+fn tolerant_failure_excerpt(cleaned: &str) -> (String, String) {
+    let scrubbed = Sanitizer::builtin().scrub(cleaned);
+    (
+        truncate_with_ellipsis(&scrubbed, 2000),
+        suffix_within_bytes(&scrubbed, 2000).to_string(),
+    )
+}
 
 /// Remove `<think>`, `<thinking>`, `<analysis>`, and `<reasoning>` blocks
 /// (case-insensitive) outside JSON values in `s`, then unwrap any surrounding
@@ -397,21 +410,10 @@ impl OpenAiCompatProvider {
         // honour `response_format`. Put the schema in the prompt before
         // extracting the first balanced `{…}` object from the response.
         let request = with_tolerant_schema_prompt(request, &schema)?;
-        let (res, finish_reason) = self
+        let res = self
             .inner
-            .complete_with_operation_id_and_finish_reason(request, operation_id)
+            .complete_for_tolerant_parser(request, operation_id)
             .await?;
-        // A `length` stop means the engine hit its output budget before
-        // the JSON could finish (the Qwen3-with-thinking-on case this
-        // guard exists for). Terminal and content-free: a tolerant retry
-        // would just re-truncate and double the token spend, and the old
-        // `unexpected-shape` / `serde` classes pointed at the wrong cause.
-        if is_length_truncated(finish_reason.as_deref()) {
-            return Err(LlmError::TruncatedResponse {
-                model: res.model,
-                completion_tokens: res.usage.as_ref().map(|u| u.output_tokens),
-            });
-        }
         // No content at all (missing, empty, or whitespace-only) is a
         // distinct terminal failure: nothing was produced to parse.
         if res.text.trim().is_empty() {
@@ -431,8 +433,7 @@ impl OpenAiCompatProvider {
                     // 4 KB tells the full story for any reasonable
                     // structured-output response. Includes head + tail
                     // because some failures truncate the closing brace.
-                    let head = truncate_with_ellipsis(&cleaned, 2000);
-                    let tail = suffix_within_bytes(&cleaned, 2000);
+                    let (head, tail) = tolerant_failure_excerpt(&cleaned);
                     debug!(
                         head = %head,
                         tail = %tail,
@@ -577,6 +578,19 @@ mod tests {
             }],
             "usage": { "prompt_tokens": 1, "completion_tokens": 1 },
         })
+    }
+
+    #[test]
+    fn tolerant_failure_excerpt_scrubs_secrets_before_truncation() {
+        // Provider output can echo prompt content; the debug excerpt must
+        // be scrubbed before the head/tail cut, like provider_error does,
+        // so a secret straddling the cut is still redacted whole.
+        let secret = format!("ghp_{}", "FAKEfake0123".repeat(3));
+        let cleaned = format!("prefix {secret} suffix without any json object");
+        let (head, tail) = tolerant_failure_excerpt(&cleaned);
+        assert!(!head.contains("ghp_"), "head leaked secret: {head}");
+        assert!(!tail.contains("ghp_"), "tail leaked secret: {tail}");
+        assert!(head.contains("[REDACTED"), "head not scrubbed: {head}");
     }
 
     fn request_id_of(request: &wiremock::Request) -> Option<String> {
